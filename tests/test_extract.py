@@ -72,3 +72,43 @@ class Extract(unittest.TestCase):
         with self.path.open("r+b") as input_file:
             input_file.truncate(32 * 1024**2 + 1)
         self.assertEqual(self.call("--rights-confirmed", self.path).returncode, 2)
+
+    def test_local_ocr_keeps_candidate_separate(self):
+        from PIL import Image, ImageDraw, ImageFont
+        image = Image.new("RGB", (1000, 420), "white")
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 52)
+        ImageDraw.Draw(image).text((55, 115), "A synthetic chapter.", fill="black", font=font)
+        image.save(self.path, "PDF")
+        plain = self.call("--rights-confirmed", self.path)
+        self.assertNotIn("ocr", json.loads(plain.stdout)["pages"][0])
+        checked = self.call("--rights-confirmed", "--ocr-page", "1", "--ocr-language", "eng", self.path)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        page = json.loads(checked.stdout)["pages"][0]
+        self.assertEqual(page["text"].strip(), "")
+        self.assertEqual(page["review"], "needs_ocr")
+        self.assertEqual(page["ocr"]["status"], "review_required")
+        self.assertIn("synthetic chapter", page["ocr"]["candidate"])
+
+    def test_ocr_does_not_replace_embedded_text(self):
+        res = self.call("--rights-confirmed", "--ocr-page", "1", self.path)
+        page = json.loads(res.stdout)["pages"][0]
+        self.assertNotIn("ocr", page)
+        self.assertEqual(page["text"].strip(), "A synthetic chapter.")
+
+    def test_invalid_ocr_page_selection(self):
+        for pages in (["0"], ["3"], ["2", "2"], [str(i) for i in range(1, 10)]):
+            args = [arg for page in pages for arg in ("--ocr-page", page)]
+            self.assertEqual(self.call("--rights-confirmed", *args, self.path).returncode, 2)
+
+    def test_japanese_horizontal_ocr_candidate(self):
+        from PIL import Image, ImageDraw, ImageFont
+        image = Image.new("RGB", (1250, 600), "white")
+        font = ImageFont.truetype("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 68)
+        ImageDraw.Draw(image).text((55, 135), "第一章　海辺の朝\n青い海を眺めた。", fill="black", font=font)
+        image.save(self.path, "PDF")
+        res = self.call("--rights-confirmed", "--ocr-page", "1", self.path)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        page = json.loads(res.stdout)["pages"][0]
+        self.assertEqual(page["ocr"]["status"], "review_required")
+        self.assertIn("青い海", page["ocr"]["candidate"].replace(" ", ""))
+        self.assertEqual(page["text"].strip(), "")

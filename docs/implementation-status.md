@@ -18,3 +18,8 @@ TF0-0 初期設計PR。第一弾をPDF AudioBook・LLM人物分析/統合・CV S
 - PASS: Ubuntuで `./tf.sh tests -v` 5件（実Poppler、架空PDFの抽出、空白ページ、権利確認、入力境界）。原文をネットワークに送るコードなし。
 - NOT TESTED: 縦書き・ルビ・OCR・章認識・実機Host連携・ソースgrants・Gateway・SonicForge・UI。TF0-1/TF0-2の公開契約・Host認可調査は並行して必要。
 - 安全境界: 単一ユーザーのローカルCLIに限定。外部提供する解析器のサンドボックスを代替しない。ネットワーク公開しない。
+
+### TF1-1b ローカルOCR候補
+- PASS: 実Poppler + Tesseract。日本語横書き/英語画像、候補と原文の分離、無指定・埋込ページの非実行、無効ページ選択を合成CLI試験で確認。
+- Host確認（導入v0.393、d07593b0の読み取りのみ）: `addon_runtime/gateway.py` は能力情報、`files.py` はgrantのメタ/内容を公開。汎用ランタイムに別アドオンのタスク実行またはPDF抽出専用のルートは確認できない。ControlDeckルーター外のユーザー用経路やSonicForgeへ資格情報を転用しない。次は隔離Hostでアクター付き合成ファイルgrantとlocal-only文字推論を確認し、SonicForge委譲は別途明示仕様を確定する。実利用データ/トークン/本番は未変更。
+- NOT TESTED: 日本語縦書き、ルビ、章、bbox、回転、混在スキャン、復旧、長編負荷、UI、Irodori。

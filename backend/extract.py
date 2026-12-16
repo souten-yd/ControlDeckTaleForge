@@ -15,6 +15,9 @@ MAX_TEXT = 8 * 1024**2
 MAX_PAGES = 250
 PDFINFO = "/usr/bin/pdfinfo"
 PDFTOTEXT = "/usr/bin/pdftotext"
+PDFTOPPM = "/usr/bin/pdftoppm"
+TESSERACT = "/usr/bin/tesseract"
+MAX_OCR_PAGES = 8
 
 
 class ExtractionError(Exception):
@@ -43,7 +46,26 @@ def execute(program, args, output, cwd):
             raise ExtractionError("PDF rejected, damaged or extraction limit exceeded") from None
 
 
-def extract(source):
+def ocr_candidate(root, page, language):
+    raster = root / "raster.png"
+    candidate = root / "ocr.txt"
+    try:
+        execute(PDFTOPPM, ["-f", str(page), "-l", str(page), "-scale-to", "1800",
+                           "-png", "-singlefile", "source.pdf"], raster, root)
+        execute(TESSERACT, ["raster.png", "stdout", "-l", language, "--psm", "3"],
+                candidate, root)
+        rendered = candidate.read_bytes().decode("utf-8")
+        return {"status": "review_required" if rendered.strip() else "no_text",
+                "method": "tesseract", "language": language, "candidate": rendered}
+    except (ExtractionError, UnicodeError):
+        return {"status": "failed", "method": "tesseract", "language": language,
+                "candidate": ""}
+    finally:
+        raster.unlink(missing_ok=True)
+        candidate.unlink(missing_ok=True)
+
+
+def extract(source, ocr_pages=(), language="jpn"):
     if not source.is_absolute():
         raise ExtractionError("Specify an absolute PDF path")
     try:
@@ -72,29 +94,38 @@ def extract(source):
             pages = (root / "text").read_bytes().decode("utf-8").split("\f")
         except UnicodeError:
             raise ExtractionError("Invalid UTF-8 extraction") from None
-    if len(pages) != int(count[1]) + 1 or pages[-1] != "":
-        raise ExtractionError("Extracted page boundaries do not match the PDF")
+        if len(pages) != int(count[1]) + 1 or pages[-1] != "":
+            raise ExtractionError("Extracted page boundaries do not match the PDF")
+        if any(not 1 <= page <= len(pages) - 1 for page in ocr_pages):
+            raise ExtractionError("OCR page outside PDF bounds")
+        entries = []
+        for index, page in enumerate(pages[:-1], 1):
+            entry = {"page": index, "offset_start": 0, "offset_end": len(page),
+                     "text": page, "method": "poppler_layout",
+                     "review": "check_reading_order" if page.strip() else "needs_ocr"}
+            if not page.strip() and index in ocr_pages:
+                entry["ocr"] = ocr_candidate(root, index, language)
+            entries.append(entry)
     return {
         "schema": 1, "classification": "local_only", "rights": "user_attested",
         "source_sha256": hashlib.sha256(content).hexdigest(),
-        "pages": [
-            {"page": index, "offset_start": 0, "offset_end": len(page),
-             "text": page, "method": "poppler_layout",
-             "review": "check_reading_order" if page.strip() else "needs_ocr"}
-            for index, page in enumerate(pages[:-1], 1)
-        ],
+        "pages": entries,
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rights-confirmed", required=True, action="store_true")
+    parser.add_argument("--ocr-page", type=int, action="append", default=[])
+    parser.add_argument("--ocr-language", choices=("jpn", "eng"), default="jpn")
     parser.add_argument("pdf", type=Path)
     args = parser.parse_args()
     if os.geteuid() == 0:
         parser.exit(2, "Do not run PDF extraction as root\n")
+    if len(args.ocr_page) > MAX_OCR_PAGES or len(set(args.ocr_page)) != len(args.ocr_page):
+        parser.exit(2, "Specify at most 8 distinct OCR pages\n")
     try:
-        result = extract(args.pdf)
+        result = extract(args.pdf, args.ocr_page, args.ocr_language)
     except (ExtractionError, OSError) as error:
         parser.exit(2, f"{error if isinstance(error, ExtractionError) else 'Local I/O failed'}\n")
     print(json.dumps(result, ensure_ascii=False))
