@@ -1,7 +1,5 @@
 """Local-only PDF text extraction; not an HTTP or multi-user parser."""
-import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -41,28 +39,41 @@ def execute(program, args, output, cwd):
                 preexec_fn=limits,
             )
         except FileNotFoundError:
-            raise ExtractionError("Poppler tools are not installed") from None
+            raise ExtractionError("The local extraction tool is not installed") from None
         except (subprocess.SubprocessError, OSError):
-            raise ExtractionError("PDF rejected, damaged or extraction limit exceeded") from None
+            raise ExtractionError("Local extraction failed or exceeded its limit") from None
 
 
-def ocr_candidate(root, page, language):
-    raster = root / "raster.png"
+def ocr_failed(language):
+    return {"status": "failed", "method": "tesseract", "language": language,
+            "candidate": ""}
+
+
+def recognize_raster(root, raster_name, language):
+    """OCR a private, fixed-name raster; text remains an unapproved candidate."""
     candidate = root / "ocr.txt"
     try:
-        execute(PDFTOPPM, ["-f", str(page), "-l", str(page), "-scale-to", "1800",
-                           "-png", "-singlefile", "source.pdf"], raster, root)
-        execute(TESSERACT, ["raster.png", "stdout", "-l", language, "--psm", "3"],
+        execute(TESSERACT, [raster_name, "stdout", "-l", language, "--psm", "3"],
                 candidate, root)
         rendered = candidate.read_bytes().decode("utf-8")
         return {"status": "review_required" if rendered.strip() else "no_text",
                 "method": "tesseract", "language": language, "candidate": rendered}
     except (ExtractionError, UnicodeError):
-        return {"status": "failed", "method": "tesseract", "language": language,
-                "candidate": ""}
+        return ocr_failed(language)
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
+def ocr_candidate(root, page, language):
+    raster = root / "raster.png"
+    try:
+        execute(PDFTOPPM, ["-f", str(page), "-l", str(page), "-scale-to", "1800",
+                           "-png", "-singlefile", "source.pdf"], raster, root)
+        return recognize_raster(root, "raster.png", language)
+    except ExtractionError:
+        return ocr_failed(language)
     finally:
         raster.unlink(missing_ok=True)
-        candidate.unlink(missing_ok=True)
 
 
 def source_chunks(entries, maximum):
@@ -138,28 +149,3 @@ def extract(source, ocr_pages=(), language="jpn", chunk_chars=None):
                               "source": "embedded_text",
                               "chunks": list(source_chunks(entries, chunk_chars))}
     return result
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rights-confirmed", required=True, action="store_true")
-    parser.add_argument("--ocr-page", type=int, action="append", default=[])
-    parser.add_argument("--ocr-language", choices=("jpn", "eng"), default="jpn")
-    parser.add_argument("--chunk-chars", type=int)
-    parser.add_argument("pdf", type=Path)
-    args = parser.parse_args()
-    if os.geteuid() == 0:
-        parser.exit(2, "Do not run PDF extraction as root\n")
-    if len(args.ocr_page) > MAX_OCR_PAGES or len(set(args.ocr_page)) != len(args.ocr_page):
-        parser.exit(2, "Specify at most 8 distinct OCR pages\n")
-    if args.chunk_chars is not None and not 64 <= args.chunk_chars <= 4000:
-        parser.exit(2, "Chunk limit must be between 64 and 4000 code points\n")
-    try:
-        result = extract(args.pdf, args.ocr_page, args.ocr_language, args.chunk_chars)
-    except (ExtractionError, OSError) as error:
-        parser.exit(2, f"{error if isinstance(error, ExtractionError) else 'Local I/O failed'}\n")
-    print(json.dumps(result, ensure_ascii=False))
-
-
-if __name__ == "__main__":
-    main()

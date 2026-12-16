@@ -26,6 +26,26 @@ def rar4(name, data, flags=0):
     return (b"Rar!\x1a\x07\x00" + block(0x73, flags, bytes(6))
             + block(0x74, 0x8000, metadata + name) + data + block(0x7B, 0, b""))
 
+def rar5(name, data, flags=0):
+    # https://www.rarlab.com/technote.htm — original synthetic stored fixture.
+    def vint(value):
+        chunks = bytearray()
+        while value > 127:
+            chunks.append((value & 127) | 128)
+            value >>= 7
+        return bytes(chunks + bytes((value,)))
+
+    def block(header):
+        contents = vint(len(header)) + header
+        return struct.pack("<I", crc32(contents)) + contents
+
+    member = (b"\x02\x02" + vint(len(data)) + b"\x04" + vint(len(data))
+              + vint(stat.S_IFREG | 0o644) + struct.pack("<I", crc32(data))
+              + b"\x00\x01" + vint(len(name)) + name)
+    return (b"Rar!\x1a\x07\x01\x00" + block(b"\x01\x00" + vint(flags))
+            + block(member) + data + block(b"\x05\x00\x00"))
+
+
 
 class ArchiveTests(TestCase):
     def setUp(self):
