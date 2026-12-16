@@ -36,3 +36,5 @@ TF0-0 初期設計PR。第一弾をPDF AudioBook・LLM人物分析/統合・CV S
 - PASS: 合成音声IDと一時SQLiteで21件。本人・作品・版の照合、ナレーターと承認済み人物枠、権利確認済み日本語IrodoriのID/版、再オープン時の永続化、古い更新の拒否、配役変更履歴。
 - installed ControlDeck v0.393 の `backend/app/addon_runtime/ai.py` には `ai.inference` 認可と `local_only` / `require_provenance` を指定できる `/complete` がある。これは独立したSonicForge呼び出し権限ではない。 `files.py` のファイルgrantも、TaleForgeの作品・音声認可を自動的に証明しない。登録・トークン発行、アクター紐付けと作品ACL、音声の正規の一覧と権利情報、認可付き別アドオン呼び出しを隔離Hostで確認するまで本番結合しない。
 - NOT TESTED: 実Gateway呼び出し、実SonicForge音声一覧・試聴・発話、実UI。SQLiteに音声素材や認証トークンは保存しない。
+
+- TF1 contextual-cast isolated backend contract: local-only gateway port, bounded JSON/verbatim evidence, separate reviewed canonical roster with aliases and reviewed speaker decisions, exact-scope/passage verification, unknown rather than implicit fallback, single render snapshot of cast IDs and revisions, separate performance tags. Only synthetic regression run; no production Host adapter, end-to-end LLM/CV, UI or EPUB acceptance in this slice.
