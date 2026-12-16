@@ -27,3 +27,7 @@ TF0-0 初期設計PR。第一弾をPDF AudioBook・LLM人物分析/統合・CV S
 ### TF1-2a ページ境界を保つ原文チャンク
 - PASS: 合成CLI/単体計13件。日本語・結合文字・絵文字・空白を脱落なく再構成、段落境界優先、上限、ページ位置、未承認OCRの除外を確認。
 - 未実装: OCRのユーザー承認を別revisionとして保存、認可scope付き取り込み、認証済みlocal-only Gatewayの呼び出し、原文範囲を根拠とする人物schemaと名寄せ。抽出・OCRのローカルCLIは外部サービスに転用しない。
+
+### TF1-1c 入力形式の拡張
+- PASS: 非root Ubuntuで `./tf.sh tests -v` 27件。既存PDFに加え、EPUBのspineと日本語TXT、DOCX本文、ZIP/CBZの自然順とJPEG、単巻の非圧縮RAR4/RAR5内PNGを同一CLIから検証。画像の選択範囲、過大画像の拒否、OCR候補の原文・チャンク分離を確認。
+- NOT TESTED: 圧縮/solid RARの互換性、縦書き漫画の読み順、実Word/実機UI、Hostの認可付きファイル取り込み、TTS。ネイティブアーカイブ処理の専用隔離が済むまでHostやHTTPへ公開しない。旧仕様のPDF優先と既存のアドオン間境界は保持。

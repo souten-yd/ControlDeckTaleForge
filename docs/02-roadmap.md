@@ -14,7 +14,8 @@
 | TF1-5 | Irodori-TTS実合成、batch/ASR QA、失敗のみ再試行、チェックポイント、区間キャッシュ・取消・再起動 |
 | TF1-6 | 章WAV/M4B章・表紙、音声結合/検証、再生位置・原文同期、scoped export |
 | TF1-7 | Forge UI Kit、installed-host実ブラウザ、日英/明暗/320/1280/Expert、長編実機聴取、性能評価、署名配布、契約凍結 |
-| TF2 | EPUB/TXT追加、漫画のコマ・OCR・話者・ボイスコミック |
+| TF1-1c | DRMなしのEPUB/TXT/DOCX入力とZIP/RARの画像ページ取り込み。画像OCR候補と原文の分離 |
+| TF2 | 漫画のコマ・吹き出し・話者・ボイスコミック |
 | TF3 | SonicForge音響ドラマ（BGM/SE） |
 | TF4 | 原画維持の2.5D・口パク・瞬き |
 | TF5 | MediaForge彩色・挿絵・ビジュアルノベル |

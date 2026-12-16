@@ -1,6 +1,6 @@
 # TaleForge 基本仕様
 
-状態: TF0設計提案。第一弾は**PDF小説 → 原文抽出 → LLM Gatewayによる人物分析・話者分割・名寄せ統合 → CV Studio → SonicForge Irodori-TTS → AudioBook**。PDF（テキスト埋込・画像スキャン・日本語縦書き）を優先。EPUB/TXT、漫画・映像は共通モデルを活かして後続拡張する。詳細は06-audiobook-cv-studio.md。
+状態: TF0設計提案。第一弾は**PDF小説 → 原文抽出 → LLM Gatewayによる人物分析・話者分割・名寄せ統合 → CV Studio → SonicForge Irodori-TTS → AudioBook**。PDF（テキスト埋込・画像スキャン・日本語縦書き）を優先。入力はDRMなしのEPUB・TXT等の小説形式と、ZIP/RARに収めたPNG/JPEGページにも広げる。画像はページの取り込みが先で、漫画のコマ・話者解析や映像化とは別段階とする。詳細は06-audiobook-cv-studio.md。
 
 ## 目的
 原作を変更せず忠実に朗読する。地の文はナレーター、会話・独白はキャラクター別。巻を跨いで人物、固有名詞の読み、声、時点情報を維持。人間の修正を優先。単一朗読とフルキャストを用意。脚色・要約は別モードとして後続で扱い、原文忠実モードに混ぜない。
