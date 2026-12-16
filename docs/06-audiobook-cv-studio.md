@@ -50,3 +50,6 @@ TaleForge durable parent jobが各章/発話を管理。voice.cast synth（20行
 - [SonicForge voice-cast-request](https://github.com/souten-yd/ControlDeckSonicForge/blob/main/schemas/voice-cast-request.json) blob 412c8298f3e7dabd7f08dfff7a23b4ebe38aaf3d
 - [SonicForge generate-batch-request](https://github.com/souten-yd/ControlDeckSonicForge/blob/main/schemas/generate-batch-request.json) blob 27df712ebc63ba959cf2a74e4cca39e76db33183
 確認はソース/公開schemaの範囲。実機への適用、Add-on間の正式委譲、抽出公開経路、音質は未検証。
+
+## 7. TF1-1a ローカル抽出の先行実装
+Host連携前に、利用者自身が起動するCLIのみで、権利確認済みDRM-free PDFの埋込テキストをPopplerで抽出する。HTTP、共有、外部送信、OCRは提供しない。固定実行ファイル・上限付き私有作業領域を使い、原本SHAとページ別文字列のオフセット、抽出元/版、要確認状態を標準出力へ返す。CLIのローカル結果をホスト共有素材とみなさない。画像ページは要OCR、文字順・ルビ・縦書きは未確認扱いとする。

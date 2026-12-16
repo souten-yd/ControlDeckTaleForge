@@ -13,3 +13,8 @@ TF0-0 初期設計PR。第一弾をPDF AudioBook・LLM人物分析/統合・CV S
 | 署名Release/マージ | 未実施 | マイルストーン未達 |
 
 次: TF0-1。Hostの抽出・Gateway・SonicForgeへの正式なowner-scoped invocation/asset取得・voice.castの実測。依存不足は別PR。実装PR前に必要な契約を確定。
+
+### TF1-1a 開発CLI（初期計画PRに積む分離スライス）
+- PASS: Ubuntuで `./tf.sh tests -v` 5件（実Poppler、架空PDFの抽出、空白ページ、権利確認、入力境界）。原文をネットワークに送るコードなし。
+- NOT TESTED: 縦書き・ルビ・OCR・章認識・実機Host連携・ソースgrants・Gateway・SonicForge・UI。TF0-1/TF0-2の公開契約・Host認可調査は並行して必要。
+- 安全境界: 単一ユーザーのローカルCLIに限定。外部提供する解析器のサンドボックスを代替しない。ネットワーク公開しない。

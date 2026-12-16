@@ -1,6 +1,6 @@
 # 品質・受入手順
 
-AGENTS.mdとControlDeck/MediaForge/SonicForgeの受入規約に従う。文書PRは設計整合レビューのみ（実機試験の成功とは別）。将来 tf.sh tests run --suite backend|e2e|all、tf.sh doctor、tf.sh ui-check、tf.sh release-check を単一入口へ実装する。現時点ではコマンド未実装。ControlDeckのtestharnessを版固定し利用し、既存suite/fixtureを探してから追加。CIは原則 workflow_dispatch。試験はisolated temp data dir/別port/架空・許諾素材、GPU試験は明示opt-in。
+AGENTS.mdとControlDeck/MediaForge/SonicForgeの受入規約に従う。文書PRは設計整合レビューのみ（実機試験の成功とは別）。将来 tf.sh tests run --suite backend|e2e|all、tf.sh doctor、tf.sh ui-check、tf.sh release-check を単一入口へ実装する。先行抽出CLIの合成試験は `tf.sh tests`。testharness統合および他の受入コマンドは未実装。ControlDeckのtestharnessを版固定し利用し、既存suite/fixtureを探してから追加。CIは原則 workflow_dispatch。試験はisolated temp data dir/別port/架空・許諾素材、GPU試験は明示opt-in。
 
 ## 評価
 | 領域 | 受入証拠 |
