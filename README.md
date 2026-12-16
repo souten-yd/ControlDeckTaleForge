@@ -30,3 +30,15 @@ Ubuntuなどで Python 3.11+ と Poppler（`poppler-utils`）が必要。信頼�
 明示した空ページのみOCR候補を作るには、`tesseract-ocr` と `tesseract-ocr-jpn`（英語指定なら `tesseract-ocr-eng`）を用意して `--ocr-page 2` を指定します。候補は `ocr.candidate` に保存され、原文欄は変わりません。合成OCR試験にはPillow、DejaVu Sans、Noto Sans CJKが必要です。
 
 原文をページごとの上限付きチャンクとして出す場合は `--chunk-chars 1200` を指定します（64〜4000 Unicodeコードポイント）。`chunking.chunks` の `page` と半開区間の `offset_start` / `offset_end` は同ページの `pages[].text` を参照します。候補OCRは混ぜず、空ページ・OCRのみのページはチャンク化しません。
+
+### ローカル音声パッケージ（TF1-6試作）
+
+権利確認済みの手元のPCM16 WAV（同じサンプルレート・チャンネル数）を順番に連結します。M4Bには作品名と章名・時刻を保存し、WAVは音声のみです。M4BにはローカルのFFmpegが必要です。
+
+```sh
+./tf.sh package-audio --rights-confirmed --title '作品名' \
+  --chapter '第一章' /absolute/01.wav --chapter '第二章' /absolute/02.wav \
+  --output /absolute/book.m4b
+```
+
+入力は最大64章・合計128 MiB、既存出力の上書きはしません。同じディレクトリの非公開一時領域で作成し、完成後だけ公開します。表紙、配役、Irodori合成、ホストの権限付き書き出し、長編の再開やプレイヤーは対象外です。テストにはローカルのFFmpegとffprobeが必要です。
