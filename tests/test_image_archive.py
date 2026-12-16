@@ -1,6 +1,6 @@
 import base64
 from pathlib import Path
-import runpy
+import sys
 import stat
 import struct
 from tempfile import TemporaryDirectory
@@ -8,11 +8,12 @@ from unittest import TestCase
 from zipfile import ZipFile, ZipInfo
 from zlib import crc32
 
-lib = runpy.run_path(str(Path(__file__).resolve().parents[1] / "backend/image_archive.py"))
-inspect = lib["inspect_archive"]
-read = lib["read_archive_page"]
-read_many = lib["read_archive_pages"]
-Error = lib["ImageArchiveError"]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from backend.image_archive import (ImageArchiveError as Error, inspect_archive as inspect,
+                                       read_archive_page as read, read_archive_pages as read_many)
+finally:
+    sys.path.pop(0)
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/6X+mfsAAAAASUVORK5CYII=")
 

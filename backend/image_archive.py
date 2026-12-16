@@ -3,7 +3,6 @@ from contextlib import contextmanager
 import ctypes as c
 from dataclasses import dataclass
 import hashlib
-from io import BytesIO
 import os
 from pathlib import Path
 import re
@@ -11,7 +10,9 @@ import stat
 import struct
 import zlib
 import unicodedata
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, BadZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile
+
+from .zip_bounds import bounded_zip
 
 MAX_ARCHIVE = 128 * 1024**2
 MAX_PAGE = 24 * 1024**2
@@ -174,23 +175,6 @@ class _Rar:
         raise ImageArchiveError("RAR member exceeds declared size")
 
 
-def _zip(data):
-    # Bound the central directory before ZipFile builds its entry index.
-    at = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
-    if at < 0 or len(data) - at < 22:
-        raise ImageArchiveError("ZIP end record missing")
-    disk, central_disk, here, total, length, offset, comment = struct.unpack_from(
-        "<4H2IH", data, at + 4)
-    if (disk or central_disk or here != total or total > MAX_ENTRIES
-        or length > 4 * 1024**2 or offset + length != at or at + 22 + comment != len(data)):
-        raise ImageArchiveError("Split, ZIP64, oversized or malformed ZIP is unsupported")
-    z = ZipFile(BytesIO(data))
-    if len(z.infolist()) != total:
-        z.close()
-        raise ImageArchiveError("ZIP member count mismatch")
-    return z
-
-
 def _zip_members(z):
     for i, item in enumerate(z.infolist()):
         kind = stat.S_IFMT(item.external_attr >> 16)
@@ -253,7 +237,7 @@ def inspect_archive(path, *, rights_confirmed=False):
             with _Rar(data) as source:
                 pages = _inventory(source.members())
         else:
-            with _zip(data) as source:
+            with bounded_zip(data, MAX_ENTRIES) as source:
                 pages = _inventory(_zip_members(source))
         return ImageArchive(hashlib.sha256(data).hexdigest(), tuple(p for _, p in pages))
 
@@ -300,7 +284,7 @@ def read_archive_pages(path, page_numbers, *, expected_sha256, rights_confirmed=
                 else:
                     raise ImageArchiveError("RAR page missing from snapshot")
         else:
-            with _zip(data) as source:
+            with bounded_zip(data, MAX_ENTRIES) as source:
                 wanted = _selected(_inventory(_zip_members(source)), numbers)
                 for n, (index, page) in wanted.items():
                     with source.open(source.infolist()[index]) as member:

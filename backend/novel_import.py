@@ -1,7 +1,6 @@
 """Local novel text intake; no filesystem extraction or network access."""
 from contextlib import contextmanager
 import hashlib
-import io
 import os
 from pathlib import PurePosixPath
 import re
@@ -9,11 +8,11 @@ import stat
 from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
-if __package__:
-    from .extract import ExtractionError, MAX_PDF, MAX_PAGES, MAX_TEXT, source_chunks
-else:
-    from extract import ExtractionError, MAX_PDF, MAX_PAGES, MAX_TEXT, source_chunks
+from .zip_bounds import bounded_zip
+
+from .extract import ExtractionError, MAX_PDF, MAX_PAGES, MAX_TEXT, source_chunks
 
 BLOCK = frozenset("p div h1 h2 h3 h4 h5 h6 li blockquote section article tr hr".split())
 SKIP = frozenset("script style rt rp svg math noscript iframe template".split())
@@ -96,7 +95,7 @@ def chapter_text(body):
 
 @contextmanager
 def zip_reader(content):
-    with zipfile.ZipFile(io.BytesIO(content)) as bundle:
+    with bounded_zip(content, 4096) as bundle:
         entries = bundle.infolist()
         if len(entries) > 4096 or sum(x.file_size for x in entries) > 256 * 1024**2:
             fail()
@@ -104,7 +103,7 @@ def zip_reader(content):
         for entry in entries:
             name = safe_member(entry.orig_filename.rstrip("/") if entry.is_dir() else entry.orig_filename)
             file_type = stat.S_IFMT(entry.external_attr >> 16)
-            if (name in seen or entry.flag_bits & 1
+            if (name in seen or entry.flag_bits & 0x41 or entry.volume
                     or file_type not in (0, stat.S_IFREG, stat.S_IFDIR)
                     or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
                 fail()
@@ -254,7 +253,7 @@ def extract_novel(source, *, rights_confirmed, chunk_chars=None):
                   "review": "check_reading_order" if value.strip() else "needs_review"}
                  for index, (value, method) in enumerate(reader(content), 1)]
     except (KeyError, ValueError, ET.ParseError, zipfile.BadZipFile, OSError, RuntimeError,
-            NotImplementedError, EOFError):
+            NotImplementedError, EOFError, zlib.error):
         fail()
     if not any(page["text"].strip() for page in pages):
         fail()
