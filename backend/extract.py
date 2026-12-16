@@ -65,7 +65,28 @@ def ocr_candidate(root, page, language):
         candidate.unlink(missing_ok=True)
 
 
-def extract(source, ocr_pages=(), language="jpn"):
+def source_chunks(entries, maximum):
+    """Partition each nonempty page exactly; offsets index Python Unicode strings."""
+    for entry in entries:
+        original = entry["text"]
+        if not original.strip():
+            continue
+        index = 0
+        while index < len(original):
+            end = min(index + maximum, len(original))
+            if end < len(original):
+                floor = index + maximum // 2
+                for delimiter in ("\n\n", "\n", "。", "！", "？"):
+                    boundary = original.rfind(delimiter, floor, end)
+                    if boundary >= 0:
+                        end = boundary + len(delimiter)
+                        break
+            yield {"page": entry["page"], "offset_start": index, "offset_end": end,
+                   "text": original[index:end], "review": entry["review"]}
+            index = end
+
+
+def extract(source, ocr_pages=(), language="jpn", chunk_chars=None):
     if not source.is_absolute():
         raise ExtractionError("Specify an absolute PDF path")
     try:
@@ -106,11 +127,17 @@ def extract(source, ocr_pages=(), language="jpn"):
             if not page.strip() and index in ocr_pages:
                 entry["ocr"] = ocr_candidate(root, index, language)
             entries.append(entry)
-    return {
+    result = {
         "schema": 1, "classification": "local_only", "rights": "user_attested",
         "source_sha256": hashlib.sha256(content).hexdigest(),
         "pages": entries,
     }
+    if chunk_chars is not None:
+        result["chunking"] = {"offset_unit": "unicode_code_point",
+                              "max_chars": chunk_chars,
+                              "source": "embedded_text",
+                              "chunks": list(source_chunks(entries, chunk_chars))}
+    return result
 
 
 def main():
@@ -118,14 +145,17 @@ def main():
     parser.add_argument("--rights-confirmed", required=True, action="store_true")
     parser.add_argument("--ocr-page", type=int, action="append", default=[])
     parser.add_argument("--ocr-language", choices=("jpn", "eng"), default="jpn")
+    parser.add_argument("--chunk-chars", type=int)
     parser.add_argument("pdf", type=Path)
     args = parser.parse_args()
     if os.geteuid() == 0:
         parser.exit(2, "Do not run PDF extraction as root\n")
     if len(args.ocr_page) > MAX_OCR_PAGES or len(set(args.ocr_page)) != len(args.ocr_page):
         parser.exit(2, "Specify at most 8 distinct OCR pages\n")
+    if args.chunk_chars is not None and not 64 <= args.chunk_chars <= 4000:
+        parser.exit(2, "Chunk limit must be between 64 and 4000 code points\n")
     try:
-        result = extract(args.pdf, args.ocr_page, args.ocr_language)
+        result = extract(args.pdf, args.ocr_page, args.ocr_language, args.chunk_chars)
     except (ExtractionError, OSError) as error:
         parser.exit(2, f"{error if isinstance(error, ExtractionError) else 'Local I/O failed'}\n")
     print(json.dumps(result, ensure_ascii=False))

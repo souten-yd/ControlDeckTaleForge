@@ -112,3 +112,22 @@ class Extract(unittest.TestCase):
         self.assertEqual(page["ocr"]["status"], "review_required")
         self.assertIn("青い海", page["ocr"]["candidate"].replace(" ", ""))
         self.assertEqual(page["text"].strip(), "")
+
+    def test_chunks_round_trip_cli_without_ocr_candidates(self):
+        result = self.call("--rights-confirmed", "--chunk-chars", "64", "--ocr-page", "2",
+                           "--ocr-language", "eng", self.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(result.stdout)
+        chunking = manifest["chunking"]
+        self.assertEqual(chunking["source"], "embedded_text")
+        self.assertEqual(chunking["offset_unit"], "unicode_code_point")
+        for entry in manifest["pages"]:
+            chunks = [item for item in chunking["chunks"] if item["page"] == entry["page"]]
+            self.assertEqual("".join(item["text"] for item in chunks), entry["text"] if entry["text"].strip() else "")
+            for item in chunks:
+                self.assertEqual(entry["text"][item["offset_start"]:item["offset_end"]], item["text"])
+                self.assertLessEqual(len(item["text"]), 64)
+
+    def test_chunk_bounds(self):
+        for limit in ("0", "63", "4001"):
+            self.assertEqual(self.call("--rights-confirmed", "--chunk-chars", limit, self.path).returncode, 2)

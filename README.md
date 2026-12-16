@@ -28,3 +28,5 @@ Ubuntuなどで Python 3.11+ と Poppler（`poppler-utils`）が必要。信頼�
 抽出結果は原文を含むローカルJSONです。共有ログやネットワークへ送らないでください。画像のみのページは `needs_ocr`、文字を取得したページも `check_reading_order` です。これは埋込テキスト検証用で、OCR・CV Studio・音声生成・ControlDeck連携は未提供です。
 
 明示した空ページのみOCR候補を作るには、`tesseract-ocr` と `tesseract-ocr-jpn`（英語指定なら `tesseract-ocr-eng`）を用意して `--ocr-page 2` を指定します。候補は `ocr.candidate` に保存され、原文欄は変わりません。合成OCR試験にはPillow、DejaVu Sans、Noto Sans CJKが必要です。
+
+原文をページごとの上限付きチャンクとして出す場合は `--chunk-chars 1200` を指定します（64〜4000 Unicodeコードポイント）。`chunking.chunks` の `page` と半開区間の `offset_start` / `offset_end` は同ページの `pages[].text` を参照します。候補OCRは混ぜず、空ページ・OCRのみのページはチャンク化しません。

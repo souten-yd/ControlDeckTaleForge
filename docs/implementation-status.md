@@ -23,3 +23,7 @@ TF0-0 初期設計PR。第一弾をPDF AudioBook・LLM人物分析/統合・CV S
 - PASS: 実Poppler + Tesseract。日本語横書き/英語画像、候補と原文の分離、無指定・埋込ページの非実行、無効ページ選択を合成CLI試験で確認。
 - Host確認（導入v0.393、d07593b0の読み取りのみ）: `addon_runtime/gateway.py` は能力情報、`files.py` はgrantのメタ/内容を公開。汎用ランタイムに別アドオンのタスク実行またはPDF抽出専用のルートは確認できない。ControlDeckルーター外のユーザー用経路やSonicForgeへ資格情報を転用しない。次は隔離Hostでアクター付き合成ファイルgrantとlocal-only文字推論を確認し、SonicForge委譲は別途明示仕様を確定する。実利用データ/トークン/本番は未変更。
 - NOT TESTED: 日本語縦書き、ルビ、章、bbox、回転、混在スキャン、復旧、長編負荷、UI、Irodori。
+
+### TF1-2a ページ境界を保つ原文チャンク
+- PASS: 合成CLI/単体計13件。日本語・結合文字・絵文字・空白を脱落なく再構成、段落境界優先、上限、ページ位置、未承認OCRの除外を確認。
+- 未実装: OCRのユーザー承認を別revisionとして保存、認可scope付き取り込み、認証済みlocal-only Gatewayの呼び出し、原文範囲を根拠とする人物schemaと名寄せ。抽出・OCRのローカルCLIは外部サービスに転用しない。
