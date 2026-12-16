@@ -1,4 +1,5 @@
 """Local novel text intake; no filesystem extraction or network access."""
+from contextlib import contextmanager
 import hashlib
 import io
 import os
@@ -93,7 +94,8 @@ def chapter_text(body):
     return re.sub(r"\n{3,}", "\n\n", re.sub(r" *\n *", "\n", "".join(out))).strip()
 
 
-def epub_text(content):
+@contextmanager
+def zip_reader(content):
     with zipfile.ZipFile(io.BytesIO(content)) as bundle:
         entries = bundle.infolist()
         if len(entries) > 4096 or sum(x.file_size for x in entries) > 256 * 1024**2:
@@ -102,11 +104,11 @@ def epub_text(content):
         for entry in entries:
             name = safe_member(entry.orig_filename.rstrip("/") if entry.is_dir() else entry.orig_filename)
             file_type = stat.S_IFMT(entry.external_attr >> 16)
-            if name in seen or entry.flag_bits & 1 or file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+            if (name in seen or entry.flag_bits & 1
+                    or file_type not in (0, stat.S_IFREG, stat.S_IFDIR)
+                    or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
                 fail()
             seen.add(name)
-        if "META-INF/encryption.xml" in seen:
-            fail()
         remaining = MAX_TEXT
 
         def read(name):
@@ -121,6 +123,13 @@ def epub_text(content):
             remaining -= len(result)
             return result
 
+        yield read, seen
+
+
+def epub_text(content):
+    with zip_reader(content) as (read, seen):
+        if "META-INF/encryption.xml" in seen:
+            fail()
         if read("mimetype") != b"application/epub+zip":
             fail()
         root = xml(read("META-INF/container.xml"))
@@ -157,6 +166,62 @@ def epub_text(content):
             yield chapter_text(body), "epub_spine"
 
 
+def docx_text(content):
+    types_ns = "{http://schemas.openxmlformats.org/package/2006/content-types}"
+    word = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    rel_ns = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+    rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+    with zip_reader(content) as (read, seen):
+        if any(name.casefold().endswith("vbaproject.bin") for name in seen):
+            fail()
+        types = xml(read("[Content_Types].xml"))
+        if types.tag != types_ns + "Types":
+            fail()
+        declarations = [item.get("ContentType") for item in types.findall(types_ns + "Override")
+                        if item.get("PartName") == "/word/document.xml"]
+        if declarations != ["application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"]:
+            fail()
+        rels = xml(read("_rels/.rels"))
+        if rels.tag != rel_ns + "Relationships":
+            fail()
+        docs = [rel for rel in rels.findall(rel_ns + "Relationship") if rel.get("Type") == rel_type]
+        if len(docs) != 1 or docs[0].get("TargetMode", "Internal") != "Internal" or docs[0].get("Target") not in (
+                "word/document.xml", "/word/document.xml"):
+            fail()
+        tree = xml(read("word/document.xml"))
+    if tree.tag != word + "document":
+        fail()
+    body = tree.find(word + "body")
+    if body is None:
+        fail()
+
+    out = []
+    stack = [(body, False)]
+    skip = {word + name for name in ("del", "moveFrom", "drawing", "pict", "rubyPr", "rt", "object")}
+    supported_structure = {word + name for name in (
+        "body", "p", "r", "tbl", "tr", "tc", "hyperlink", "ins", "moveTo", "ruby", "rubyBase",
+        "sdt", "sdtContent", "smartTag")}
+    while stack:
+        node, closing = stack.pop()
+        if node.tag in skip:
+            continue
+        if node.tag == word + "altChunk" or node.tag.endswith("}AlternateContent"):
+            fail()
+        if closing:
+            if node.tag == word + "p":
+                out.append("\n")
+        elif node.tag == word + "t":
+            out.append(node.text or "")
+        elif node.tag == word + "tab":
+            out.append("\t")
+        elif node.tag in (word + "br", word + "cr"):
+            out.append("\n")
+        elif node.tag in supported_structure:
+            stack.append((node, True))
+            stack.extend((child, False) for child in reversed(node))
+    yield "".join(out), "docx_body"
+
+
 def plain_text(content):
     if content.startswith((b"\xff\xfe", b"\xfe\xff")):
         value = content.decode("utf-16")
@@ -177,7 +242,7 @@ def extract_novel(source, *, rights_confirmed, chunk_chars=None):
         raise ExtractionError("Confirm the right to use this source")
     if chunk_chars is not None and (type(chunk_chars) is not int or not 64 <= chunk_chars <= 4000):
         raise ExtractionError("Chunk limit must be between 64 and 4000 code points")
-    reader = {".txt": plain_text, ".epub": epub_text}.get(source.suffix.lower())
+    reader = {".txt": plain_text, ".epub": epub_text, ".docx": docx_text}.get(source.suffix.lower())
     if reader is None:
         fail()
     content = source_bytes(source)
