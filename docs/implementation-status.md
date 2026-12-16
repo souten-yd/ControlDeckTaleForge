@@ -1,0 +1,15 @@
+# 実装状況・証拠台帳
+
+TF0-0 初期設計PR。第一弾をPDF AudioBook・LLM人物分析/統合・CV Studio・Irodoriに変更。
+
+| 項目 | 状態 | 証拠/制約 |
+|---|---|---|
+| 空repo初期化 | 実施 | READMEのみ 1fd9849b11be4b61e29992ea73455c03b4674ad3 |
+| 開発規約・設計・PR計画 | 文書化 | 本PR |
+| 上流AGENTS/SDK/公開schema/抽出コード | 確認 | docs/05,06の参照先とblob SHA |
+| 公開PDF抽出経路・Add-on間認可/asset | NOT TESTED | 実機/API調査が必要 |
+| アプリ、CV Studio、TTS、PDF抽出 | 未実装 | TF0-1以降 |
+| テスト/build/CI/実機/独立Opusレビュー | NOT TESTED | 文書のみ、CI原則不要 |
+| 署名Release/マージ | 未実施 | マイルストーン未達 |
+
+次: TF0-1。Hostの抽出・Gateway・SonicForgeへの正式なowner-scoped invocation/asset取得・voice.castの実測。依存不足は別PR。実装PR前に必要な契約を確定。
