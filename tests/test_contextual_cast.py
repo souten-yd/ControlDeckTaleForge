@@ -110,3 +110,14 @@ class ContextualTest(unittest.TestCase):
                     '[{"extra":1}]','[]'+' '*100000):
             with self.assertRaises(InvalidEvidence):
                 parse_proposals(bad)
+
+    def test_rejects_duplicate_render_turn_and_mismatched_pair(self):
+        batch = self.propose(self.p1)
+        turn = ReviewedTurn(self.chunk, batch, self.a, self.p1)
+        with self.assertRaises(InvalidEvidence):
+            plan_turns(actor=self.scope, cast=self.cast, turns=(turn, turn))
+        text = self.text.replace('入って」', '入って』')
+        improper = replace(self.p1, turn=replace(self.a, quote='「入って』'))
+        with self.assertRaises(InvalidEvidence):
+            propose(actor=self.scope, grant=replace(self.grant,text_digest=sha256(text.encode()).hexdigest()),
+              chunk=replace(self.chunk,text=text), roster=self.roster, clock=9, gateway=Fake([improper]))

@@ -98,7 +98,7 @@ def propose(*, actor: Scope, grant: Grant, chunk: SourceChunk, clock: int,
                 or p.kind == 'person' and p.person_id is not None
                 or p.kind == 'alias' and p.person_id is None
                 or p.kind == 'speaker' and (not _span(chunk.text, p.turn)
-                    or p.turn.quote[0] not in '「『“"' or p.turn.quote[-1] not in '」』”"')
+                    or len(p.turn.quote) < 3 or dict(zip('「『“"', '」』”"')).get(p.turn.quote[0]) != p.turn.quote[-1])
                 or p.kind != 'speaker' and p.turn is not None
                 or p.delivery not in ('neutral', 'whisper', 'tense', 'warm')):
             raise InvalidEvidence('Invalid proposal evidence')
@@ -117,11 +117,17 @@ def plan_turns(*, actor: Scope, turns: tuple[ReviewedTurn, ...],
                cast: CastStore) -> tuple[PlannedTurn, ...]:
     if not 1 <= len(turns) <= 10000:
         raise InvalidEvidence('Invalid render batch size')
+    if any(t.batch.scope != actor for t in turns):
+        raise AccessDenied('Render batch scope mismatch')
     # Pin one revision/version snapshot for the whole render, including all scenes.
     bindings = {b.slot: b for b in cast.bindings(actor=actor, project=actor)}
     if any(t.batch.roster != turns[0].batch.roster for t in turns):
         raise InvalidEvidence('Use one reviewed roster throughout a render')
-    return tuple(_plan(actor, t.source, t.batch, t.turn, t.confirmed, bindings) for t in turns)
+    planned = tuple(_plan(actor, t.source, t.batch, t.turn, t.confirmed, bindings) for t in turns)
+    ordered = sorted(planned, key=lambda t: (t.page, t.start, t.end))
+    if any(a.page == b.page and a.end > b.start for a, b in zip(ordered, ordered[1:])):
+        raise InvalidEvidence('Duplicate or conflicting render spans')
+    return planned
 
 
 def _plan(actor, current, batch, turn, confirmed, bindings):
