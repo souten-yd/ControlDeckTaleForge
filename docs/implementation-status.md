@@ -36,3 +36,7 @@ TF0-0 初期設計PR。第一弾をPDF AudioBook・LLM人物分析/統合・CV S
 - PASS: 合成音声IDと一時SQLiteで21件。本人・作品・版の照合、ナレーターと承認済み人物枠、権利確認済み日本語IrodoriのID/版、再オープン時の永続化、古い更新の拒否、配役変更履歴。
 - installed ControlDeck v0.393 の `backend/app/addon_runtime/ai.py` には `ai.inference` 認可と `local_only` / `require_provenance` を指定できる `/complete` がある。これは独立したSonicForge呼び出し権限ではない。 `files.py` のファイルgrantも、TaleForgeの作品・音声認可を自動的に証明しない。登録・トークン発行、アクター紐付けと作品ACL、音声の正規の一覧と権利情報、認可付き別アドオン呼び出しを隔離Hostで確認するまで本番結合しない。
 - NOT TESTED: 実Gateway呼び出し、実SonicForge音声一覧・試聴・発話、実UI。SQLiteに音声素材や認証トークンは保存しない。
+
+### TF0-1 Host権限境界の隔離実測
+- ControlDeck v0.394の実FastAPIルートを合成ファイル/トークン/推論で確認。既存57件と追加6件合格。
+- 接続BLOCKED: TaleForge作品ACL、誤更新・取消の実行時拘束、SonicForgeへの正式な用途/所有者付き委譲と出力grantは未接続。詳細は[証拠台帳](08-host-scope-proof.md)。実GPU、本番、ネット送信やリリースはなし。
