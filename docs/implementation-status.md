@@ -31,3 +31,8 @@ TF0-0 初期設計PR。第一弾をPDF AudioBook・LLM人物分析/統合・CV S
 ### TF1-2b 人物・話者候補の合成契約
 - PASS: 合成アダプター使用の17件（従来の抽出/OCR/チャンク13件と追加4件）。異なるowner・作品・原本版、期限・用途違い、local-onlyなし、座標/本文変更を推論前に拒否。原文にない引用と上限超過候補を拒否し、同名人物は自動統合しない。
 - NOT TESTED: 実ControlDeckの認証・ファイルgrant・アクター伝播、信頼済みlocal-only推論、永続IDおよび統合/分割イベント、UI・人物精度・Irodori。合成Grant/clockは認証資料ではなく、実Hostから検証済みの値を取得するまではCLI/HTTPへ露出させない。
+
+### TF1-4a CV Studioの配役台帳
+- PASS: 合成音声IDと一時SQLiteで21件。本人・作品・版の照合、ナレーターと承認済み人物枠、権利確認済み日本語IrodoriのID/版、再オープン時の永続化、古い更新の拒否、配役変更履歴。
+- installed ControlDeck v0.393 の `backend/app/addon_runtime/ai.py` には `ai.inference` 認可と `local_only` / `require_provenance` を指定できる `/complete` がある。これは独立したSonicForge呼び出し権限ではない。 `files.py` のファイルgrantも、TaleForgeの作品・音声認可を自動的に証明しない。登録・トークン発行、アクター紐付けと作品ACL、音声の正規の一覧と権利情報、認可付き別アドオン呼び出しを隔離Hostで確認するまで本番結合しない。
+- NOT TESTED: 実Gateway呼び出し、実SonicForge音声一覧・試聴・発話、実UI。SQLiteに音声素材や認証トークンは保存しない。
