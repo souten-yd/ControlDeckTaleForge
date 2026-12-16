@@ -16,3 +16,13 @@
 - [第一弾 AudioBook / CV Studio 詳細設計](docs/06-audiobook-cv-studio.md)
 - [実装状況](docs/implementation-status.md)
 - [課題](docs/ISSUES.md)
+
+## PDFテキスト抽出の開発用CLI
+Ubuntuなどで Python 3.11+ と Poppler（`poppler-utils`）が必要。信頼でき、処理する権利のあるPDFのみを非rootのシェルで処理してください。
+
+```sh
+./tf.sh extract --rights-confirmed /absolute/path/book.pdf
+./tf.sh tests -v
+```
+
+抽出結果は原文を含むローカルJSONです。共有ログやネットワークへ送らないでください。画像のみのページは `needs_ocr`、文字を取得したページも `check_reading_order` です。これは埋込テキスト検証用で、OCR・CV Studio・音声生成・ControlDeck連携は未提供です。
