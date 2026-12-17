@@ -20,3 +20,8 @@ TF0-0 初期設計PR。第一弾（M0）を文字の小説（TXT・EPUB・ルビ
 - PASS: `sh tf.sh tests` 14件（manifest の形・委譲先がSonicForgeの実在contribution・GPUリースなし、health、権利確認、所有者スコープ、Jobの木・冪等・状態遷移・外部Job IDは1回だけ・再起動で interrupted、委譲口の拒否と偽SonicForge、audio_package）。
 - 構成: `addon.json`（`delegations` は Host委譲PRの形に合わせる暫定。Hostの schema が確定するまで登録しない）・`backend/`（`backend.xxx` パッケージに統一）・`tf.sh`（bootstrap/serve/doctor/tests/package-audio）。ポート 9150 は暫定（Host側の予約を確認してから確定）。
 - NOT TESTED: 実Host登録、委譲の実機、画面（空のページのみ）、testharness統合。`audio_package` は試作のまま（TF1-6 で作り直し）。
+
+### TF1-1 取り込み（ブランチ tf1/text-import）
+- PASS: `sh tf.sh tests` 40件（うち取り込み 26件）。自作の青空文庫形式の文章と合成EPUBで、ルビの分離（本文に読みが残らない・位置が本文に一致）、暗黙/｜つきの親文字、見出し注記→章（部つき）、章の規則・固定長への後退、UTF-8/BOM/UTF-16/cp932、EPUB の `<ruby>`・`<rb>`対・nav/NCX・DOCTYPE・日本語の改行、ENTITY・暗号化・パス逸脱・symlink の拒否。
+- 保存の形: `text`（読みなしの連続本文）・`ruby`（surface/reading/start/end）・`reading_entries`（作品の読み辞書。同じ表記で読みが割れたら conflict を立てて人が決める）・`chapters`（本文を隙間なく覆う。method と part）・`annotations`/`colophon`（本文から外したが捨てない）。
+- NOT TESTED: 実在の青空文庫作品・実EPUB（本文を fixture に置かない決まりのため、手元実物の評価は別途）、SonicForge `/addon/v1/readings` への実送信、画面。外字（※［＃…］）は未解決のまま警告に残す。画像アーカイブ・RAR・DOCX は取り込まない（TF2）。
