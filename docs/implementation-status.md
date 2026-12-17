@@ -1,6 +1,6 @@
 # 実装状況・証拠台帳
 
-TF0-0 初期設計PR。第一弾をPDF AudioBook・LLM人物分析/統合・CV Studio・Irodoriに変更。
+TF0-0 初期設計PR。第一弾（M0）を文字の小説（TXT・EPUB・ルビ）→ ナレーター1声 → M4B に改訂（2026-12-18）。PDF・人物ごとの声は M1 以降。
 
 | 項目 | 状態 | 証拠/制約 |
 |---|---|---|
@@ -12,4 +12,6 @@ TF0-0 初期設計PR。第一弾をPDF AudioBook・LLM人物分析/統合・CV S
 | テスト/build/CI/実機/独立Opusレビュー | NOT TESTED | 文書のみ、CI原則不要 |
 | 署名Release/マージ | 未実施 | マイルストーン未達 |
 
-次: TF0-1。Hostの抽出・Gateway・SonicForgeへの正式なowner-scoped invocation/asset取得・voice.castの実測。依存不足は別PR。実装PR前に必要な契約を確定。
+次: 骨組み（TF0-2）→ 取り込み（TF1-1）。Host委譲の口は別チームのControlDeck PR待ち（01参照）。
+
+実装メモは各PRでこの表に1行ずつ足す（06 には書かない）。

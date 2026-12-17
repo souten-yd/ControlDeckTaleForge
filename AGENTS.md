@@ -15,6 +15,11 @@ Host契約の正は現行 ControlDeck の実装と対象実機。次いで本書
 - asyncイベントループで同期DB/HTTP/大きなI/Oを待たない。DB sessionを外部往復中に保持しない。worker障害はcoreから分離。エラーを握り潰さず状態・再試行方法を返す。
 - 全生成物にsource revision・lineage・model/engine/version・license・QA・digestを記録。fakeはfakeと明示。権利、互換性、品質、実測で確認できない機能は利用不可を明示する。
 
+## 第一弾の守り（2026-12-18）
+- 1冊目（M0: 文字の小説をナレーター1声でM4B）が通るまで、通しの道に乗らないPRを作らない。
+- fixtureは自作の文章（青空文庫の書式を真似る）か著作権切れの作品だけ。買った本・その解析結果を置かない。
+- OCR・TTS・採点・読み辞書のエンジンを持たない（Host・SonicForgeの公開の口を使う）。
+
 ## UI
 - SonicForgeのForge UI Kit（正本 frontend/kit）を版固定して利用、変更は正本へ別PR。React/TypeScript、日英辞書、Host theme/locale/route/safe area/動き抑制、opaque iframeに従う。localStorage/sessionStorage/cookieを自前利用しない。サーバー設定を正とする。
 - 作る・ライブラリ・状況、設定は歯車。主要操作2ステップ以内、主操作一つ。普段の操作のみ表示し、詳細は単一のエキスパート。隠れた設定は無断適用しない。要対応/停止/権限/失敗は常に可視。node graphを主UIにしない。

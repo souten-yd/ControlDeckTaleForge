@@ -1,24 +1,26 @@
-# 第一弾 AudioBook ロードマップ
+# ロードマップ（2026-12-18 改訂）
 
-1 PR = 独立スライス。各PRで上流契約・既存コード・品質・実機証拠を記録。TF0-0は計画だけ。未検証の必須項目はdraftで保持。
+1 PR = 独立スライス。各PRで上流契約・既存コード・品質・実機証拠を記録。**1冊目が通るまで、通しの道に乗らないPRを作らない。** 順序は「ナレーター1声で1冊」を先に通し、Hostの委譲・長編Job・連結の3つの難所を実物で確かめる。
 
-| PR | 実装範囲・受入条件 |
-|---|---|
-| TF0-0 | 規約、PDF優先の第一弾仕様、CV Studio、境界、受入計画（本PR） |
-| TF0-1 | Host Gateway/公開抽出経路、SonicForge voice.cast・generate・asset授受の契約スパイク。owner-scoped実HTTP、負の認可試験、必要なら別Host汎用PR |
-| TF0-2 | 軽量core・独立data dir・health・tf.sh・testharness・fake adapters、永続Job/owner-scoped DB/grant |
-| TF1-1 | PDF取込、テキスト抽出→OCR→必要箇所のみGateway VLM。縦書き、段組み、ルビ、章、原文位置、確認UI、ページ再開 |
-| TF1-2 | 文章/場面分割、LLM Gatewayの人物候補抽出、話者候補、人物別根拠と暫定ID、golden fixture |
-| TF1-3 | 全巻人物名寄せ・統合/分割/別名、話者再割当、Story Bible、読み辞書、手動修正ロック、全体整合レビュー |
-| TF1-4 | CV Studio：候補設計・試聴・比較・登録・配役、ナレーター、感情参照、SonicForge voice.cast/list/create、読み辞書、voice ID固定 |
-| TF1-5 | Irodori-TTS実合成、batch/ASR QA、失敗のみ再試行、チェックポイント、区間キャッシュ・取消・再起動 |
-| TF1-6 | 章WAV/M4B章・表紙、音声結合/検証、再生位置・原文同期、scoped export |
-| TF1-7 | Forge UI Kit、installed-host実ブラウザ、日英/明暗/320/1280/Expert、長編実機聴取、性能評価、署名配布、契約凍結 |
-| TF2 | EPUB/TXT追加、漫画のコマ・OCR・話者・ボイスコミック |
-| TF3 | SonicForge音響ドラマ（BGM/SE） |
-| TF4 | 原画維持の2.5D・口パク・瞬き |
-| TF5 | MediaForge彩色・挿絵・ビジュアルノベル |
-| TF6 | 絵コンテ、動画、原作照合、部分再生成 |
-| TF7 | FrameDeck/NAS・先行生成・シリーズ連携 |
+## 段（マイルストーン）
+| 段 | 内容 | 完成条件 |
+|---|---|---|
+| M0 | 文字の小説（TXT・青空文庫形式、EPUB・ルビ付き）→ ナレーター1声 → 章つきM4B | 青空文庫1作で「ファイルを選ぶ→まず1章を作る」の2手で音が出る。全編の完走、途中で止めて再開、M4Bを手持ちのアプリで聴ける |
+| M1 | 人物ごとの声: 規則の発話分割＋LLM Gatewayの話者づけ（ID→人物）、配役台帳、CV Studio（声づくりは SonicForge `voice.cast`）、読み辞書。シリーズ共通の声（旧#10 §12）もここ以降 | 青空文庫2〜3作の人手ラベルで話者の正解率・unknown率を測定。配役変更で作り直す行数と見込み時間を表示 |
+| M2 | 埋込テキストPDF（`-layout` の有無を実測して比較）、ページ→位置の対応 | 青空文庫を組んだ自作PDFで欠落・重複0 |
+| M3 | スキャンPDF・縦書き（OCRはHostの公開の読み取り口を使う。TaleForgeはOCRエンジンを持たない）・複数巻の名寄せ・Story Bible | 実測F1を記録してから採用 |
+| 後続 | 原文同期プレイヤー・しおり、署名つきRelease、画像アーカイブ・DOCX、漫画・ボイスコミック、音響ドラマ、2.5D、MediaForge、FrameDeck/NAS | 各段で再評価 |
 
-TF1完成条件: DRM-free日本語PDF（埋込/スキャン/縦書き各fixture）から原文確認、人物統合、配役、実Irodori、M4B生成、再生・復旧を通し、品質/負荷を評価。MediaForgeはTF1の必須依存にしない。未達でリリースしない。
+## M0 の PR 列
+| 順 | PR | 範囲・受入 |
+|---|---|---|
+| 0 | TF0-0 | 規約、計画（本PR。設計レビューの P0 を反映） |
+| 1 | Host: 委譲の口 | ControlDeck側の別PR（別チーム）。宣言・許可・invoke・asset受け取り・負の試験。実機結合の前提 |
+| 2 | TF0-2 骨組み | `addon.json`・FastAPI常駐・SQLite・health・Jobの形・`tf.sh`・偽SonicForge/偽Gateway。import方式は `backend.xxx` パッケージ1つ |
+| 3 | TF1-1 取り込み | TXT・EPUB。ルビ（本文と読みを分離）・章・連続テキスト。青空文庫形式の自作fixture |
+| 4 | TF1-5 発話分割＋生成Job | 規則で発話に切る。親Job（本）→章→束（`generate.batch` 50発話）。再開・キャッシュ・失敗のみ再試行・見積り（まず1章） |
+| 5 | TF1-6 書き出し | 章ごとAAC→連結（stream copy）→M4B。間・音量の均し。検査はffprobe |
+| 6 | TF1-7 画面A | 「作る」画面と進み具合。実機で青空文庫1作を通す |
+
+## 数字の目安（実測で置き換える）
+文庫1冊は約10〜12万字・音声で5〜6時間。発話数 ≒ 字数/25、`generate.batch` は50件まで → 12万字で約100回の呼び出し。実時間比と50件が時間切れ（Host実行の600秒）に収まるかを手順4の前に1回測り、収まらなければ束を小さくする。全体を1本のWAVにしない（`wave` は4GBで壊れる）。上限は「1冊」を通る値を実測で決める。

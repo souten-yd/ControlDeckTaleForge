@@ -2,7 +2,7 @@
 
 | ID | 優先 | 内容 | 解決条件 |
 |---|---|---|---|
-| TF-I01 | Blocker | Add-on間の認可付き実行/asset移送、PDF抽出公開経路が未確認 | installed Hostで正負の実HTTP、必要なら汎用Host別PR |
+| TF-I01 | Blocker（実機結合のみ） | Add-on間の委譲: 旧#9で「口が無い」と確認。ControlDeck側で `delegations` + `POST /addon/v1/delegate/...` を別PRで作成中。PDF抽出公開経路はM2/M3で再確認 | Host委譲PRのマージ後、installed Hostで正負の実HTTP（PR番号をここに記載）。それまでは偽のSonicForgeで試験 |
 | TF-I02 | High | Irodori GPU/CPU・voice.cast・長文品質 | capability、試聴/ASR、実測、無断fallbackなし |
 | TF-I03 | High | NovelExpander/Converterの再利用 | golden比較、権利と依存監査 |
 | TF-I04 | High | Forge UI Kit/testharness/署名の版 | 正本とHost照合、隔離E2E |
