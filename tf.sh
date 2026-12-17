@@ -8,7 +8,8 @@ else PY=python3; fi
 case "${1:-}" in
   bootstrap) python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt;;
   serve|doctor) cmd=$1; shift; exec "$PY" -I -c 'import sys; sys.path.insert(0, "."); from backend.__main__ import main; main(sys.argv[1:])' "$cmd" "$@";;
+  import) shift; exec "$PY" -I -c 'import sys; sys.path.insert(0, "."); from backend.novel_import_cli import main; main()' "$@";;
   package-audio) shift; exec "$PY" -I -c 'import sys; sys.path.insert(0, "."); from backend.audio_package import main; main()' "$@";;
   tests) shift; exec "$PY" -I -m unittest discover -s tests -t . "$@";;
-  *) printf '%s\n' 'Usage: tf.sh bootstrap | serve | doctor | tests | package-audio --help' >&2; exit 2;;
+  *) printf '%s\n' 'Usage: tf.sh bootstrap | serve | doctor | import --rights-confirmed /abs/book.txt|.epub | tests | package-audio --help' >&2; exit 2;;
 esac
