@@ -89,17 +89,17 @@ class Core(unittest.TestCase):
 
 
 class Delegation(unittest.TestCase):
-    def test_host_route_refuses_until_it_exists(self):
+    def test_host_route_refuses_when_not_configured(self):
         with self.assertRaises(DelegationUnavailable):
-            HostDelegation().call("sonic-forge", "agent", "sonic.generate.batch", {}, job_id="j")
+            HostDelegation().call("sonic-forge", "agent_tools", "sonic.generate.batch", {}, job_id="j")
 
     def test_fake_sonicforge_batch_bounds(self):
         f = FakeSonicForge()
-        out = f.call("sonic-forge", "agent", "sonic.generate.batch", {"items": [{}] * 3}, job_id="j")
+        out = f.call("sonic-forge", "agent_tools", "sonic.generate.batch", {"items": [{}] * 3}, job_id="j")
         self.assertTrue(out["fake"])
         self.assertEqual(len(out["items"]), 3)
         with self.assertRaises(ValueError):
-            f.call("sonic-forge", "agent", "sonic.generate.batch", {"items": [{}] * 51}, job_id="j")
+            f.call("sonic-forge", "agent_tools", "sonic.generate.batch", {"items": [{}] * 51}, job_id="j")
 
 
 if __name__ == "__main__":

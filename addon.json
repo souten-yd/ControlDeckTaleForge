@@ -25,15 +25,15 @@
   "delegations": [
     {
       "addon": "sonic-forge",
-      "kind": "workflow",
+      "kind": "workflow_executors",
       "contribution": "sonic.voice.cast",
-      "purpose": { "ja": "人物の声づくり（M1）", "en": "Cast character voices (M1)" }
+      "reason": "登場人物の声を割り当てるため（M1。M0 では呼ばない）"
     },
     {
       "addon": "sonic-forge",
-      "kind": "agent",
+      "kind": "agent_tools",
       "contribution": "sonic.generate.batch",
-      "purpose": { "ja": "台詞・地の文の音声生成", "en": "Generate speech for the book" }
+      "reason": "小説の発話を束ねて音声にするため"
     }
   ],
   "contributions": {
