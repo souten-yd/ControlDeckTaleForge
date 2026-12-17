@@ -11,6 +11,7 @@ import wave
 
 MAX_BYTES = 128 * 1024 * 1024
 MAX_CHAPTERS = 64
+FFMPEG = "/usr/bin/ffmpeg"
 
 
 def metadata(s):
@@ -73,11 +74,12 @@ def package(output, title, chapters):
             tags_path = folder / "chapters.ffmeta"
             tags_path.write_text("\n".join(tags) + "\n", encoding="utf-8")
             result = folder / "book.m4b"
-            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+            subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-protocol_whitelist", "file",
                             "-f", "wav", "-i", str(joined), "-protocol_whitelist", "file",
                             "-f", "ffmetadata", "-i", str(tags_path), "-map", "0:a:0",
                             "-map_metadata", "1", "-map_chapters", "1", "-c:a", "aac",
-                            "-b:a", "96k", "-f", "mp4", str(result)], timeout=180, check=True,
+                            "-b:a", "96k", "-f", "mp4", str(result)], timeout=180, check=True, cwd=folder,
+                           env={"PATH": "/usr/bin", "LC_ALL": "C", "HOME": str(folder)},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         os.link(result, output, follow_symlinks=False)
 
