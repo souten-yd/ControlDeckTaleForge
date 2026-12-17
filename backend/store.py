@@ -1,4 +1,5 @@
 """SQLite store (SQLAlchemy Core, parameterised). Every query is scoped by owner."""
+import json
 from pathlib import Path
 import time
 import uuid
@@ -37,6 +38,14 @@ jobs = sa.Table(
 )
 
 
+books = sa.Table(
+    "books", meta,
+    sa.Column("work_id", sa.String, sa.ForeignKey("works.id"), primary_key=True),
+    sa.Column("owner", sa.String, nullable=False),
+    sa.Column("body", sa.Text, nullable=False),  # import result as JSON (text, ruby, chapters, reading_entries)
+)
+
+
 class Store:
     def __init__(self, path: Path | str):
         if str(path) != ":memory:":
@@ -62,3 +71,18 @@ class Store:
             r = c.execute(sa.select(works).where(works.c.owner == owner,
                                                  works.c.id == work_id)).mappings().first()
         return dict(r) if r else None
+
+    def save_book(self, owner: str, work_id: str, result: dict) -> None:
+        if self.get_work(owner, work_id) is None:
+            raise KeyError("unknown work")
+        body = json.dumps({k: result[k] for k in ("text", "ruby", "chapters", "reading_entries")},
+                          ensure_ascii=False)
+        with self.engine.begin() as c:
+            c.execute(sa.delete(books).where(books.c.work_id == work_id, books.c.owner == owner))
+            c.execute(sa.insert(books).values(work_id=work_id, owner=owner, body=body))
+
+    def get_book(self, owner: str, work_id: str) -> dict | None:
+        with self.engine.connect() as c:
+            r = c.execute(sa.select(books.c.body).where(books.c.owner == owner,
+                                                       books.c.work_id == work_id)).first()
+        return json.loads(r[0]) if r else None
