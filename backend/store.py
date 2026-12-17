@@ -1,0 +1,64 @@
+"""SQLite store (SQLAlchemy Core, parameterised). Every query is scoped by owner."""
+from pathlib import Path
+import time
+import uuid
+
+import sqlalchemy as sa
+
+meta = sa.MetaData()
+
+works = sa.Table(
+    "works", meta,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("owner", sa.String, nullable=False),
+    sa.Column("title", sa.String, nullable=False),
+    sa.Column("classification", sa.String, nullable=False),  # always local_only for now
+    sa.Column("created", sa.Float, nullable=False),
+)
+
+jobs = sa.Table(
+    "jobs", meta,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("owner", sa.String, nullable=False),
+    sa.Column("work_id", sa.String, sa.ForeignKey("works.id"), nullable=False),
+    sa.Column("parent_id", sa.String, sa.ForeignKey("jobs.id")),
+    sa.Column("kind", sa.String, nullable=False),            # book | chapter | batch
+    sa.Column("state", sa.String, nullable=False),
+    sa.Column("operation_key", sa.String, nullable=False),   # idempotency within an owner
+    sa.Column("input_rev", sa.String, nullable=False),       # digest of the inputs this job read
+    sa.Column("external_job_id", sa.String),                 # accepted remote job; never resent
+    sa.Column("done", sa.Integer, nullable=False, default=0),
+    sa.Column("total", sa.Integer, nullable=False, default=0),
+    sa.Column("wait_reason", sa.String),
+    sa.Column("error", sa.String),
+    sa.Column("created", sa.Float, nullable=False),
+    sa.Column("updated", sa.Float, nullable=False),
+    sa.UniqueConstraint("owner", "operation_key"),
+)
+
+
+class Store:
+    def __init__(self, path: Path | str):
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.engine = sa.create_engine(f"sqlite:///{path}", future=True)
+        meta.create_all(self.engine)
+
+    def create_work(self, owner: str, title: str) -> dict:
+        row = {"id": uuid.uuid4().hex, "owner": owner, "title": title,
+               "classification": "local_only", "created": time.time()}
+        with self.engine.begin() as c:
+            c.execute(sa.insert(works).values(**row))
+        return row
+
+    def list_works(self, owner: str) -> list[dict]:
+        with self.engine.connect() as c:
+            rows = c.execute(sa.select(works).where(works.c.owner == owner)
+                             .order_by(works.c.created)).mappings().all()
+        return [dict(r) for r in rows]
+
+    def get_work(self, owner: str, work_id: str) -> dict | None:
+        with self.engine.connect() as c:
+            r = c.execute(sa.select(works).where(works.c.owner == owner,
+                                                 works.c.id == work_id)).mappings().first()
+        return dict(r) if r else None

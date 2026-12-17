@@ -1,0 +1,22 @@
+{
+ "workflow": [
+  "sonic.speech.synthesize",
+  "sonic.speech.transcribe",
+  "sonic.audio.generate",
+  "sonic.music.generate",
+  "sonic.voice.cast"
+ ],
+ "agent": [
+  "sonic.capabilities",
+  "sonic.generate",
+  "sonic.generate.batch",
+  "sonic.voice.create",
+  "sonic.voice.list",
+  "sonic.voice.delete",
+  "sonic.pipeline",
+  "sonic.transcribe",
+  "sonic.inspect",
+  "sonic.pack"
+ ],
+ "_source": "ControlDeckSonicForge addon.json v0.15.0 (ids only)"
+}
