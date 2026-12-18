@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 import tempfile
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from . import jobs, utterances
@@ -32,6 +32,8 @@ class GenerateSettings:
     max_chars: int = utterances.MAX_CHARS
     pause_ms: int = 350
     quality: str = "balanced"
+    # utterance id -> voice id for the lines a cast character reads (CV studio). Everything else: the narrator.
+    voices: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if not self.narrator_voice_id:
@@ -40,8 +42,19 @@ class GenerateSettings:
             raise ValueError("batch_size must be 1-50")
 
 
+def voice_of(u, s: GenerateSettings) -> str:
+    return s.voices.get(u["id"]) or s.narrator_voice_id
+
+
+def _cast_key(us, s: GenerateSettings) -> str:
+    """What the cast adds to a key over these utterances. Empty without a cast, so keys made before stay valid."""
+    pairs = [f"{u['id']}={s.voices[u['id']]}" for u in us if s.voices.get(u["id"])]
+    return hashlib.sha256("\0".join(pairs).encode()).hexdigest()[:12] if pairs else ""
+
+
 def _tag(u, s: GenerateSettings):
-    return hashlib.sha256(f"{u['speak']}\0{s.narrator_voice_id}\0{s.quality}".encode()).hexdigest()[:8]
+    # the audio key holds the voice that reads this utterance: a changed cast remakes only the lines it touches
+    return hashlib.sha256(f"{u['speak']}\0{voice_of(u, s)}\0{s.quality}".encode()).hexdigest()[:8]
 
 
 def audio_path(root: Path, work_id: str, u, s: GenerateSettings) -> Path:
@@ -49,7 +62,7 @@ def audio_path(root: Path, work_id: str, u, s: GenerateSettings) -> Path:
 
 
 def chapter_path(root: Path, work_id: str, ci: int, us, s: GenerateSettings) -> Path:
-    key = utterances.digest(us, f"{s.narrator_voice_id}{s.quality}{s.pause_ms}")
+    key = utterances.digest(us, f"{s.narrator_voice_id}{s.quality}{s.pause_ms}{_cast_key(us, s)}")
     return root / work_id / "chapters" / f"c{ci + 1:03d}-{key}.wav"
 
 
@@ -131,7 +144,7 @@ def _finish(store, owner, job_id, ok, error=None, done=None):
 
 def _items(chunk, s: GenerateSettings):
     return [{"task": "speech.tts.synthesize",
-             "input": {"text": u["speak"], "voice_id": s.narrator_voice_id},
+             "input": {"text": u["speak"], "voice_id": voice_of(u, s)},
              "quality": s.quality, "content_language": "ja", "output": {"format": "wav"}} for u in chunk]
 
 
@@ -196,7 +209,7 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
         raise jobs.JobError("book not imported")
     us = utterances.split_book(book, max_chars=settings.max_chars)
     sel = select_chapters(book, chapters)
-    book_key = utterances.digest(us, f"{settings.narrator_voice_id}{settings.quality}{settings.batch_size}")
+    book_key = utterances.digest(us, f"{settings.narrator_voice_id}{settings.quality}{settings.batch_size}{_cast_key(us, settings)}")
     bjob = jobs.create(store, owner, work_id, "book", f"book:{work_id}:{book_key}:{sel}", book_key, total=len(sel))
     started_book = _begin(store, owner, bjob)
     report, aborted, stopped = [], None, False
@@ -207,7 +220,7 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
             stopped = True
             break
         cus = [u for u in us if u["chapter"] == ci]
-        ckey = utterances.digest(cus, f"{settings.narrator_voice_id}{settings.quality}{settings.batch_size}")
+        ckey = utterances.digest(cus, f"{settings.narrator_voice_id}{settings.quality}{settings.batch_size}{_cast_key(cus, settings)}")
         chunks = [cus[i:i + settings.batch_size] for i in range(0, len(cus), settings.batch_size)]
         cjob = jobs.create(store, owner, work_id, "chapter", f"chapter:{work_id}:{ci}:{ckey}", ckey,
                            parent_id=bjob["id"], total=len(chunks))
@@ -220,7 +233,7 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
             if should_stop and should_stop():
                 stopped = True
                 break
-            bk = utterances.digest(chunk, f"{settings.narrator_voice_id}{settings.quality}")
+            bk = utterances.digest(chunk, f"{settings.narrator_voice_id}{settings.quality}{_cast_key(chunk, settings)}")
             batch = jobs.create(store, owner, work_id, "batch", f"batch:{work_id}:{ci}:{bi}:{bk}", bk,
                                 parent_id=cjob["id"], total=len(chunk))
             try:

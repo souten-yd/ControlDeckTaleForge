@@ -156,10 +156,12 @@ class Workspace:
         """The narrator choices. SonicForge's voice list is not a declared delegation yet
         (`sonic.voice.list` is absent from addon.json and a delegation needs a Host Job), so the
         real answer is the one configured default voice; the fake offers two to exercise the picker."""
+        saved = [{"id": v["voice_id"], "name": v["name"], "cv_id": v["id"]} for v in self.cv_voices_fn()["voices"]] if self.cv_voices_fn else []
         if self.fake:
-            return {"source": "fake", "voices": FAKE_VOICES, "default": self.default_voice()}
+            return {"source": "fake", "voices": FAKE_VOICES + saved, "default": self.default_voice()}
         vid = self.default_voice()
-        return {"source": "default", "voices": [{"id": vid, "name": ""}] if vid else [], "default": vid}
+        base = [{"id": vid, "name": ""}] if vid and all(v["id"] != vid for v in saved) else []
+        return {"source": "default", "voices": base + saved, "default": vid}
 
     def work_prefs(self, work_id: str) -> dict:
         saved = self.store.get_prefs(self.owner, f"work:{work_id}")
@@ -172,7 +174,11 @@ class Workspace:
         voice = wp["voice_id"] or self.default_voice()
         if not voice:
             return None
-        return generate.GenerateSettings(narrator_voice_id=voice, batch_size=wp["batch_size"], pause_ms=wp["pause_ms"])
+        return generate.GenerateSettings(narrator_voice_id=voice, batch_size=wp["batch_size"], pause_ms=wp["pause_ms"],
+                                         voices=self.voice_map_fn(work_id))
+
+    voice_map_fn = staticmethod(lambda work_id: {})   # CV studio: utterance id -> voice id of the cast (set by the app)
+    cv_voices_fn = None                                # CV studio: the saved voices, offered to the narrator as well
 
     # ------------------------------------------------------------ import / edits
 
@@ -295,13 +301,14 @@ class Workspace:
         per = plan["per"]
         if gs is None:
             return ["empty" if not us else "none" for us in per], [0] * len(per)
-        key = (gs.narrator_voice_id, gs.quality, gs.pause_ms, gs.batch_size)
+        key = (gs.narrator_voice_id, gs.quality, gs.pause_ms, gs.batch_size,
+               generate._cast_key([u for us in per for u in us], gs))   # the cast is part of what "done" means
         names = plan["names"].get(key)
         if names is None:
             names = {"audio": [[generate.audio_path(self.root, work_id, u, gs).name for u in us] for us in per],
                      "chapter": [generate.chapter_path(self.root, work_id, ci, us, gs) for ci, us in enumerate(per)],
                      "op": [f"chapter:{work_id}:{ci}:" + utterances.digest(
-                         us, f"{gs.narrator_voice_id}{gs.quality}{gs.batch_size}") for ci, us in enumerate(per)]}
+                         us, f"{gs.narrator_voice_id}{gs.quality}{gs.batch_size}{generate._cast_key(us, gs)}") for ci, us in enumerate(per)]}
             plan["names"] = {key: names}
         try:
             have = {e.name for e in (self.root / work_id / "audio").iterdir()}
