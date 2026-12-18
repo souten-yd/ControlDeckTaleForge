@@ -6,10 +6,14 @@ M0 gives every utterance to the narrator. Each utterance has a stable id from ch
 text offset, so the same text always yields the same ids (resume depends on it).
 
 `text` is the book text; `speak` is what the voice reads: ruby spans fully inside the utterance are
-replaced by their readings (positions come from the import, so no guessing).
+replaced by their readings (positions come from the import, so no guessing). Where a surface's
+reading was settled by a person (`book["reading_dict"]`, TF-I08 (c)) it also applies to the same surface
+written without ruby, anywhere in the book; ruby always wins over the dictionary.
 """
 import hashlib
 import re
+
+from .ruby import char_class
 
 MAX_CHARS = 120   # conservative single-take length; SonicForge's schema sets no text limit
 OPEN = {"「": "」", "『": "』"}
@@ -89,15 +93,68 @@ def _split_soft(text, s, e, limit):
     return out
 
 
-def speak_text(text, s, e, ruby):
-    """Text of [s, e) with ruby spans fully inside replaced by their reading."""
+def reading_dictionary(entries):
+    """`book["reading_dict"]` -> {first char: [(surface, reading), ...]}, longest surface first.
+    An entry is {"surface","reading","source","decided_by"}: the book's own dictionary of readings a
+    person settled (source says how it was settled). It is the form a series ledger can later take over."""
+    table = {}
+    for e in entries or []:
+        if e.get("surface") and e.get("reading"):
+            table.setdefault(e["surface"][0], []).append((e["surface"], e["reading"]))
+    for pairs in table.values():
+        pairs.sort(key=lambda p: -len(p[0]))
+    return table
+
+
+def _whole_word(text, i, j):
+    """text[i:j] is a whole run: the neighbours are not the same script as the edge they touch
+    (the same rule that picks an implicit ruby base, so 風 never matches inside 台風)."""
+    for edge, near in ((text[i], text[i - 1] if i > 0 else ""), (text[j - 1], text[j] if j < len(text) else "")):
+        cls = char_class(edge)
+        if cls and near and char_class(near) == cls:
+            return False
+    return True
+
+
+def _apply_dictionary(text, a, b, table):
+    if not table or a >= b:
+        return text[a:b]
+    out, i = [], a
+    while i < b:
+        for surface, reading in table.get(text[i], ()):
+            j = i + len(surface)
+            if j <= b and text.startswith(surface, i) and _whole_word(text, i, j):
+                out.append(reading)
+                i = j
+                break
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def speak_text(text, s, e, ruby, dictionary=None):
+    """Text of [s, e) as the voice reads it. Ruby spans fully inside are replaced by their reading and
+    win over the dictionary; a span cut by the edge stays as written. Everywhere else the book's
+    reading dictionary (see reading_dictionary) is applied, so a surface whose reading was settled
+    reads the same where the book gave no ruby."""
     out, pos = [], s
     for r in sorted(ruby, key=lambda r: r["start"]):
-        if r["start"] >= s and r["end"] <= e and r["start"] >= pos:
-            out.append(text[pos:r["start"]])
+        if r["end"] <= pos or r["start"] >= e:
+            continue
+        if r["start"] < pos:                      # begins before what is already consumed
+            pos_end = min(r["end"], e)
+            out.append(text[pos:pos_end])
+            pos = pos_end
+            continue
+        out.append(_apply_dictionary(text, pos, r["start"], dictionary))
+        if r["end"] <= e:
             out.append(r["reading"])
             pos = r["end"]
-    out.append(text[pos:e])
+        else:
+            out.append(text[r["start"]:e])
+            pos = e
+    out.append(_apply_dictionary(text, pos, e, dictionary))
     return "".join(out)
 
 
@@ -112,6 +169,7 @@ def readings_for(utterance, entries):
 def split_book(book, *, max_chars=MAX_CHARS):
     """book = import result dict. Returns utterance dicts in reading order across all chapters."""
     text, ruby = book["text"], book.get("ruby", [])
+    dictionary = reading_dictionary(book.get("reading_dict"))
     out = []
     for ci, ch in enumerate(book["chapters"]):
         seq, pos, first_line = 0, ch["start"], True
@@ -133,7 +191,7 @@ def split_book(book, *, max_chars=MAX_CHARS):
                         continue
                     out.append({"id": f"c{ci + 1:03d}-u{seq + 1:05d}-p{s}", "chapter": ci, "seq": seq,
                                 "start": s, "end": e, "kind": kind, "speaker": "narrator",
-                                "text": text[s:e], "speak": speak_text(text, s, e, ruby)})
+                                "text": text[s:e], "speak": speak_text(text, s, e, ruby, dictionary)})
                     seq += 1
     return out
 

@@ -27,7 +27,7 @@ TF0-0 初期設計PR。第一弾（M0）を文字の小説（TXT・EPUB・ルビ
 - NOT TESTED: 実在の青空文庫作品・実EPUB（本文を fixture に置かない決まりのため、手元実物の評価は別途）、SonicForge `/addon/v1/readings` への実送信、画面。外字（※［＃…］）は未解決のまま警告に残す。画像アーカイブ・RAR・DOCX は取り込まない（TF2）。
 
 ## TF1-3 発話の分割と生成の Job（tf1/utterances-and-jobs）
-- `backend/utterances.py`: 規則で段落・「」『』・地の文に分け、長い発話は文→読点→強制で分ける（既定 120 字）。ID は章・連番・本文位置。ルビは `speak` に読みで入る。SonicForge の読み辞書の口（`/addon/v1/readings`）は委譲できる contribution ではないため**未接続**（`readings_for` で発話ごとに引けるだけ）。
+- `backend/utterances.py`: 規則で段落・「」『』・地の文に分け、長い発話は文→読点→強制で分ける（既定 120 字）。ID は章・連番・本文位置。ルビは `speak` に読みで入る。本の読みの辞書 `reading_dict`（表記・読み・出典・決めた人。TF-I08 (c)）は、ルビの無い同じ表記にも本全体で効く（ルビが優先・同じ文字種に挟まれた表記は対象外＝「台風」の中の「風」は読み替えない）。SonicForge の読み辞書の口（`/addon/v1/readings`）は委譲できる contribution ではないため**未接続**（`readings_for` で発話ごとに引けるだけ）。
 - `backend/generate.py`: book → chapter → batch の Job。`sonic-forge` / `agent_tools` / `sonic.generate.batch` を束ごとに委譲（常に local_only）。既定は第 1 章だけ。済んだ束は飛ばし、失敗した束は欠けた発話だけ再送。章ごとに WAV 保存 → `export_m4b` で章つき M4B。
 - 未実測・未接続: 音声の受け取り（`fetch_audio` は偽物のみ。実機で asset→grant の道を結ぶ）・Host Job の作成（`host_job_id` は呼び出し側から）・束の大きさと所要時間・`audio_package` の合計 128 MiB 上限（長編は TF1-6 で章ごと AAC へ）。
 
