@@ -43,7 +43,11 @@ class Core(unittest.TestCase):
         self.client = TestClient(create_app(self.settings, self.store, FakeSonicForge()))
 
     def test_health(self):
-        self.assertEqual(self.client.get("/health").json()["status"], "healthy")
+        body = self.client.get("/health").json()
+        self.assertEqual(body["status"], "healthy")
+        # Host の AddonHealthReport（契約 2.0・extra=forbid）が受け付ける項目だけであること
+        self.assertEqual(body["contract_version"], "2.0")
+        self.assertLessEqual(set(body), {"status", "contract_version", "reason_code", "message", "action", "contributions", "setup"})
 
     def test_work_requires_rights_confirmation(self):
         self.assertEqual(self.client.post("/api/works", json={"title": "t", "rights_confirmed": False}).status_code, 422)
