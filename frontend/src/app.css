@@ -155,3 +155,24 @@ button.tf-rowbtn:hover { background: var(--fk-hover); }
 @media (hover: hover) and (pointer: fine) { .tf-choice kbd { display: block; } .tf-keys { display: block; } }
 .tf-more { display: flex; flex-direction: column; gap: calc(var(--fk-unit) * 3); padding: calc(var(--fk-unit) * 3); border-radius: var(--fk-radius-sm); background: var(--fk-sunk); }
 .tf-fixnote { margin: 0; padding: calc(var(--fk-unit) * 2) calc(var(--fk-unit) * 3); border-radius: var(--fk-radius-sm); background: var(--fk-ok-soft); font-size: 13px; line-height: 1.6; }
+
+/* ── CV スタジオ（声を作る・棚・人物の声） ───────────────────────────────── */
+.tf-pair { display: flex; flex-wrap: wrap; gap: calc(var(--fk-unit) * 3) calc(var(--fk-unit) * 5); align-items: flex-start; }
+.tf-pair > * { min-width: 0; }
+.tf-age { width: 88px; }
+.tf-grow { flex: 1 1 220px; min-width: 0; margin: 0; }
+.tf-audio { display: block; width: 100%; height: 40px; margin-top: 6px; }
+.tf-scroll { max-height: min(40dvh, 320px); overflow-y: auto; }
+/* 候補: 選ぶ行の中に「聞く」。鳴らすと再生の帯が行の下いっぱいに出る。 */
+.tf-cand-audio { flex: none; min-width: 0; }
+.tf-cand-audio:has(audio) { flex: 1 1 100%; }
+/* 声の行: 押すと開く／選ぶ。右に「聞く」（鳴らすと行の下に再生の帯）。 */
+.tf-cvrow { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; border-top: 1px solid var(--fk-border); }
+.tf-cvrow:first-child { border-top: 0; }
+.tf-cvrow > .tf-rowbtn { flex: 1 1 0; width: auto; border-top: 0; }
+.tf-cvrow-audio { flex: none; min-width: 0; padding-right: calc(var(--fk-unit) * 3); }
+.tf-cvrow-audio:has(audio) { flex: 1 1 100%; padding: 0 calc(var(--fk-unit) * 3) calc(var(--fk-unit) * 2); }
+.tf-entry .tf-cvrow-audio { padding: 0; margin-top: 4px; align-self: flex-start; }
+.tf-entry .tf-cvrow-audio:has(audio) { align-self: stretch; }
+.fk-btn[aria-disabled="true"] { opacity: 0.6; }
+.tf-cand-name { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }

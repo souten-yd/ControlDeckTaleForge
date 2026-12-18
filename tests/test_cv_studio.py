@@ -171,8 +171,9 @@ class Making(Base):
 
     def test_a_saved_voice_can_be_heard_with_a_typed_line_and_read_as_narrator(self):
         cv = self.designed()
-        r = self.c.post(f"/api/cv/voices/{cv['id']}/preview", json={"text": "試しに読みます。"})
-        self.assertEqual((r.status_code, r.content[:4]), (200, b"RIFF"))
+        self.code(self.c.get(f"/api/cv/voices/{cv['id']}/preview"), 404, "not_found")
+        self.ok(self.c.post(f"/api/cv/voices/{cv['id']}/preview", json={"text": "試しに読みます。"}))
+        self.assertEqual(self.c.get(f"/api/cv/voices/{cv['id']}/preview").content[:4], b"RIFF")
         item = self.batches()[-1]["body"]["items"][0]["input"]
         self.assertEqual((item["voice_id"], item["text"]), (cv["voice_id"], "試しに読みます。"))
         # "called up elsewhere": the saved voice is one of the narrator's choices
@@ -213,12 +214,12 @@ class Rights(Base):
         return self.c.put("/api/cv/reference", params=params, content=wav())
 
     def test_a_recording_is_refused_without_the_rights_check(self):
-        self.code(self.ref(rights_basis="own_voice"), 422, "rights_required")
-        self.code(self.ref(rights_basis="own_voice", rights_confirmed="false"), 422, "rights_required")
-        self.code(self.ref(rights_basis="somebody_famous", rights_confirmed="true"), 422, "rights_required")
+        self.code(self.ref(rights_basis="own_voice"), 422, "voice_rights_required")
+        self.code(self.ref(rights_basis="own_voice", rights_confirmed="false"), 422, "voice_rights_required")
+        self.code(self.ref(rights_basis="somebody_famous", rights_confirmed="true"), 422, "voice_rights_required")
         self.assertFalse((self.settings.data_dir / "cv" / "uploads").exists())                 # nothing was kept
         up = self.ok(self.ref(rights_basis="own_voice", rights_confirmed="true"), 201)
-        self.code(self.c.post("/api/cv/drafts", json={"method": "reference", "upload_id": up["upload_id"]}), 422, "rights_required")
+        self.code(self.c.post("/api/cv/drafts", json={"method": "reference", "upload_id": up["upload_id"]}), 422, "voice_rights_required")
         self.code(self.c.post("/api/cv/drafts", json={"method": "reference", "upload_id": "0" * 32, "rights_confirmed": True}), 404, "unknown_reference")
         self.assertEqual(self.fake.calls, [])                                                   # SonicForge was never asked
 

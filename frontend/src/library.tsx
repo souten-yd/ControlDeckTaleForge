@@ -1,6 +1,8 @@
-import { Badge, Button, Card, Chips, EmptyState, ErrorNotice, Field, List, ListItem, MenuButton, Notice, Progress, Row, Section, Stack, TextInput, setLocale, t, useExpert, useLocale } from "@forge/kit";
+import { Badge, Button, Card, Chips, EmptyState, ErrorNotice, Field, List, ListItem, MenuButton, Notice, Progress, Row, Section, Stack, Tabs, TextInput, setLocale, t, useExpert, useLocale } from "@forge/kit";
 import { useEffect, useState } from "react";
 import { backend, type WorkState, type WorkSummary } from "./api";
+import { ShelfView } from "./cv/shelf";
+import { cv, loadShelves } from "./cv/state";
 import { count, formatRest } from "./format";
 import { app, deleteWork, isRunning, navigate, newBook, openWork } from "./state";
 
@@ -33,19 +35,27 @@ function WorkRow({ work }: { work: WorkSummary }) {
 
 const addBook = () => { newBook(); navigate("create"); };
 
-/** 本棚。作品ごとの状態だけの、軽い一覧。 */
+/** ライブラリ。本棚（作品ごとの状態だけの軽い一覧）と、声の棚（CV スタジオで作った声）。 */
 export function LibraryView() {
   useLocale();
   const works = app.use((state) => state.works);
   const loaded = app.use((state) => state.loaded);
+  const tab = cv.use((state) => state.libraryTab);
+  const voices = cv.use((state) => state.list?.voices.length);
+  useEffect(() => { void loadShelves(); }, []);
   return (
     <div className="tf-page tf-narrow" data-tf-view="library">
-      <Section title={t("fk.library")} hint={works.length ? t("library.count", { n: works.length }) : undefined}
-        action={<Button size="sm" icon="plus" onClick={addBook}>{t("library.add")}</Button>}>
-        {!loaded ? <p className="fk-hint">{t("fk.loading")}</p>
-          : works.length === 0 ? <EmptyState action={<Button variant="primary" onClick={addBook}>{t("library.add")}</Button>}>{t("library.empty")}</EmptyState>
-          : <List>{works.map((work) => <WorkRow key={work.id} work={work} />)}</List>}
-      </Section>
+      <Tabs label={t("library.tabs")} value={tab} onChange={(next) => cv.set({ libraryTab: next })}
+        tabs={[{ value: "books", label: t("library.tab.books", { n: works.length }), icon: "library" },
+          { value: "voices", label: voices === undefined ? t("library.tab.voicesPlain") : t("library.tab.voices", { n: voices }), icon: "voice" }]} />
+      {tab === "voices" ? <ShelfView /> : (
+        <Section title={t("fk.library")} hint={works.length ? t("library.count", { n: works.length }) : undefined}
+          action={<Button size="sm" icon="plus" onClick={addBook}>{t("library.add")}</Button>}>
+          {!loaded ? <p className="fk-hint">{t("fk.loading")}</p>
+            : works.length === 0 ? <EmptyState action={<Button variant="primary" onClick={addBook}>{t("library.add")}</Button>}>{t("library.empty")}</EmptyState>
+            : <List>{works.map((work) => <WorkRow key={work.id} work={work} />)}</List>}
+        </Section>
+      )}
     </div>
   );
 }

@@ -173,11 +173,11 @@ class CvService:
     def put_reference(self, data: bytes, *, rights_basis: str, rights_confirmed: bool) -> dict:
         """Take in a recording to make a voice from. The rights are asked here, before anything is kept."""
         if rights_confirmed is not True or rights_basis not in RIGHTS:
-            raise CvError("rights_required")
+            raise CvError("voice_rights_required")
         if not data:
             raise CvError("reference_unreadable")
         if len(data) > REFERENCE_MAX_BYTES:
-            raise CvError("too_large", status=413)
+            raise CvError("reference_too_large", status=413)
         try:
             wav = generate._pcm16(data)        # whatever the phone recorded becomes PCM16 mono once
             sec = _seconds(wav)
@@ -278,7 +278,7 @@ class CvService:
             # The rights were confirmed when the recording was taken in; without that record nothing is made.
             _path, info = self._upload(str(body.get("upload_id") or ""))
             if info.get("rights_confirmed") is not True or info.get("rights_basis") not in RIGHTS or body.get("rights_confirmed") is not True:
-                raise CvError("rights_required")
+                raise CvError("voice_rights_required")
             inp.update(upload_id=body["upload_id"], rights_basis=info["rights_basis"],
                        reference_text=_clean(body.get("reference_text"), 1000))
         else:
@@ -316,6 +316,8 @@ class CvService:
     def _run_draft(self, draft_id: str, method: str, inp: dict, session: _Session):
         status, error = "failed", "voice_failed"
         try:
+            if self.fake and self.settings.fake_delay_ms:      # fake only: leave time to see the progress and to cancel
+                time.sleep(min(self.settings.fake_delay_ms * 4, 4000) / 1000)
             if method == "description":
                 cands = self._make_design(draft_id, inp, session)
             elif method == "reference":
@@ -575,6 +577,13 @@ class CvService:
         session.finish("succeeded")
         path = self._voice_dir(cv_id) / "preview.wav"
         generate._write_atomic(path, data)
+        return path
+
+    def preview_path(self, cv_id: str) -> Path:
+        self._row(cv_id)
+        path = self._voice_dir(cv_id) / "preview.wav"
+        if not path.exists():
+            raise CvError("not_found", status=404)
         return path
 
     def sonic_voices(self, host_auth: str | None = None) -> dict:

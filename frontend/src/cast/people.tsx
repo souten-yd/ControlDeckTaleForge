@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
-import { Badge, Button, Card, ExpertHint, ExpertOnly, Facts, Field, Icon, Notice, Row, Select, Sheet, Stack, TextInput, t } from "@forge/kit";
+import { Badge, Button, Card, ExpertHint, ExpertOnly, Facts, Field, Notice, Row, Select, Sheet, Stack, TextInput, t } from "@forge/kit";
 import type { Character, Ref, VoicePolicy } from "./api";
 import {
   addPerson, applyPending, cancelPending, cast, editPerson, nameOf, openSeries, previewMerge, previewPolicy, previewSplit, showLinesOf, undoLast,
   type Pending,
 } from "./state";
 import { count, formatRest } from "../format";
+import { VoiceField, VoiceTag } from "../cv/shelf";
+import { cv, loadCastVoices } from "../cv/state";
 
 const POLICIES: VoicePolicy[] = ["identity", "appearance_then_identity", "per_persona"];
 const refOf = (person: Character): Ref => ({ id: person.id, name: person.name });
@@ -64,6 +66,7 @@ function EditForm({ person, onClose }: { person: Character; onClose: () => void 
 export function PersonDetail({ person }: { person: Character }) {
   const people = cast.use((state) => state.characters);
   const pending = cast.use((state) => state.pending);
+  const workId = cast.use((state) => state.workId);
   const [editing, setEditing] = useState(false);
   const [mergeWith, setMergeWith] = useState("");
   useEffect(() => { setEditing(false); setMergeWith(""); }, [person.id]);
@@ -98,6 +101,7 @@ export function PersonDetail({ person }: { person: Character }) {
         </div>
       )}
       {pending && <ImpactBar pending={pending} />}
+      <VoiceField workId={workId} personId={person.id} />
 
       {owners.map((owner) => <Notice key={owner.id} tone="info">{t("cast.person.isPersona", { who: owner.name })}</Notice>)}
       {personas.length > 0 && (
@@ -139,7 +143,6 @@ export function PersonDetail({ person }: { person: Character }) {
       )}
       <Row wrap>
         {person.lines > 0 && <Button size="sm" data-tf-person-lines onClick={() => showLinesOf(person.id)}>{t("cast.person.showLines", { n: count(person.lines) })}</Button>}
-        <span className="tf-voice"><Icon name="voice" />{t("cast.person.voiceSoon")}</span>
       </Row>
       <ExpertHint items={[t("cast.expert.fingerprint")]} />
       <ExpertOnly>
@@ -163,6 +166,7 @@ function PersonRow({ person, selected, onSelect }: { person: Character; selected
         {names.length > 0 && <small>{names.join(t("list.sep"))}</small>}
       </span>
       <span className="tf-rowbtn-side">
+        <VoiceTag personId={person.id} />
         {person.personas.length > 0 && <Badge tone="accent">{t("cast.badge.disguise")}</Badge>}
         {person.attention_quotes > 0 && <Badge tone="warn">{t("cast.badge.attention", { n: person.attention_quotes })}</Badge>}
         <span className="fk-hint">{t("cast.person.lines", { n: count(person.lines) })}</span>
@@ -195,6 +199,10 @@ export function PeopleTab() {
   const undo = cast.use((state) => state.undo);
   const series = cast.use((state) => state.series);
   const wide = useWide();
+  const workId = cast.use((state) => state.workId);
+  const unassigned = cv.use((state) => state.castVoices?.unassigned);
+  // 人物・シリーズが変わると、効く配役も変わる（シリーズの配役は名前で引くため）。
+  useEffect(() => { void loadCastVoices(workId); }, [workId, people, series.currentId]);
   // 台詞の無い人物（見かけだけ・台帳から来た人）は後ろへ。
   const selected = people.find((person) => person.id === personId) ?? (wide ? people[0] : undefined);
   const close = () => cast.set({ personId: "", pending: null });
@@ -216,7 +224,8 @@ export function PeopleTab() {
         {plan && plan.subjects.length > 0 && (
           <p className="fk-hint" data-tf-plan>
             {t("cast.plan", { n: plan.subjects.length, names: plan.subjects.slice(0, 6).map((subject) => `${nameOf(subject)} ${count(subject.lines)}`).join(t("list.sep")) })}
-            {plan.subjects.length > 6 ? t("cast.plan.more") : ""}{t("cast.sentenceEnd")} {t("cast.plan.soon")}
+            {plan.subjects.length > 6 ? t("cast.plan.more") : ""}{t("cast.sentenceEnd")}
+            {unassigned !== undefined && ` ${unassigned > 0 ? t("cv.plan.unassigned", { n: unassigned }) : t("cv.plan.allAssigned")}`}
           </p>
         )}
         <div className="tf-entry">

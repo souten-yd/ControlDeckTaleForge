@@ -6,6 +6,7 @@ import type { Backend, ChapterState, GenerateBody, Progress, Scope, Speaker, UiP
 import { attentionItems, cleanTitle, guessTitle, importBytes } from "../core/book";
 import { ImportFailure, type Book, type Utterance } from "../core/types";
 import { splitBook } from "../core/utterances";
+import { createDemoCv } from "./cv";
 import { createDemoCast } from "./cast";
 import { SAMPLE_NAME, SAMPLE_TEXT } from "./sample";
 
@@ -206,6 +207,7 @@ export function createDemoBackend(): Backend {
     demo: true,
     host,
     cast,
+    cv: createDemoCv(cast),
     prefs: createPrefs<UiPrefs>({ defaults: saved, load: async () => saved, save: async (value) => { saved = { ...value }; } }),
     async voices(): Promise<VoiceList> {
       await waitForVoices();

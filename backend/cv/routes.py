@@ -80,8 +80,12 @@ def add(app: FastAPI, cv):
     @app.post("/api/cv/voices/{cv_id}/preview")
     async def preview(cv_id: str, body: PreviewIn, request: Request):
         auth = host_auth(request)
-        path = await run_in_threadpool(lambda: cv.preview(cv_id, body.text, auth))
-        return FileResponse(path, media_type="audio/wav", headers=AUDIO)
+        await run_in_threadpool(lambda: cv.preview(cv_id, body.text, auth))
+        return {"ready": True}       # the audio is read with GET (the screen's transport carries JSON only)
+
+    @app.get("/api/cv/voices/{cv_id}/preview")
+    def preview_audio(cv_id: str):
+        return FileResponse(cv.preview_path(cv_id), media_type="audio/wav", headers=AUDIO)
 
     @app.get("/api/cv/sonic-voices")
     async def sonic_voices(request: Request):
@@ -92,12 +96,12 @@ def add(app: FastAPI, cv):
     async def reference(request: Request, rights_basis: str = "", rights_confirmed: bool = False):
         """The recording is the raw request body. Refused before a byte is read unless the rights are confirmed."""
         if not rights_confirmed:
-            raise CvError("rights_required")
+            raise CvError("voice_rights_required")
         chunks, size = [], 0
         async for chunk in request.stream():
             size += len(chunk)
             if size > REFERENCE_MAX_BYTES:
-                raise CvError("too_large", status=413)
+                raise CvError("reference_too_large", status=413)
             chunks.append(chunk)
         return await run_in_threadpool(lambda: cv.put_reference(b"".join(chunks), rights_basis=rights_basis, rights_confirmed=True))
 

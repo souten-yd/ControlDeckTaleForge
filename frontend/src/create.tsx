@@ -7,6 +7,7 @@ import { backend, type ChapterInfo, type WorkDetail } from "./api";
 import { CastAttention, CastEntry } from "./cast/analysis";
 import { CastPage } from "./cast/page";
 import { cast } from "./cast/state";
+import { cv, loadCastVoices } from "./cv/state";
 import { count, formatRest } from "./format";
 import { app, chooseVoice, deleteWork, generate, importFile, importSample, isRunning, mergeChapter, navigate, newBook, play, stop } from "./state";
 
@@ -107,6 +108,8 @@ function VoiceCard({ work }: { work: WorkDetail }) {
   const list = voices?.voices ?? [];
   const value = choice || work.voice_id || voices?.default || "";
   const speaker = backend().speaker;
+  const castCount = cv.use((state) => (state.castWorkId === work.id ? state.castVoices?.characters.filter((row) => row.cv && row.lines > 0).length : 0) ?? 0);
+  useEffect(() => { void loadCastVoices(work.id); }, [work.id]);
   const name = (voice: { id: string; name: string }) => voice.name || t("voice.default");
   return (
     <Section title={t("voice.title")}>
@@ -117,12 +120,11 @@ function VoiceCard({ work }: { work: WorkDetail }) {
               <span className="tf-radio" data-on="true" />
               <span>{t("voice.narrator")}</span>
             </div>
-            {/* 人物ごとの読み上げ（声の割り当て）は次の段。いまは押せないことを言葉で示し、
-                先にできる準備（話者の解析・人物の整理・声の方針）の入口をすぐ下に置く。 */}
-            <div className="tf-mode" role="radio" aria-checked="false" aria-disabled="true">
-              <span className="tf-radio" />
-              <span>{t("voice.cast")}<small>{t("voice.castHint")}</small></span>
-              <Badge>{t("soon.m1")}</Badge>
+            {/* 人物ごとの声は「人物と声」で人物に声を決めると効く（決めた人物の台詞だけ、その声で読む）。
+                ここは状態を見せるだけで、入口はすぐ下に置く。 */}
+            <div className="tf-mode" role="radio" aria-checked={castCount > 0} aria-disabled="true" data-tf-cast-voices={castCount}>
+              <span className="tf-radio" data-on={castCount > 0 ? "true" : undefined} />
+              <span>{t("voice.cast")}<small>{castCount > 0 ? t("voice.castSome", { n: castCount }) : t("voice.castNone")}</small></span>
             </div>
           </div>
           <CastEntry />
