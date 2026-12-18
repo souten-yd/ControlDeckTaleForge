@@ -43,7 +43,11 @@ export interface WorkDetail extends WorkSummary {
 }
 export interface VoiceList { source: "fake" | "default" | "browser"; voices: { id: string; name: string; cv_id?: string }[]; default: string }
 export interface GenerateBody { scope: Scope; voice_id?: string; batch_size?: number; pause_ms?: number }
-export interface UiPrefs { expert: boolean; locale: string; narrator_voice_id: string }
+export interface UiPrefs { expert: boolean; locale: string; narrator_voice_id: string; /** 話者の判定に使う LLM の alias。空なら ControlDeck の既定。 */ llm_model: string }
+/** ControlDeck に登録された手元の LLM。 */
+export interface LlmModel { alias: string; display_name: string; runtime: string; loaded: boolean; thinking: boolean; vision: boolean; context_tokens: number | null }
+/** 選べる LLM と、いま使う物。`removed` は、選んでいたのに ControlDeck から無くなっていたモデル（既定に戻した）。 */
+export interface LlmChoice { source: "host" | "unavailable" | "demo"; models: LlmModel[]; selected: string; removed: string | null; reason: string | null }
 
 /** 章をその場で読み上げる口（試しの声）。本番は章ごとの音声ファイルを <audio> で鳴らす。 */
 export interface Speaker {
@@ -62,6 +66,7 @@ export interface Backend {
   host: HostBridge;
   prefs: Prefs<UiPrefs>;
   voices(): Promise<VoiceList>;
+  llmModels(): Promise<LlmChoice>;
   list(): Promise<WorkSummary[]>;
   importFile(file: File): Promise<WorkDetail>;
   importSample?(): Promise<WorkDetail>;
@@ -90,11 +95,12 @@ export function createRestBackend(): Backend {
     demo: false,
     host,
     prefs: createPrefs<UiPrefs>({
-      defaults: { expert: false, locale: "", narrator_voice_id: "" },
+      defaults: { expert: false, locale: "", narrator_voice_id: "", llm_model: "" },
       load: async () => { await host.ready; return api.get<UiPrefs>("/ui/preferences"); },
       save: (value) => api.put("/ui/preferences", value),
     }),
     voices: () => api.get("/voices"),
+    llmModels: () => api.get("/llm-models"),
     list: () => api.get("/works"),
     // 本体はそのまま送る（multipart にしない）。権利の確認は画面で済ませてから呼ぶ。
     importFile: (file) => api.request(`/works/import?name=${encodeURIComponent(file.name)}&rights_confirmed=true`, { method: "PUT", body: file }),

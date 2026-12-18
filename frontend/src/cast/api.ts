@@ -27,6 +27,9 @@ export interface AnalysisStatus {
   /** 解析の後で本文の区切りが変わった。 */
   stale?: boolean;
   config?: AnalysisConfig;
+  /** この解析が使う LLM。`alias` が空なら ControlDeck の既定。`waking` は、止まっていたモデルを Host が起こしている間。
+   *  `removed` は、選んでいたのに ControlDeck から無くなっていて既定に戻したモデル。 */
+  llm?: { alias: string; display_name: string; removed: string | null; thinking: boolean | null; waking: boolean };
   summary?: { lines?: number; attention?: number; attention_quotes?: number; calls?: number; sec?: number } | null;
 }
 export interface StageEstimate { stage: Stage; calls: number; seconds: number | null; basis: string | null }

@@ -53,6 +53,13 @@ Qwen4-35B-A3B（Q4_K_M）で、人物一覧も自動の条件。967 台詞（青
 - **記録**: 段ごとの呼び出し回数・秒・文字数・thinking の回数、来歴の見本、変装の記録数、拒否した根拠の数。
 - 本文を画面ログ・Job の結果へ出さない。データベースの中の台詞の抜粋（直しの履歴・口調の例）は手元のこの機械だけにある。
 
+### 3.3.1 使う LLM を選ぶ・起こす（2026-12-19・feat/llm-picker）
+- **噛み砕き**: 利用者「自動で LLM のゲートウェイに接続して LLM のウェークアップも使えないか」「ControlDeck で使える LLM だとなんでも使えるようにして」。言い直し＝話者の判定に使う LLM を、ControlDeck に登録された手元の LLM から選べ、止まっていれば Host が自動で起こす。置いた前提＝既定は「ControlDeck の既定」（`model` を付けない）／選んだ alias は設定（prefs の `llm_model`）に保存／無くなったモデルは既定に戻して 1 行で知らせる／一覧が読めないとき（古い Host・枠の外）は保存してある選択か既定でそのまま動く／thinking 非対応のモデルには thinking を付けない。
+- **Host の口**（ControlDeck v0.410・#1143）: `GET /api/v1/addon-runtime/tale-forge/ai/models` → `{"models": [{alias, display_name, runtime, loaded, thinking, vision, context_tokens}]}`、`/ai/complete` の任意の `model`（登録外は 400、手元と確認できなければ 403）。止まっているモデルは Host が呼び出しの中で起こす（admission と ensure_ready。最長 180 秒待つ）。TaleForge はモデルを起こさない・GPU を持たない。
+- **TaleForge**: `GET /api/llm-models` → `{source: host|unavailable, models, selected, removed, reason}`（画面の要求に Host の中継が付けた鍵で一覧を読む。鍵は保存も記録もしない）。判定の開始のときは、その実行の Host Job の資格で一覧をもう一度読み、選んだモデル・thinking の可否・起動中かを決めて `HostAI(model=…)` を作る。最初の答えが返るまでは `timeout_seconds` を上限の 300 にする（起こす時間を含むため）。Host が `model` を断ったら（400/403）`model_rejected` で失敗にし、再試行しない。
+- **待ちの表示**: 状態 `GET …/analysis` の `llm {alias, display_name, removed, thinking, waking}`。`waking` は「実行中・始めたとき止まっていた・まだ 1 つも答えが返っていない」の間だけ true。画面は「〜を起こしています（初回は 1〜2 分かかります）」を出す。「答えが返りませんでした」は、本当に失敗したとき（502/503/504・届かない）だけ。
+- 注意: 呼び出しの保存の鍵は「頼んだ内容（thinking を望んだか）」のままなので、途中でモデルを変えて続けると、済んだ呼び出しは前のモデルの答えを使う。全部を選んだモデルでやり直すなら「調べ直す」。精度（90.0%）は Qwen4 で測った値で、ほかのモデルでは測っていない。
+
 ### 3.4 API（画面は別。`/api/works/{id}/speakers/…`）
 | 操作 | 道 |
 |---|---|
