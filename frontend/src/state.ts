@@ -1,4 +1,5 @@
 import { confirmDialog, createStore, describeError, t, toast } from "@forge/kit";
+import { castRunning, loadCast } from "./cast/state";
 import { backend, type GenerateBody, type Scope, type VoiceList, type WorkDetail, type WorkSummary } from "./api";
 
 export type View = "create" | "library" | "activity" | "settings";
@@ -49,7 +50,8 @@ function setWork(work: WorkDetail): void {
     else if (state === "failed") announce(t("done.failed"), "error");
     void reloadWorks();
   }
-  backend().host.setBusy(isRunning(work));
+  backend().host.setBusy(isRunning(work) || castRunning());
+  if (!before || before.id !== work.id) void loadCast(work.id);
   schedule();
 }
 
@@ -89,6 +91,8 @@ export async function reloadAll(): Promise<void> {
   const state = app.get();
   const id = state.workId || state.works.find((work) => work.state !== "done")?.id || "";
   if (id) await openWork(id, false);
+  // 話者の解析は長い。つながり直したら、サーバーの状態から戻す。
+  if (app.get().workId) void loadCast(app.get().workId);
 }
 
 export async function openWork(id: string, show = true): Promise<void> {
@@ -104,6 +108,7 @@ export async function openWork(id: string, show = true): Promise<void> {
 export function newBook(): void {
   backend().speaker?.stop();
   app.set({ workId: "", work: null, importError: null, actionError: null, playing: null, voiceChoice: "" });
+  void loadCast("");
 }
 
 export async function importFile(file: File): Promise<void> {

@@ -6,6 +6,7 @@ import type { Backend, ChapterState, GenerateBody, Progress, Scope, Speaker, UiP
 import { attentionItems, cleanTitle, guessTitle, importBytes } from "../core/book";
 import { ImportFailure, type Book, type Utterance } from "../core/types";
 import { splitBook } from "../core/utterances";
+import { createDemoCast } from "./cast";
 import { SAMPLE_NAME, SAMPLE_TEXT } from "./sample";
 
 interface DemoWork {
@@ -14,6 +15,7 @@ interface DemoWork {
   scope: Scope; batch: number; pause: number; voice: string;
   timer: number; stopping: boolean; paused: boolean;
   spent: number; counted: number;  // 実測（秒・発話）
+  sample: boolean;                 // 見本の文章（話者の台本がある）
 }
 
 const works = new Map<string, DemoWork>();
@@ -83,11 +85,11 @@ const summary = (work: DemoWork): WorkSummary => {
   return { id: d.id, title: d.title, created: d.created, state: d.state, chars: d.chars, chapters_total: d.chapters_total, chapters_done: d.chapters_done, attention: d.attention, fake_audio: false, progress: d.progress };
 };
 
-function add(name: string, book: Book): WorkDetail {
+function add(name: string, book: Book, sample = false): WorkDetail {
   sequence += 1;
   const work: DemoWork = {
     id: `demo-${sequence}`, title: guessTitle(name, book), created: Date.now() / 1000, book, per: [], made: [],
-    scope: "first", batch: 50, pause: 350, voice: "", timer: 0, stopping: false, paused: false, spent: 0, counted: 0,
+    scope: "first", batch: 50, pause: 350, voice: "", timer: 0, stopping: false, paused: false, spent: 0, counted: 0, sample,
   };
   plan(work);
   works.set(work.id, work);
@@ -196,9 +198,14 @@ export function createDemoBackend(): Backend {
     plan(work);
     return detail(work);
   };
+  const cast = createDemoCast((id) => {
+    const work = get(id);
+    return { book: work.book, utterances: work.per.flat(), sample: work.sample, rate: work.counted && work.spent > 0 ? work.spent / work.counted : null };
+  });
   return {
     demo: true,
     host,
+    cast,
     prefs: createPrefs<UiPrefs>({ defaults: saved, load: async () => saved, save: async (value) => { saved = { ...value }; } }),
     async voices(): Promise<VoiceList> {
       await waitForVoices();
@@ -210,10 +217,10 @@ export function createDemoBackend(): Backend {
       try { return add(file.name, await importBytes(file.name, new Uint8Array(await file.arrayBuffer()))); }
       catch (error) { throw new ForgeError(error instanceof ImportFailure ? error.code : "import_failed", "", 422); }
     },
-    importSample: async () => add(SAMPLE_NAME, await importBytes(SAMPLE_NAME, new TextEncoder().encode(SAMPLE_TEXT))),
+    importSample: async () => add(SAMPLE_NAME, await importBytes(SAMPLE_NAME, new TextEncoder().encode(SAMPLE_TEXT)), true),
     detail: async (id) => detail(get(id)),
     renameWork: async (id, title) => { const work = get(id); work.title = cleanTitle(title); return detail(work); },
-    deleteWork: async (id) => { const work = get(id); clearTimeout(work.timer); works.delete(id); },
+    deleteWork: async (id) => { const work = get(id); clearTimeout(work.timer); cast.forget(id); works.delete(id); },
     async resolve(id, itemId, options = {}) {
       const work = get(id);
       const items = attentionItems(work.book);

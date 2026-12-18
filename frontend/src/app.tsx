@@ -2,6 +2,10 @@ import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expertStore, MiniProgress, setExpert, setLocale, Shell, t, useLocale, type NavItem } from "@forge/kit";
 import { backend } from "./api";
+import "./cast/messages";
+import { FixSheet } from "./cast/lines";
+import { SeriesSheet } from "./cast/page";
+import { analysisProgress, cast, castRunning, openCast, stopAnalysis } from "./cast/state";
 import { CreateView } from "./create";
 import { ActivityView, LibraryView, PageError, SettingsView } from "./library";
 import "./messages";
@@ -16,6 +20,10 @@ function App() {
   const view = app.use((state) => state.view);
   const work = app.use((state) => state.work);
   const works = app.use((state) => state.works);
+  const analysis = cast.use((state) => state.status);
+  const estimate = cast.use((state) => state.estimate);
+  const castOpen = cast.use((state) => state.open);
+  const stopAsked = cast.use((state) => state.stopAsked);
   const active = works.filter(isRunning).length || (isRunning(work) ? 1 : 0);
   const nav: NavItem<Exclude<View, "settings">>[] = [
     { id: "create", label: t("fk.create"), icon: "create" },
@@ -27,6 +35,11 @@ function App() {
     <MiniProgress count={1} onOpen={() => navigate("create")} onCancel={() => void stop()}
       job={{ id: work.id, title: work.title, state: "running", cancelRequested: work.progress.state === "stopping",
         progress: work.progress.utterances_target ? work.progress.utterances_done / work.progress.utterances_target : null }} />
+  ) : work && analysis && castRunning(analysis) && !(view === "create" && castOpen) ? (
+    // 話者の解析は長い。ほかの画面にいる間も、下の帯で見せる（押すと「人物と声」へ）。
+    <MiniProgress count={1} onOpen={() => { navigate("create"); openCast(); }} onCancel={() => void stopAnalysis()}
+      job={{ id: `cast-${work.id}`, title: t("cast.run.title", { i: analysisProgress(analysis, estimate).step, n: analysisProgress(analysis, estimate).steps, stage: t(`cast.stage.${analysis.stage || "cast"}`) }),
+        state: "running", cancelRequested: stopAsked, progress: analysisProgress(analysis, estimate).value }} />
   ) : undefined;
   return (
     <Shell title="TaleForge" nav={nav} current={view === "settings" ? null : view} onNavigate={navigate}
@@ -38,6 +51,8 @@ function App() {
       {view === "settings" && <SettingsView />}
       <AttentionSheet />
       <RenameSheet />
+      <FixSheet work={work} />
+      <SeriesSheet />
     </Shell>
   );
 }
