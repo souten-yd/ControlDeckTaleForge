@@ -78,7 +78,7 @@ systemctl --user restart control-deck-web.service        # 別プロセスで入
 
 | 確認 | 期待 | 見る場所 |
 |---|---|---|
-| サービス | `GET http://127.0.0.1:9150/health` が ok・0.1.0 | `systemctl --user status cdapp-feature-tale-forge.service` |
+| サービス | `GET http://127.0.0.1:9150/health` が `{"status":"healthy"}`（Host の起動確認は healthy か setup_required だけを受け付ける。0.1.0 は ok を返して導入に失敗した） | `systemctl --user status cdapp-feature-tale-forge.service` |
 | 取り込み | 章と「要対応」が出る。ルビは本文に残らない | TaleForge の画面 |
 | 1 章の生成 | 「まず 1 章」で生成され、聞ける（`<audio>`）。M4B が落とせる | 画面 |
 | Host Job | 実行中は Host の Job 一覧に「TaleForge: 作品名」が出て進み、終わりは succeeded（止めると canceled） | Host の Job 一覧 |
