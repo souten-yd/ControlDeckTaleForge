@@ -85,19 +85,46 @@ class HostDelegation:
 
 
 class FakeSonicForge:
-    """Records calls and answers generate.batch with one fake asset per item (clearly marked fake)."""
+    """Test double for SonicForge behind the Host route. Answers like the real generate.batch
+    (per-item index/status/asset_id; one item failing does not fail the others). Clearly fake."""
 
-    def __init__(self):
-        self.calls: list[tuple[str, str, str, dict]] = []
+    def __init__(self, fail_marker: str | None = None, unavailable: bool = False):
+        self.calls: list[dict] = []   # {"addon","kind","contribution","body","job_id","grant_ids","local_only"}
+        self.fail_marker = fail_marker  # items whose text contains this fail (set None to heal)
+        self.unavailable = unavailable
 
     def call(self, addon, kind, contribution, body, *, job_id, grant_ids=(), local_only=True):
+        if self.unavailable:
+            raise DelegationUnavailable("Host delegation is not configured", code="not_configured")
         if addon != "sonic-forge":
             raise DelegationUnavailable("unknown add-on")
-        self.calls.append((addon, kind, contribution, body))
+        self.calls.append({"addon": addon, "kind": kind, "contribution": contribution, "body": body,
+                           "job_id": job_id, "grant_ids": tuple(grant_ids), "local_only": local_only})
         if contribution == "sonic.generate.batch":
             items = body.get("items", [])
             if not 1 <= len(items) <= 50:
                 raise ValueError("batch must hold 1-50 items")
-            return {"fake": True, "items": [{"status": "succeeded", "asset": f"fake-asset-{i}"}
-                                            for i, _ in enumerate(items)]}
+            out = []
+            for i, it in enumerate(items):
+                text = it.get("input", {}).get("text", "")
+                if self.fail_marker and self.fail_marker in text:
+                    out.append({"index": i, "task": it.get("task"), "status": "failed", "asset_id": None,
+                                "error": {"code": "job_failed", "message": "fake failure"}})
+                else:
+                    out.append({"index": i, "task": it.get("task"), "status": "succeeded",
+                                "asset_id": f"asset:fake-{abs(hash(text)) % 10**8}", "result": {"text": text}})
+            ok = sum(x["status"] == "succeeded" for x in out)
+            return {"fake": True, "items": out, "succeeded_count": ok, "requested_count": len(items),
+                    "partial": ok != len(items)}
         raise DelegationUnavailable("contribution not faked")
+
+    @staticmethod
+    def fetch_audio(item, utterance) -> bytes:
+        """A short PCM16 24 kHz mono tone whose length follows the text (stands in for the received audio)."""
+        import io, math, struct, wave
+        n = 2400 + 240 * min(len(utterance["speak"]), 50)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
+            w.writeframes(b"".join(struct.pack("<h", int(3000 * math.sin(i / 20))) for i in range(n)))
+        return buf.getvalue()

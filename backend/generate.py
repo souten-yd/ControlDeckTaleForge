@@ -1,0 +1,235 @@
+"""Narration job: book -> chapter -> batch, one `sonic.generate.batch` delegation per batch.
+
+Rules: every delegated call is local_only (imported books may be purchased); default is the first
+chapter only; resume skips succeeded batches and only the missing utterances of a failed batch are
+sent again; finished audio is written (atomically) before the job is marked done.
+`fetch_audio(item, utterance) -> bytes` receives one result item of the batch answer (asset id / grant)
+and returns WAV bytes. The real receiver is wired at the live integration (see docs/implementation-status).
+"""
+import hashlib
+import io
+import os
+from pathlib import Path
+import tempfile
+import wave
+from dataclasses import dataclass
+from typing import Callable
+
+from . import jobs, utterances
+from .audio_package import package
+from .delegation import DelegationError, DelegationUnavailable
+from .store import Store
+
+ADDON, KIND, CONTRIBUTION = "sonic-forge", "agent_tools", "sonic.generate.batch"
+BATCH_MAX = 50  # SonicForge schema maxItems
+
+
+@dataclass(frozen=True)
+class GenerateSettings:
+    narrator_voice_id: str
+    batch_size: int = 50   # <= 50; the real time per batch is measured at integration (Host limit 600 s)
+    max_chars: int = utterances.MAX_CHARS
+    pause_ms: int = 350
+    quality: str = "balanced"
+
+    def __post_init__(self):
+        if not self.narrator_voice_id:
+            raise ValueError("narrator_voice_id is required (an unset voice changes between utterances)")
+        if not 1 <= self.batch_size <= BATCH_MAX:
+            raise ValueError("batch_size must be 1-50")
+
+
+def _tag(u, s: GenerateSettings):
+    return hashlib.sha256(f"{u['speak']}\0{s.narrator_voice_id}\0{s.quality}".encode()).hexdigest()[:8]
+
+
+def audio_path(root: Path, work_id: str, u, s: GenerateSettings) -> Path:
+    return root / work_id / "audio" / f"{u['id']}-{_tag(u, s)}.wav"
+
+
+def chapter_path(root: Path, work_id: str, ci: int, us, s: GenerateSettings) -> Path:
+    key = utterances.digest(us, f"{s.narrator_voice_id}{s.quality}{s.pause_ms}")
+    return root / work_id / "chapters" / f"c{ci + 1:03d}-{key}.wav"
+
+
+def _write_atomic(path: Path, data: bytes):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tf-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def _check_wav(data: bytes):
+    try:
+        with wave.open(io.BytesIO(data), "rb") as w:
+            if w.getnframes() < w.getframerate() // 50 or w.getsampwidth() != 2:
+                raise ValueError("empty or non-PCM16 audio")
+    except (wave.Error, EOFError) as e:
+        raise ValueError("not a WAV") from e
+
+
+def assemble_chapter(parts: list[Path], out: Path, pause_ms: int):
+    fmt, frames_out = None, bytearray()
+    for p in parts:
+        with wave.open(str(p), "rb") as w:
+            params = (w.getnchannels(), w.getsampwidth(), w.getframerate())
+            if fmt is None:
+                fmt = params
+            elif fmt != params:
+                raise ValueError("utterance audio formats differ")
+            if frames_out:
+                frames_out += b"\0" * (fmt[0] * fmt[1] * (fmt[2] * pause_ms // 1000))
+            frames_out += w.readframes(w.getnframes())
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(fmt[0]); w.setsampwidth(fmt[1]); w.setframerate(fmt[2])
+        w.writeframes(bytes(frames_out))
+    _write_atomic(out, buf.getvalue())
+
+
+def _begin(store, owner, job) -> bool:
+    """Move a job to running. False when there is nothing to do (already succeeded)."""
+    st = job["state"]
+    if st == "succeeded":
+        return False
+    if st in ("failed", "interrupted"):
+        jobs.transition(store, owner, job["id"], "queued")
+        st = "queued"
+    if st != "queued":
+        raise jobs.JobError(f"job is {st}")
+    jobs.transition(store, owner, job["id"], "running")
+    return True
+
+
+def _finish(store, owner, job_id, ok, error=None, done=None):
+    jobs.transition(store, owner, job_id, "succeeded" if ok else "failed", error=error, done=done)
+
+
+def _items(chunk, s: GenerateSettings):
+    return [{"task": "speech.tts.synthesize",
+             "input": {"text": u["speak"], "voice_id": s.narrator_voice_id},
+             "quality": s.quality, "content_language": "ja", "output": {"format": "wav"}} for u in chunk]
+
+
+def _run_batch(store, owner, work_id, delegation, fetch_audio, s, root, host_job_id, bjob, chunk):
+    """Returns (ok, error). Raises DelegationUnavailable after marking the batch failed."""
+    if not _begin(store, owner, bjob):
+        return True, None
+    missing = [u for u in chunk if not audio_path(root, work_id, u, s).exists()]
+    if not missing:
+        _finish(store, owner, bjob["id"], True, done=len(chunk))
+        return True, None
+    try:
+        answer = delegation.call(ADDON, KIND, CONTRIBUTION, {"items": _items(missing, s)},
+                                 job_id=host_job_id, local_only=True)
+    except DelegationError as e:
+        _finish(store, owner, bjob["id"], False, error=f"{e.code}: {e}"[:300])
+        if isinstance(e, DelegationUnavailable):
+            raise
+        return False, e.code
+    results = answer.get("items") if isinstance(answer, dict) else None
+    errors = []
+    for i, u in enumerate(missing):
+        item = results[i] if isinstance(results, list) and i < len(results) and isinstance(results[i], dict) else {}
+        if item.get("status") != "succeeded":
+            errors.append(str((item.get("error") or {}).get("code") or item.get("status") or "no_result"))
+            continue
+        try:
+            data = fetch_audio(item, u)
+            _check_wav(data)
+            _write_atomic(audio_path(root, work_id, u, s), data)
+        except (ValueError, OSError, DelegationError) as e:
+            errors.append(f"audio_{type(e).__name__}")
+    done = len(chunk) - len(errors)
+    if errors:
+        _finish(store, owner, bjob["id"], False, error=f"{len(errors)}/{len(missing)} items failed: {sorted(set(errors))}"[:300], done=done)
+        return False, errors[0]
+    _finish(store, owner, bjob["id"], True, done=len(chunk))
+    return True, None
+
+
+def select_chapters(book, chapters) -> list[int]:
+    n = len(book["chapters"])
+    if chapters == "first":
+        return [0]
+    if chapters == "all":
+        return list(range(n))
+    if not chapters or any(not isinstance(i, int) or not 0 <= i < n for i in chapters):
+        raise ValueError("unknown chapter index")
+    return sorted(set(chapters))
+
+
+def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callable, settings: GenerateSettings,
+        root: Path, host_job_id: str, chapters="first") -> dict:
+    """Generate narration for the selected chapters (default: the first one only). Safe to call again."""
+    book = store.get_book(owner, work_id)
+    if book is None:
+        raise jobs.JobError("book not imported")
+    us = utterances.split_book(book, max_chars=settings.max_chars)
+    sel = select_chapters(book, chapters)
+    book_key = utterances.digest(us, f"{settings.narrator_voice_id}{settings.quality}{settings.batch_size}")
+    bjob = jobs.create(store, owner, work_id, "book", f"book:{work_id}:{book_key}:{sel}", book_key, total=len(sel))
+    started_book = _begin(store, owner, bjob)
+    report, aborted = [], None
+    for ci in sel:
+        cus = [u for u in us if u["chapter"] == ci]
+        ckey = utterances.digest(cus, f"{settings.narrator_voice_id}{settings.quality}{settings.batch_size}")
+        chunks = [cus[i:i + settings.batch_size] for i in range(0, len(cus), settings.batch_size)]
+        cjob = jobs.create(store, owner, work_id, "chapter", f"chapter:{work_id}:{ci}:{ckey}", ckey,
+                           parent_id=bjob["id"], total=len(chunks))
+        c_started = _begin(store, owner, cjob)
+        failed = 0
+        for bi, chunk in enumerate(chunks):
+            if aborted:
+                failed += 1
+                continue
+            bk = utterances.digest(chunk, f"{settings.narrator_voice_id}{settings.quality}")
+            batch = jobs.create(store, owner, work_id, "batch", f"batch:{work_id}:{ci}:{bi}:{bk}", bk,
+                                parent_id=cjob["id"], total=len(chunk))
+            try:
+                ok, _ = _run_batch(store, owner, work_id, delegation, fetch_audio, settings, root,
+                                   host_job_id, batch, chunk)
+            except DelegationUnavailable as e:
+                ok, aborted = False, f"{e.code}: {e}"
+            failed += 0 if ok else 1
+        out = None
+        if not failed and chunks:
+            out = chapter_path(root, work_id, ci, cus, settings)
+            try:
+                if not out.exists():
+                    assemble_chapter([audio_path(root, work_id, u, settings) for u in cus], out, settings.pause_ms)
+            except (ValueError, OSError, wave.Error):
+                failed, out = 1, None
+        if c_started:
+            _finish(store, owner, cjob["id"], not failed, error=None if not failed else f"{failed} batch(es) failed",
+                    done=len(chunks) - failed)
+        report.append({"chapter": ci, "title": book["chapters"][ci]["title"], "ok": not failed,
+                       "batches": len(chunks), "failed_batches": failed, "utterances": len(cus),
+                       "audio": str(out) if out else None})
+    good = sum(r["ok"] for r in report)
+    if started_book:
+        _finish(store, owner, bjob["id"], good == len(sel), error=None if good == len(sel) else (aborted or "chapter failed"), done=good)
+    return {"book_job": bjob["id"], "chapters": report, "aborted": aborted}
+
+
+def export_m4b(store: Store, owner: str, work_id: str, output: Path, title: str, settings: GenerateSettings,
+               root: Path) -> int:
+    """Chapter-marked M4B from every chapter whose audio is complete, in book order. Returns chapter count."""
+    book = store.get_book(owner, work_id)
+    if book is None:
+        raise jobs.JobError("book not imported")
+    us = utterances.split_book(book, max_chars=settings.max_chars)
+    parts = []
+    for ci, ch in enumerate(book["chapters"]):
+        p = chapter_path(root, work_id, ci, [u for u in us if u["chapter"] == ci], settings)
+        if p.exists():
+            parts.append((ch["title"], p))
+    if not parts:
+        raise ValueError("no finished chapter to export")
+    package(output, title, parts)
+    return len(parts)

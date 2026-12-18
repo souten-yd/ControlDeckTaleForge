@@ -17,6 +17,7 @@ ALLOWED = {
     "running": {"waiting", "succeeded", "failed", "cancelled", "interrupted"},
     "waiting": {"running", "cancelled", "failed"},   # waiting = Host lease / queue wait
     "interrupted": {"queued", "failed", "cancelled"},  # after a restart, before reconciliation
+    "failed": {"queued"},                              # explicit retry of a failed batch only
 }
 
 
