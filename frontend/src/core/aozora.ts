@@ -13,7 +13,7 @@ const KANJI = /[一-鿿㐀-䶿豈-﫿\uD840-𯰀-\uDFFF々〆ヶ〇仝]/;
 const KATA = /[ァ-ヺー]/;
 const ALPHA = /[0-9A-Za-z０-９Ａ-Ｚａ-ｚ]/;
 
-function charClass(ch: string): string | null {
+export function charClass(ch: string): string | null {
   if (KANJI.test(ch)) return "kanji";
   if (KATA.test(ch)) return "kata";
   if (ALPHA.test(ch)) return "alpha";
@@ -123,5 +123,15 @@ export function readingEntries(ruby: Ruby[]): ReadingEntry[] {
   const bySurface = new Map<string, number>();
   for (const e of entries) bySurface.set(e.surface, (bySurface.get(e.surface) ?? 0) + 1);
   for (const e of entries) e.conflict = (bySurface.get(e.surface) ?? 0) > 1;
-  return entries.sort((a, b) => b.count - a.count || (a.surface < b.surface ? -1 : a.surface > b.surface ? 1 : 0) || (a.reading < b.reading ? -1 : 1));
+  return entries.sort((a, b) => b.count - a.count || byCodePoint(a.surface, b.surface) || byCodePoint(a.reading, b.reading));
+}
+
+/** Python の文字列比較（コードポイント順）と同じ順。JS の < は UTF-16 の単位順で、BMP 外の字（𠮷 など）の並びがずれる。 */
+function byCodePoint(a: string, b: string): number {
+  const x = Array.from(a), y = Array.from(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i += 1) {
+    const d = x[i].codePointAt(0)! - y[i].codePointAt(0)!;
+    if (d) return d;
+  }
+  return x.length - y.length;
 }

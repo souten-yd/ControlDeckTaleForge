@@ -188,6 +188,22 @@ class Api(unittest.TestCase):
         d = self.c.post(f"/api/works/{wid}/attention", json={"id": gaiji["id"]}).json()
         self.assertEqual(d["attention"], 0)
 
+    def test_a_chosen_reading_reaches_the_unmarked_same_word_and_what_is_sent(self):
+        """TF-I08 (c): the choice lands in the book's reading dictionary and the narration uses it where the
+        book gave no ruby (ruby-marked places keep the book's own reading); a later choice replaces it."""
+        text = "第一章　風［＃「第一章　風」は中見出し］\n\n　風《かぜ》が鳴る。\n　風《ふう》の便り。\n　台風と風。\n"
+        wid = self.put(text=text).json()["id"]
+        self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:風", "reading": "ふう"})
+        self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:風", "reading": "かぜ"})
+        book = self.ws.store.get_book("local", wid)
+        self.assertEqual(book["reading_dict"], [{"surface": "風", "reading": "かぜ", "source": "ruby_conflict",
+                                                 "decided_by": "local"}])
+        self.run_to_end(wid, "all")
+        sent = [it["input"]["text"] for call in self.fake.calls for it in call["body"]["items"]]
+        self.assertIn("台風とかぜ。", sent)
+        self.assertIn("ふうの便り。", sent)
+        self.assertIn("かぜが鳴る。", sent)
+
     def test_guessed_chapters_are_marked_and_can_be_renamed_or_joined(self):
         d = self.put(text="印の無い本文。\n" + "波の音がした。\n" * 2500, name="long.txt").json()
         wid = d["id"]

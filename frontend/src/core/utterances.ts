@@ -1,6 +1,7 @@
 /** backend/utterances.py を移したもの。規則だけで発話に切る（LLM は使わない）。
  *  段落 → 「」『』 → 地の文／台詞 → 長いものは文末、次に読点、最後に強制で切る。 */
-import type { Book, Ruby, Utterance } from "./types";
+import { charClass } from "./aozora";
+import type { Book, ReadingDictEntry, Ruby, Utterance } from "./types";
 
 export const MAX_CHARS = 120;
 const OPEN: Record<string, string> = { "「": "」", "『": "』" };
@@ -72,15 +73,58 @@ function splitLong(text: string, s: number, e: number, limit: number): [number, 
   return parts;
 }
 
-/** [s, e) の本文。中に収まるルビは読みに置き換える（位置は取り込みが決めたもの）。 */
-export function speakText(text: string, s: number, e: number, sorted: Ruby[], from = 0): string {
+export type ReadingTable = Map<string, [string, string][]>;
+
+/** 本の読みの辞書 → 先頭の 1 字ごとの表（長い表記が先）。backend/utterances.py の reading_dictionary と同じ。 */
+export function readingTable(entries: ReadingDictEntry[] | undefined): ReadingTable {
+  const table: ReadingTable = new Map();
+  for (const e of entries || []) {
+    if (!e.surface || !e.reading) continue;
+    const key = [...e.surface][0];
+    table.set(key, [...(table.get(key) || []), [e.surface, e.reading]]);
+  }
+  for (const pairs of table.values()) pairs.sort((x, y) => [...y[0]].length - [...x[0]].length);
+  return table;
+}
+
+/** 表記の前後が、接する端と同じ文字種でないこと（暗黙のルビの親文字と同じ規則。「台風」の中の「風」は対象外）。 */
+function wholeWord(text: string, i: number, j: number): boolean {
+  const edges: [string, string][] = [[text[i], i > 0 ? text[i - 1] : ""], [text[j - 1], j < text.length ? text[j] : ""]];
+  for (const [edge, near] of edges) {
+    const cls = charClass(edge);
+    if (cls && near && charClass(near) === cls) return false;
+  }
+  return true;
+}
+
+function applyDictionary(text: string, a: number, b: number, table: ReadingTable): string {
+  if (!table.size || a >= b) return text.slice(a, b);
+  let out = "", i = a;
+  while (i < b) {
+    let hit = false;
+    for (const [surface, reading] of table.get(text[i]) || []) {
+      const j = i + surface.length;
+      if (j <= b && text.startsWith(surface, i) && wholeWord(text, i, j)) { out += reading; i = j; hit = true; break; }
+    }
+    if (!hit) { out += text[i]; i += 1; }
+  }
+  return out;
+}
+
+/** [s, e) の声に読ませる本文。中に収まるルビは読みに置き換え（辞書より優先）、端で切れたルビは本文のまま。
+ *  それ以外には本の読みの辞書を効かせる。backend/utterances.py の speak_text と同じ。 */
+export function speakText(text: string, s: number, e: number, sorted: Ruby[], table: ReadingTable = new Map(), from = 0): string {
   let out = "", pos = s;
   for (let i = from; i < sorted.length; i += 1) {
     const r = sorted[i];
+    if (r.end <= pos) continue;
     if (r.start >= e) break;
-    if (r.start >= s && r.end <= e && r.start >= pos) { out += text.slice(pos, r.start) + r.reading; pos = r.end; }
+    if (r.start < pos) { const to = Math.min(r.end, e); out += text.slice(pos, to); pos = to; continue; }
+    out += applyDictionary(text, pos, r.start, table);
+    if (r.end <= e) { out += r.reading; pos = r.end; }
+    else { out += text.slice(r.start, e); pos = e; }
   }
-  return out + text.slice(pos, e);
+  return out + applyDictionary(text, pos, e, table);
 }
 
 const squash = (value: string): string => value.split(/\s+/).filter(Boolean).join(" ");
@@ -89,6 +133,7 @@ export function splitBook(book: Book, maxChars = MAX_CHARS): Utterance[] {
   const text = book.text;
   const ruby = [...(book.ruby || [])].sort((a, b) => a.start - b.start);
   const out: Utterance[] = [];
+  const table = readingTable(book.reading_dict);
   let rubyFrom = 0;
   book.chapters.forEach((ch, ci) => {
     let seq = 0, pos = ch.start, firstLine = true;
@@ -109,7 +154,7 @@ export function splitBook(book: Book, maxChars = MAX_CHARS): Utterance[] {
           if (s >= e || !READABLE.test(text.slice(s, e))) continue;
           out.push({
             id: `c${String(ci + 1).padStart(3, "0")}-u${String(seq + 1).padStart(5, "0")}-p${s}`, chapter: ci, seq,
-            start: s, end: e, kind, text: text.slice(s, e), speak: speakText(text, s, e, ruby, rubyFrom),
+            start: s, end: e, kind, text: text.slice(s, e), speak: speakText(text, s, e, ruby, table, rubyFrom),
           });
           seq += 1;
         }

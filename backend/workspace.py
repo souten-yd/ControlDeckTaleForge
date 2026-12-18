@@ -72,7 +72,7 @@ def attention_items(book: dict) -> list[dict]:
     """Marks from the import, in reading order. Each can be settled on its own; none blocks narration."""
     text, chapters = book["text"], book["chapters"]
     resolved = set(book.get("resolved") or [])
-    choices = book.get("reading_choices") or {}
+    choices = {e["surface"]: e["reading"] for e in book.get("reading_dict") or []}
     items = []
     if book.get("chapters_need_review"):
         items.append({"id": "chapters", "kind": "chapters_guessed", "pos": -1, "chapter": None,
@@ -221,7 +221,11 @@ class Workspace:
             if item["kind"] == "reading_conflict":
                 if reading not in [r["reading"] for r in item["readings"]]:
                     raise WorkspaceError("invalid_request")
-                book.setdefault("reading_choices", {})[item["surface"]] = reading
+                # The book's reading dictionary (TF-I08 c): settles the surface everywhere, ruby-less too.
+                # Shaped (surface, reading, source, decided_by) so a series ledger can take it over.
+                book["reading_dict"] = [e for e in book.get("reading_dict") or [] if e["surface"] != item["surface"]] + [
+                    {"surface": item["surface"], "reading": reading, "source": "ruby_conflict",
+                     "decided_by": self.owner}]
             elif same_kind:
                 resolved.update(i for i, it in items.items() if it["kind"] == item["kind"])
             else:

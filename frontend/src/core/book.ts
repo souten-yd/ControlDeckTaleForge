@@ -82,7 +82,7 @@ function chapterAt(chapters: Chapter[], pos: number): number {
 
 export function attentionItems(book: Book): AttentionItem[] {
   const resolved = new Set(book.resolved || []);
-  const choices = book.reading_choices || {};
+  const choices: Record<string, string> = Object.fromEntries((book.reading_dict || []).map((e) => [e.surface, e.reading]));
   const items: (AttentionItem & { pos: number })[] = [];
   if (book.chapters_need_review) items.push({ id: "chapters", kind: "chapters_guessed", pos: -1, chapter: null, count: book.chapters.length, resolved: false });
   const surfaces = new Map<string, { reading: string; count: number }[]>();

@@ -3,6 +3,8 @@ export interface Ruby { surface: string; reading: string; start: number; end: nu
 export interface Heading { level: number; start: number; end: number; title?: string }
 export interface Chapter { title: string; start: number; end: number; method: string; part: string | null }
 export interface ReadingEntry { surface: string; reading: string; count: number; conflict: boolean }
+/** 本の読みの辞書（backend/utterances.py の reading_dict と同じ形）。 */
+export interface ReadingDictEntry { surface: string; reading: string; source: string; decided_by: string }
 export interface Book {
   format: string;
   text: string;
@@ -12,7 +14,7 @@ export interface Book {
   chapters_need_review: boolean;
   warnings: string[];
   resolved?: string[];
-  reading_choices?: Record<string, string>;
+  reading_dict?: ReadingDictEntry[];
 }
 export interface Utterance {
   id: string; chapter: number; seq: number; start: number; end: number;

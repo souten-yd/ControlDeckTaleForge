@@ -221,7 +221,10 @@ export function createDemoBackend(): Backend {
       const resolved = new Set(work.book.resolved || []);
       if (item.kind === "reading_conflict") {
         if (!options.reading || !item.readings?.some((reading) => reading.reading === options.reading)) fail("invalid_request");
-        work.book.reading_choices = { ...(work.book.reading_choices || {}), [item.surface ?? ""]: options.reading! };
+        const surface = item.surface ?? "";
+        work.book.reading_dict = [...(work.book.reading_dict || []).filter((entry) => entry.surface !== surface),
+          { surface, reading: options.reading!, source: "ruby_conflict", decided_by: "local" }];
+        plan(work);  // 読みが変わると発話の speak も変わる
       } else if (options.sameKind) {
         for (const other of items) if (other.kind === item.kind) resolved.add(other.id);
       } else resolved.add(itemId);
