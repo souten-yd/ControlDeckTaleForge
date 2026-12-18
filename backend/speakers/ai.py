@@ -2,9 +2,12 @@
 so a model answer without the Host's `execution_policy: local_only` and a provenance record is refused.
 
 `POST {host}/api/v1/addon-runtime/{caller}/ai/complete` (ControlDeck addon_runtime/ai.py). Which model answers is the
-Host's runtime policy (the gateway alias, e.g. `qwen4-35b-a3b`); TaleForge neither names a model nor holds a GPU.
+Host's runtime policy unless the user chose one: `model` is an alias from `GET …/ai/models` (the local LLMs registered
+in ControlDeck; the Host refuses anything else with 400/403). TaleForge holds no GPU and starts no model: a stopped
+model is woken by the Host inside the call (admission + ensure_ready, about 90 s for a large one).
 Limits of the Host: max_tokens <= 8192, timeout_seconds <= 300.
 """
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
@@ -13,6 +16,7 @@ import httpx
 CALLER = "tale-forge"
 MAX_TOKENS = 8192
 MAX_TIMEOUT = 300
+MODEL_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,95}")   # the Host's own pattern for `model`
 
 
 class AIError(Exception):
@@ -43,18 +47,26 @@ class HostAI:
     """`credentials()` returns the Authorization header value of the current Host service credential."""
 
     def __init__(self, base_url: str | None = None, credentials: Callable[[], str] | None = None, *,
-                 caller: str = CALLER, transport: httpx.BaseTransport | None = None):
+                 caller: str = CALLER, transport: httpx.BaseTransport | None = None,
+                 model: str | None = None, thinking_supported: bool = True):
         self.base_url = (base_url or "").rstrip("/")
         self.credentials = credentials
         self.caller = caller
+        self.model = model or None                  # None: the Host's default choice
+        self.thinking_supported = thinking_supported  # False: the chosen model cannot think, so it is never asked to
+        self.answered = False                       # until the first answer the model may still be waking
         self._client = httpx.Client(timeout=MAX_TIMEOUT + 15, follow_redirects=False, transport=transport)
 
     def complete(self, messages, *, max_tokens, thinking=False, timeout_seconds=120):
         if not self.base_url or self.credentials is None:
             raise AIUnavailable("Host AI is not configured", code="not_configured")
+        # The first call may include waking the model (the Host waits up to 180 s for it): give it the full limit.
+        timeout = MAX_TIMEOUT if not self.answered else min(int(timeout_seconds), MAX_TIMEOUT)
         body = {"capability": "text.generate", "messages": messages, "temperature": 0.0,
-                "max_tokens": min(int(max_tokens), MAX_TOKENS), "timeout_seconds": min(int(timeout_seconds), MAX_TIMEOUT),
-                "thinking": bool(thinking), "local_only": True, "require_provenance": True}
+                "max_tokens": min(int(max_tokens), MAX_TOKENS), "timeout_seconds": timeout,
+                "thinking": bool(thinking) and self.thinking_supported, "local_only": True, "require_provenance": True}
+        if self.model:
+            body["model"] = self.model
         try:
             r = self._client.post(f"{self.base_url}/api/v1/addon-runtime/{self.caller}/ai/complete", json=body,
                                   headers={"Authorization": self.credentials(), "X-Control-Deck-Addon-ID": self.caller})
@@ -62,6 +74,9 @@ class HostAI:
             raise AIUnavailable(f"Host unreachable: {type(e).__name__}", code="host_unreachable") from e
         if r.status_code in (502, 503, 504):
             raise AIUnavailable("the Host model is not available now", code=f"http_{r.status_code}")
+        if self.model and r.status_code in (400, 403):
+            # not (or no longer) a local LLM registered in ControlDeck; nothing else of this request can be wrong
+            raise AIError("the chosen model was refused by the Host", code="model_rejected")
         if r.status_code != 200:
             raise AIError(f"Host refused the AI request ({r.status_code})", code=f"http_{r.status_code}")
         try:
@@ -74,7 +89,38 @@ class HostAI:
             raise AIError("Host did not confirm local_only with provenance", code="local_only_not_confirmed")
         if not isinstance(text, str):
             raise AIError("malformed Host answer", code="invalid_host_response")
+        self.answered = True
         return AIResult(text=text.split("</think>")[-1], provenance=prov)
+
+
+def host_models(base_url: str, authorization: str, *, caller: str = CALLER,
+                transport: httpx.BaseTransport | None = None, timeout: float = 10.0) -> list[dict]:
+    """The local LLMs the user may choose (`GET …/ai/models`, ControlDeck v0.410). The credential is used for this one
+    request and kept nowhere. Raises AIUnavailable when the list cannot be read (an older Host, no permission, down)."""
+    if not base_url or not authorization:
+        raise AIUnavailable("Host AI is not configured", code="not_configured")
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False, transport=transport) as client:
+            r = client.get(f"{base_url.rstrip('/')}/api/v1/addon-runtime/{caller}/ai/models",
+                           headers={"Authorization": authorization, "X-Control-Deck-Addon-ID": caller})
+    except httpx.HTTPError as e:
+        raise AIUnavailable(f"Host unreachable: {type(e).__name__}", code="host_unreachable") from e
+    if r.status_code != 200:
+        raise AIUnavailable("the model list is not available", code=f"http_{r.status_code}")
+    try:
+        rows = r.json()["models"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise AIUnavailable("malformed Host answer", code="invalid_host_response") from e
+    out = []
+    for m in rows if isinstance(rows, list) else []:
+        if not isinstance(m, dict) or not MODEL_ALIAS.fullmatch(str(m.get("alias") or "")):
+            continue
+        ctx = m.get("context_tokens")
+        out.append({"alias": m["alias"], "display_name": str(m.get("display_name") or m["alias"])[:120],
+                    "runtime": str(m.get("runtime") or "")[:40], "loaded": m.get("loaded") is True,
+                    "thinking": m.get("thinking") is True, "vision": m.get("vision") is True,
+                    "context_tokens": int(ctx) if isinstance(ctx, (int, float)) and not isinstance(ctx, bool) else None})
+    return out
 
 
 class FakeAI:

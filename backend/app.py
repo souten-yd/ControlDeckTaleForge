@@ -48,6 +48,7 @@ class PrefsIn(BaseModel):
     expert: bool | None = None
     locale: str | None = Field(default=None, max_length=5)
     narrator_voice_id: str | None = Field(default=None, max_length=200)
+    llm_model: str | None = Field(default=None, max_length=96)   # alias of a local LLM of ControlDeck; "" = its default
 
 
 def create_app(settings: Settings, store: Store | None = None,
@@ -70,8 +71,18 @@ def create_app(settings: Settings, store: Store | None = None,
 
         def factory():
             job = ws._open_host_job(work_id, auth, kind="人物と声の判定")
-            return HostAI(settings.host_url, job.authorization, transport=ws._host_transport), \
-                lambda status, error: job.finish(status, error=error)
+            # The model the user chose (settings). Read the list once with the job's credential: a model that is gone
+            # falls back to the default, one that cannot think is never asked to, a stopped one is woken by the Host.
+            choice = ws.llm_choice(job.authorization() if job else None)
+            picked = next((m for m in choice["models"] if m["alias"] == choice["selected"]), None)
+            alias = choice["selected"] if picked or choice["source"] != "host" else ""
+            loaded = picked["loaded"] if picked else (any(m["loaded"] for m in choice["models"]) if choice["source"] == "host" else None)
+            host = HostAI(settings.host_url, job.authorization, transport=ws._host_transport, model=alias or None,
+                          thinking_supported=picked["thinking"] if picked else True)
+            speakers.set_llm(work_id, {"alias": alias, "display_name": picked["display_name"] if picked else "",
+                                       "removed": choice["removed"], "thinking": picked["thinking"] if picked else None,
+                                       "loaded_at_start": loaded}, host)
+            return host, lambda status, error: job.finish(status, error=error)
         return factory
     speaker_routes.add(app, speakers, host_ai)
     cv = CvService(settings, store, delegation, speakers, rate_fn=ws._rate)
@@ -117,6 +128,12 @@ def create_app(settings: Settings, store: Store | None = None,
     @app.put("/api/ui/preferences")
     def put_prefs(body: PrefsIn):
         return ws.set_ui_prefs(body.model_dump(exclude_none=True))
+
+    @app.get("/api/llm-models")
+    async def llm_models(request: Request):
+        # The Host proxy's short-lived token reads the list (ai.inference); it is not stored or logged.
+        auth = request.headers.get("authorization") if request.headers.get("x-control-deck-addon-id") == "tale-forge" else None
+        return await run_in_threadpool(lambda: ws.llm_choice(auth))
 
     @app.get("/api/voices")
     def voices():
