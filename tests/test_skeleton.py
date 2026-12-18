@@ -43,7 +43,7 @@ class Core(unittest.TestCase):
         self.client = TestClient(create_app(self.settings, self.store, FakeSonicForge()))
 
     def test_health(self):
-        self.assertEqual(self.client.get("/health").json()["status"], "ok")
+        self.assertEqual(self.client.get("/health").json()["status"], "healthy")
 
     def test_work_requires_rights_confirmation(self):
         self.assertEqual(self.client.post("/api/works", json={"title": "t", "rights_confirmed": False}).status_code, 422)

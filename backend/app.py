@@ -17,7 +17,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 
 class WorkIn(BaseModel):
@@ -75,7 +75,7 @@ def create_app(settings: Settings, store: Store | None = None,
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "version": VERSION}
+        return {"status": "healthy", "version": VERSION}
 
     @app.get("/", response_class=HTMLResponse)
     def index():
