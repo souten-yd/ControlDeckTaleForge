@@ -2,8 +2,9 @@
 import { createStore, describeError, t, toast } from "@forge/kit";
 import { backend } from "../api";
 import { app, isRunning } from "../state";
+import { computeProgress } from "./progress";
 import type {
-  AnalysisStatus, AttentionKind, Character, ContextPiece, CorrectBody, Estimate, Evidence, Impact, LedgerEntry, RawLine, Ref, Series, Stage,
+  AnalysisProgress, AnalysisStatus, AttentionKind, Character, ContextPiece, CorrectBody, Estimate, Evidence, Impact, LedgerEntry, RawLine, Ref, Series, Stage,
   VoicePlan, VoicePolicy,
 } from "./api";
 
@@ -96,7 +97,7 @@ let token = 0;
 /** 本を開いた・切り替えたとき。前の本の写しは捨てる。 */
 export async function loadCast(workId: string): Promise<void> {
   const state = cast.get();
-  if (state.workId !== workId) { clearTimeout(timer); chapters.clear(); cast.set({ ...blank(), workId, open: false }); }
+  if (state.workId !== workId) { clearTimeout(timer); cast.set({ ...blank(), workId, open: false }); }
   if (!workId) return;
   token += 1;
   const mine = token;
@@ -106,7 +107,7 @@ export async function loadCast(workId: string): Promise<void> {
     cast.set({ status, loaded: true, error: null, tracking: status.config?.tracking ?? cast.get().tracking });
     if (status.state !== "none") await refreshResults();
     void refreshEstimate();
-    void api().seriesOf?.(workId).then(async (currentId) => {
+    void api().seriesOf(workId).then(async (currentId) => {
       const list = currentId ? await api().listSeries() : [];
       if (mine === token) cast.set((s) => ({ series: { ...s.series, currentId, list } }));
     }).catch(() => undefined);
@@ -126,15 +127,14 @@ async function refreshEstimate(): Promise<void> {
 export async function refreshResults(): Promise<void> {
   const { workId } = cast.get();
   if (!workId) return;
-  chapters.clear();
   const [people, attention, plan] = await Promise.all([api().characters(workId), api().attention(workId, 200), api().voicePlan(workId).catch(() => null)]);
   if (cast.get().workId !== workId) return;
   const queue = groupLines(attention.lines);
   const characters = [...people.characters].sort((a, b) => b.lines - a.lines || a.name.localeCompare(b.name, "ja"));
   cast.set((s) => ({
     characters, queue, plan,
-    // 200 件を超える分は、発話の数で数える（台詞の数より少し多いことがある）。
-    attention: attention.total > attention.lines.length ? queue.length + (attention.total - attention.lines.length) : queue.length,
+    // 台詞（括弧）の数はサーバーが数える（200 件を超える分も含む）。
+    attention: attention.quotes,
     personId: characters.some((c) => c.id === s.personId) ? s.personId : "",
   }));
   if (cast.get().open && cast.get().tab === "lines") void loadLines(true);
@@ -205,27 +205,9 @@ export async function stopAnalysis(): Promise<void> {
   schedule();
 }
 
-/** 段ごとの見積りと実績から、進み具合（0〜1）と残りの秒を出す。測っていない段があれば残りは null。 */
-export function analysisProgress(status: AnalysisStatus, estimate: Estimate | null): { value: number | null; rest: number | null; step: number; steps: number } {
-  const stages = (status.stages ?? []) as Stage[];
-  const tracking = status.config?.tracking !== false;
-  const active = stages.filter((stage) => stage !== "tracking" || tracking);
-  const now = Math.max(0, active.indexOf((status.stage ?? "") as Stage));
-  const plan = new Map((estimate?.stages ?? []).map((stage) => [stage.stage, stage]));
-  const inside = (stage: Stage): number => {
-    const target = plan.get(stage)?.calls ?? 0, made = status.per_stage?.[stage]?.calls ?? 0;
-    return target > 0 ? Math.min(0.95, made / target) : 0;
-  };
-  const current = active[now];
-  const value = active.length ? Math.min(0.99, (now + (current ? inside(current) : 0)) / active.length) : null;
-  let rest: number | null = 0;
-  for (const stage of active.slice(now)) {
-    if (stage === "finish") continue;
-    const seconds = plan.get(stage)?.seconds;
-    if (seconds === null || seconds === undefined) { rest = null; break; }
-    rest += stage === current ? seconds * (1 - inside(stage)) : seconds;
-  }
-  return { value, rest: estimate ? rest : null, step: now + 1, steps: active.length };
+/** 進み具合（0〜1）・段の位置・残りの秒。本番はサーバーの答え（status.progress）をそのまま使う。 */
+export function analysisProgress(status: AnalysisStatus): AnalysisProgress {
+  return status.progress ?? computeProgress((status.stages ?? []) as Stage[], status.stage, status.config?.tracking !== false, status.per_stage, null);
 }
 
 /* ── 画面の出入り ───────────────────────────────────────────────────────── */
@@ -271,25 +253,12 @@ export function showLinesOf(id: string): void {
 }
 
 /* ── 台詞を 1 件ずつ直す ────────────────────────────────────────────────── */
-const chapters = new Map<number, Promise<Line[]>>();
 async function loadContext(line: Line): Promise<void> {
   const { workId, context } = cast.get();
   if (context[line.qid]) return;
   let pieces: ContextPiece[];
-  try {
-    const ask = api().context;
-    if (ask) pieces = await ask(workId, line.uttId);
-    else {
-      // API に地の文つきの前後が無い間は、同じ章の前後の台詞だけを並べる。
-      if (!chapters.has(line.chapter)) chapters.set(line.chapter, api().lines(workId, { chapter: line.chapter, limit: 1000 }).then((result) => groupLines(result.lines)));
-      const all = await chapters.get(line.chapter)!;
-      const at = all.findIndex((other) => other.qid === line.qid);
-      pieces = at < 0 ? [] : all.slice(Math.max(0, at - 3), at + 3).map((other) => ({
-        kind: "line", text: other.text, target: other.qid === line.qid,
-        speaker: other.speaker && !isSpecial(other.speaker.id) ? (other.persona ?? other.speaker).name : undefined,
-      }));
-    }
-  } catch { pieces = []; }
+  try { pieces = await api().context(workId, line.uttId); }
+  catch { pieces = []; }
   if (cast.get().workId === workId) cast.set((s) => ({ context: { ...s.context, [line.qid]: pieces } }));
 }
 
@@ -330,7 +299,7 @@ export async function fixLine(line: Line, body: CorrectBody, advance = true): Pr
       const from = items.findIndex((item) => item.qid === line.qid);
       const next = items.findIndex((item, index) => index > from && item.attention && !item.human);
       const any = next >= 0 ? next : items.findIndex((item) => item.attention && !item.human);
-      const note: FixNote = { qid: line.qid, name: nameOf(fixed.speaker), rebuild: result.rebuild, suspects: result.suspects.length };
+      const note: FixNote = { qid: line.qid, name: nameOf(fixed.speaker), rebuild: result.rebuild, suspects: result.suspect_quotes };
       if (advance && fix.fromQueue && any < 0) { cast.set({ fix: null }); toast(t("cast.fix.cleared")); }
       else {
         const at = advance && fix.fromQueue && any >= 0 ? any : from;

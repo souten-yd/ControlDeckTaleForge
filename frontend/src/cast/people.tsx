@@ -91,7 +91,7 @@ export function PersonDetail({ person }: { person: Character }) {
           <p className="fk-hint">
             {t("cast.person.lines", { n: count(person.lines) })}
             {person.human_lines > 0 && t("list.dot") + t("cast.person.human", { n: person.human_lines })}
-            {person.attention_lines > 0 && t("list.dot") + t("cast.person.attention", { n: person.attention_lines })}
+            {person.attention_quotes > 0 && t("list.dot") + t("cast.person.attention", { n: person.attention_quotes })}
           </p>
           {person.aliases.length > 0 && <p className="fk-hint">{t("cast.person.aliasList", { names: person.aliases.join(t("list.sep")) })}</p>}
           {person.note && <p className="fk-hint">{person.note}</p>}
@@ -164,7 +164,7 @@ function PersonRow({ person, selected, onSelect }: { person: Character; selected
       </span>
       <span className="tf-rowbtn-side">
         {person.personas.length > 0 && <Badge tone="accent">{t("cast.badge.disguise")}</Badge>}
-        {person.attention_lines > 0 && <Badge tone="warn">{t("cast.badge.attention", { n: person.attention_lines })}</Badge>}
+        {person.attention_quotes > 0 && <Badge tone="warn">{t("cast.badge.attention", { n: person.attention_quotes })}</Badge>}
         <span className="fk-hint">{t("cast.person.lines", { n: count(person.lines) })}</span>
       </span>
     </button>

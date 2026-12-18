@@ -111,6 +111,14 @@ def add(app: FastAPI, sv):
     def voice_plan(work_id: str):
         return {**sv.voice_plan(work_id), "policies": list(voice.POLICIES)}
 
+    @app.get(base + "/lines/{utt_id}/context")
+    def context(work_id: str, utt_id: str):
+        return {"pieces": sv.context(work_id, utt_id)}
+
+    @app.get("/api/works/{work_id}/series")
+    def work_series(work_id: str):
+        return sv.series_of(work_id)
+
     @app.put("/api/works/{work_id}/series")
     def set_series(work_id: str, body: WorkSeriesIn):
         return sv.set_series(work_id, body.series_id)

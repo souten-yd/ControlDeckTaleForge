@@ -6,8 +6,9 @@
 import { ForgeError } from "@forge/kit";
 import type {
   AnalysisConfig, AnalysisState, AnalysisStatus, AttentionKind, CastApi, Character, ContextPiece, Estimate, Evidence, Fingerprint,
-  Impact, LedgerEntry, LineQuery, RawLine, Ref, Series, Stage, VoicePolicy,
+  Impact, LedgerEntry, LineQuery, RawLine, Ref, Series, SpeakersOverview, Stage, VoicePolicy,
 } from "../cast/api";
+import { computeProgress } from "../cast/progress";
 import type { Book, Utterance } from "../core/types";
 
 export interface DemoBook { book: Book; utterances: Utterance[]; rate: number | null; sample: boolean }
@@ -143,7 +144,7 @@ const ledgers = new Map<string, LedgerEntry[]>([["demo-series-1", [
 ]]]);
 let seriesSeq = 1;
 
-export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & { forget(workId: string): void } {
+export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & { forget(workId: string): void; overview(workId: string): SpeakersOverview } {
   const store = new Map<string, CastWork>();
   const cast = (id: string): CastWork => {
     lookup(id);
@@ -244,7 +245,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
     });
     const labels = [...work.labels.values()];
     const total = run.calls.reduce((sum, n) => sum + n, 0);
-    run.summary = { lines: labels.length, attention: labels.filter((label) => label.attention).length, calls: total, sec: total * 7 };
+    run.summary = { lines: labels.length, attention: labels.filter((label) => label.attention).length, attention_quotes: new Set(labels.filter((label) => label.attention).map((label) => label.qid)).size, calls: total, sec: total * 7 };
     if (work.seriesId) sync(id);
   };
 
@@ -274,7 +275,9 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
     const calls = run.calls.reduce((sum, n) => sum + n, 0);
     return {
       work_id: id, run_id: "demo-run", state: run.state, stage: STAGES[run.stage], stage_index: run.stage, stages: [...STAGES], calls, seconds: calls * 7,
-      per_stage: per, error: null, can_resume: run.state === "interrupted" || run.state === "failed", stale: run.rev !== revOf(v.quotes), config: run.config, summary: run.summary,
+      per_stage: per, error: null, can_resume: run.state === "interrupted" || run.state === "failed", stop_requested: run.state === "running" && run.stopping,
+      stale: run.rev !== revOf(v.quotes), config: run.config, summary: run.summary,
+      ...(run.state === "running" ? { progress: computeProgress([...STAGES], STAGES[run.stage], run.config.tracking, per, plan(v, run.config.tracking)) } : {}),
     };
   };
 
@@ -340,13 +343,13 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
         return !query.speaker || resolve(v.work.chars, label.speaker) === query.speaker;
       });
       const offset = Math.max(0, query.offset ?? 0);
-      return { total: rows.length, offset, lines: rows.slice(offset, offset + Math.max(1, Math.min(query.limit ?? 200, 1000))).map((label) => line(v, label)) };
+      return { total: rows.length, quotes: new Set(rows.map((label) => label.qid)).size, offset, lines: rows.slice(offset, offset + Math.max(1, Math.min(query.limit ?? 200, 1000))).map((label) => line(v, label)) };
     },
     async attention(id, limit = 200) {
       const v = view(id);
       const rows = v.labels.filter((label) => label.attention && !label.human)
         .sort((a, b) => Number(a.speaker !== "_unknown") - Number(b.speaker !== "_unknown") || a.conf - b.conf || a.idx - b.idx);
-      return { total: rows.length, lines: rows.slice(0, Math.max(1, Math.min(limit, 1000))).map((label) => line(v, label)) };
+      return { total: rows.length, quotes: new Set(rows.map((label) => label.qid)).size, lines: rows.slice(0, Math.max(1, Math.min(limit, 1000))).map((label) => line(v, label)) };
     },
     async correct(id, uttId, body) {
       const v = view(id), chars = v.work.chars;
@@ -369,9 +372,12 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
       const after = view(id);
       const all = subjects(after, after.labels, chars);
       const rebuild = impact(after, before, new Map(q.utts.map((u) => [u.id, all.get(u.id)!])), true);
-      const suspects = markSuspects(after, q, [old?.speaker ?? null, speaker], uttId);
+      // 話者が変わったときだけ周りを候補にする（AI の案のまま確定しても、周りについて新しいことは分からない）。
+      const changed = !old || resolve(chars, old.speaker) !== speaker;
+      const suspects = changed ? markSuspects(after, q, [old?.speaker ?? null, speaker], uttId) : [];
       if (!SPECIAL.includes(speaker)) v.work.fixes.set(speaker, (v.work.fixes.get(speaker) ?? 0) + 1);
-      return { line: line(after, after.work.labels.get(uttId)!), rebuild, suspects };
+      const asked = new Set(suspects);
+      return { line: line(after, after.work.labels.get(uttId)!), rebuild, suspects, suspect_quotes: new Set(after.labels.filter((label) => asked.has(label.utt_id)).map((label) => label.qid)).size };
     },
     async revert(id, uttId) {
       const v = view(id), q = v.byUtt.get(uttId);
@@ -389,13 +395,14 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
 
     async characters(id) {
       const v = view(id), chars = v.work.chars;
-      const count = new Map<string, number>(), human = new Map<string, number>(), attention = new Map<string, number>(), personas = new Map<string, Set<string>>();
+      const count = new Map<string, number>(), human = new Map<string, number>(), attention = new Map<string, number>(), attentionQuotes = new Map<string, Set<string>>(), personas = new Map<string, Set<string>>();
       const texts = new Map<string, string[]>();
       for (const label of v.labels) {
         const cid = resolve(chars, label.speaker)!;
         count.set(cid, (count.get(cid) ?? 0) + 1);
         human.set(cid, (human.get(cid) ?? 0) + Number(label.human));
         attention.set(cid, (attention.get(cid) ?? 0) + Number(Boolean(label.attention)));
+        if (label.attention && !label.human) attentionQuotes.set(cid, (attentionQuotes.get(cid) ?? new Set()).add(label.qid));
         if (label.persona) personas.set(cid, (personas.get(cid) ?? new Set()).add(resolve(chars, label.persona)!));
         const q = v.byUtt.get(label.utt_id)!;
         if (q.utts[0].id === label.utt_id && (label.human || label.conf >= 0.9)) texts.set(cid, [...(texts.get(cid) ?? []), q.text]);
@@ -403,7 +410,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
       const characters: Character[] = [...chars.values()].filter((c) => !c.merged_into).map((c) => ({
         ...c, aliases: [...c.aliases], fingerprint: fingerprint(texts.get(c.id) ?? []),
         merged: [...chars.values()].filter((m) => m.merged_into === c.id).map((m) => ({ id: m.id, name: m.name })),
-        lines: count.get(c.id) ?? 0, human_lines: human.get(c.id) ?? 0, attention_lines: attention.get(c.id) ?? 0,
+        lines: count.get(c.id) ?? 0, human_lines: human.get(c.id) ?? 0, attention_lines: attention.get(c.id) ?? 0, attention_quotes: attentionQuotes.get(c.id)?.size ?? 0,
         personas: [...(personas.get(c.id) ?? [])].sort().map((pid) => ref(chars, pid)),
       }));
       return { characters };
@@ -480,6 +487,12 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
     },
     syncLedger: async (id) => sync(id),
     seriesOf: async (id) => cast(id).seriesId,
+    overview(id) {
+      const v = view(id), run = v.work.run;
+      if (!run) return { state: "none", stale: false, attention: 0, lines: 0 };
+      return { state: run.state, stale: run.rev !== revOf(v.quotes), lines: new Set(v.labels.map((label) => label.qid)).size,
+        attention: new Set(v.labels.filter((label) => label.attention && !label.human).map((label) => label.qid)).size };
+    },
     async context(id, uttId) {
       const v = view(id), q = v.byUtt.get(uttId) ?? fail("not_a_line", 404);
       const from = v.order.get(q.utts[0].id)!, to = v.order.get(q.utts[q.utts.length - 1].id)!;

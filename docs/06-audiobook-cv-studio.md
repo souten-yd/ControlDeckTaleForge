@@ -47,7 +47,8 @@ Qwen4-35B-A3B（Q4_K_M）で、人物一覧も自動の条件。967 台詞（青
 - **根拠の引用は原文と照合**する（空白を無視して一致。6 字未満は証拠にならない）。外れた根拠の主張は捨て、その台詞は元の判定のまま（変装なし）になる。
 - **名寄せは可逆**。統合・分離は「つなぎ替え」だけで、人物は消えない。統合・分離・声の方針・直しのたびに、**別の声で読み直しになる台詞の数と文字数**（測った速さがあれば時間）を返す（`dry_run` で先に見られる）。分離はモデルが書いた名前（surface）で台詞を戻す。
 - **人の直しは再解析で上書きしない**（台詞の human 印）。再解析は直された台詞を確定として文脈に使う。直しを取り消すと解析の答えに戻る。
-- **直した台詞の周り**（同じ掛け合い・前後 3 台詞）で、直す前後の二人のどちらかが話者の自動判定は「要対応の候補」の印だけ付け、話者は変えない。
+- **直した台詞の周り**（同じ掛け合い・前後 3 台詞）で、直す前後の二人のどちらかが話者の自動判定は「要対応の候補」の印だけ付け、話者は変えない。**印を付けるのは話者が変わったときだけ**。AI の案のまま確定した（話者が変わらない）ときは、周りについて新しい手がかりが無いので印を付けず、直すほど要対応が増えることを避ける。返す `suspects`（発話）と `suspect_quotes`（台詞の数）は、このとき 0。
+- **数は台詞（括弧）の単位**。要対応・一覧の合計（`quotes`）・人物ごとの要対応（`attention_quotes`）・本の要約（`speakers.attention`）は台詞の数。`total` と `attention_lines` は発話の数のまま（作り直しの量は発話で数えるため）。
 - **再開**: 1 回の解析は 1 つの Job（kind `analysis`）。モデルの全呼び出しを（実行ごとに）データベースへ保存し、止めた・落ちた・Host が応答しない後は、同じ実行を続けると保存済みの呼び出しは再送されない。サーバー再起動後も同じ。
 - **記録**: 段ごとの呼び出し回数・秒・文字数・thinking の回数、来歴の見本、変装の記録数、拒否した根拠の数。
 - 本文を画面ログ・Job の結果へ出さない。データベースの中の台詞の抜粋（直しの履歴・口調の例）は手元のこの機械だけにある。
@@ -55,13 +56,15 @@ Qwen4-35B-A3B（Q4_K_M）で、人物一覧も自動の条件。967 台詞（青
 ### 3.4 API（画面は別。`/api/works/{id}/speakers/…`）
 | 操作 | 道 |
 |---|---|
-| 解析を始める・続ける（`fresh` で作り直し）・止める・状態・見積り | `POST …/analysis`・`POST …/analysis/stop`・`GET …/analysis`・`GET …/analysis/estimate?tracking=` |
-| 台詞（話者・persona・確信度・要対応・根拠・声の主） | `GET …/lines?attention=&speaker=&human=&chapter=`・`GET …/attention`（確信度の低い順） |
+| 解析を始める・続ける（`fresh` で作り直し）・止める・状態・見積り | `POST …/analysis`・`POST …/analysis/stop`・`GET …/analysis`（動いている間は `progress {value, rest_sec, step, steps}`、止める依頼を受けたら `stop_requested`）・`GET …/analysis/estimate?tracking=` |
+| 台詞（話者・persona・確信度・要対応・根拠・声の主） | `GET …/lines?attention=&speaker=&human=&chapter=`（`total`＝発話・`quotes`＝台詞）・`GET …/attention`（確信度の低い順）・`GET …/lines/{utt}/context`（前 4・後 2 の発話。地の文つき `{pieces:[{kind: narration\|line, text, speaker?, target?}]}`・同じ章だけ・見出し除く） |
 | 台詞を直す・取り消す | `PUT …/lines/{utt}`（speaker・persona・clear_persona）・`DELETE …/lines/{utt}` |
 | 人物 | `GET …/characters`・`POST …/characters`・`PUT …/characters/{id}` |
 | 統合・分離（可逆・`dry_run`） | `POST …/characters/merge`・`POST …/characters/{id}/split` |
 | 声の方針（`identity`／`appearance_then_identity`／`per_persona`） | `PUT …/characters/{id}/voice-policy`・`GET …/voice-plan` |
-| シリーズ台帳 | `POST/GET /api/series`・`PUT /api/works/{id}/series`・`GET /api/series/{id}/ledger`・`POST …/ledger/sync` |
+| シリーズ台帳 | `POST/GET /api/series`・`GET/PUT /api/works/{id}/series`（`{work_id, series_id, series}`）・`GET /api/series/{id}/ledger`・`POST …/ledger/sync` |
+
+本の一覧 `GET /api/works`・詳細 `GET /api/works/{id}` には `speakers {state, stale, attention, lines}`（解析の状態と要対応の台詞の数）が付く。残り時間は、測ってある段だけの見積りの合計（無い段があれば `rest_sec: null`）。
 
 声の主（voice_subject）: `identity` は常に正体、`appearance_then_identity` は明かされる台詞の手前まで見かけ、`per_persona` は見かけを別の人物として扱う。不明・台詞でないはナレーター。
 
@@ -75,6 +78,14 @@ Qwen4-35B-A3B（Q4_K_M）で、人物一覧も自動の条件。967 台詞（青
 - **配役の鍵は 作品（シリーズ）／人物**。`source_rev` を含めない（本文を1字直すと配役が全部外れるため。旧#7は直す）。音の鍵は 発話本文のdigest＋声の版＋辞書の版＋設定＋エンジンの版。版の競合の拒否と変更履歴は残す。
 - **シリーズ共通の声（複数巻）は M1 以降**。基本CVは `owner/series_id/character_id` に紐づけ、追加巻では既存CVを維持して新規人物・衝突・不明だけ再確認する。巻の取り込みにCV変更の権限を持たせない。同名の別人は分離候補。
 - 声が変わると紐づく発話だけ作り直し。作品全体の一括置換は確認。
+- **API の形の案（次の段・未実装）**。画面（04 の要望 7）が要る口。いずれも `/api/works/{id}/speakers/…`・所有者の範囲・`voice_id` は SonicForge の `voice.list` のものだけ（人物の表に保存するのは id と版）。
+  | 操作 | 道（案） | 中身 |
+  |---|---|---|
+  | 人物→声を読む・決める | `GET …/cast-voices`・`PUT …/characters/{cid}/voice` | `{voice_id, version}`。版の競合は 409、変更は履歴に残す。配役の鍵は作品（シリーズ）／人物（本文のダイジェストを含めない）。`dry_run` は他の変更と同じく「別の声で読み直しになる発話と字数」を返す |
+  | 声の候補 | `POST …/characters/{cid}/voice/candidates` | `sonic.voice.cast` の `stage: cast` を委譲し、Host Job の id を返す（進み具合は既存の Job の口）。採点・比較は SonicForge の画面を使う |
+  | 台詞 1 つの試聴 | `POST …/lines/{utt}/preview` | その台詞の声の主（`voice_subject`）の声で 1 発話だけ `generate.batch`。返すのは音声の asset id だけ（本文を Job の結果に出さない）。ナレーター・不明は既定の声 |
+  | 人物ごとの読み上げ | `POST …/characters/{cid}/read` | その人物の声で読む発話の範囲（章・全部）を束にして親 Job（kind `batch`）へ。声が未決の人物があれば 422 で一覧を返す。再開・見積りは M0 の生成と同じ |
+  既存の `GET …/voice-plan`（声が要る相手と発話数）が、これらの入口になる。
 - 演技（一行ごとの感情）・録音・マイク・吹き替えは後続の文書（M1では送らない）。`generate.batch` の `input.emotion` と `voice.list` の対応が合う声だけ後で扱う。
 
 ## 5. 生成・見積り・連結

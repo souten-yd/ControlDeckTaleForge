@@ -74,9 +74,10 @@ function StartForm({ estimate, again }: { estimate: Estimate | null; again?: boo
   );
 }
 
-function Running({ status, estimate }: { status: AnalysisStatus; estimate: Estimate | null }) {
-  const stopping = cast.use((state) => state.stopAsked);
-  const progress = analysisProgress(status, estimate);
+function Running({ status }: { status: AnalysisStatus }) {
+  const asked = cast.use((state) => state.stopAsked);
+  const stopping = asked || Boolean(status.stop_requested);
+  const progress = analysisProgress(status);
   return (
     <div className="fk-job" data-tf-cast-run data-job-state="running">
       <div className="fk-job-head">
@@ -87,7 +88,7 @@ function Running({ status, estimate }: { status: AnalysisStatus; estimate: Estim
       <Stages status={status} />
       <p className="fk-hint" role="status" data-tf-cast-progress>
         {t("cast.run.calls", { n: count(status.calls ?? 0) })}{t("list.dot")}
-        {progress.rest !== null ? t("cast.run.eta", { eta: formatRest(progress.rest) }) : t("cast.run.etaUnknown")}
+        {progress.rest_sec !== null ? t("cast.run.eta", { eta: formatRest(progress.rest_sec) }) : t("cast.run.etaUnknown")}
       </p>
       <p className="fk-hint">{stopping ? t("cast.run.stoppingHint") : t("cast.run.stopHint")}</p>
     </div>
@@ -148,9 +149,9 @@ export function AnalysisCard() {
   const error = cast.use((state) => state.error);
   const loaded = cast.use((state) => state.loaded);
   if (!loaded || !status) return <Card><Progress value={null} /></Card>;
-  const progress = analysisProgress(status, estimate);
+  const progress = analysisProgress(status);
   let body;
-  if (castRunning(status)) body = <Running status={status} estimate={estimate} />;
+  if (castRunning(status)) body = <Running status={status} />;
   else if (status.state === "interrupted" && !status.stale) {
     body = (
       <>
@@ -192,9 +193,8 @@ export function CastEntry() {
   const status = cast.use((state) => state.status);
   const people = cast.use((state) => state.characters);
   const attention = cast.use((state) => state.attention);
-  const estimate = cast.use((state) => state.estimate);
   let line = t("cast.entry.none");
-  if (status && castRunning(status)) { const p = analysisProgress(status, estimate); line = t("cast.entry.running", { i: p.step, n: p.steps }); }
+  if (status && castRunning(status)) { const p = analysisProgress(status); line = t("cast.entry.running", { i: p.step, n: p.steps }); }
   else if (status?.state === "interrupted" || status?.state === "failed") line = t("cast.entry.paused");
   else if (status && castDone(status)) line = t(attention ? "cast.entry.doneAttention" : "cast.entry.done", { people: people.length, n: attention });
   return (
