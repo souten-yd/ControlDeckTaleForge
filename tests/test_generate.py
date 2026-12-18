@@ -73,6 +73,55 @@ class Split(unittest.TestCase):
         self.assertEqual(utterances.readings_for(u, entries), entries[:1])
 
 
+DICT_BOOK = (
+    "第一章　風\n\n"
+    "　風《かぜ》が鳴った。\n"
+    "　台風が来た。風が止んだ。\n"
+    "　風《ふう》の便りが届いた。\n"
+)
+
+
+class ReadingDictionary(unittest.TestCase):
+    """TF-I08 (c): a reading settled for a conflicting surface also reaches the same surface where the
+    book gave no ruby. Purpose: keep one word one sound across the book. Basis: Aozora marks only the
+    first occurrence, and a person's choice must not stop at the ruby-marked ones."""
+    ENTRY = {"surface": "風", "reading": "かぜ", "source": "ruby_conflict", "decided_by": "local"}
+
+    def speak(self, entries):
+        b = book(DICT_BOOK)
+        if entries is not None:
+            b["reading_dict"] = entries
+        return {u["text"]: u["speak"] for u in utterances.split_book(b)}
+
+    def test_conflicting_surface_without_ruby_follows_the_choice(self):
+        said = self.speak([self.ENTRY])
+        self.assertEqual(said["台風が来た。風が止んだ。"], "台風が来た。かぜが止んだ。")  # whole word only: 台風 untouched
+
+    def test_ruby_wins_over_the_dictionary(self):
+        said = self.speak([self.ENTRY])
+        self.assertEqual(said["風が鳴った。"], "かぜが鳴った。")
+        self.assertEqual(said["風の便りが届いた。"], "ふうの便りが届いた。")  # the book's own ruby, not the dictionary
+
+    def test_no_dictionary_changes_nothing(self):
+        said = self.speak(None)
+        self.assertEqual(said["台風が来た。風が止んだ。"], "台風が来た。風が止んだ。")
+        self.assertEqual(said, self.speak([]))
+
+    def test_longest_surface_first_and_edge_cut_ruby_stays(self):
+        b = book("第一章　a\n\n　風車《かざぐるま》が回る。風車と風。\n")
+        b["reading_dict"] = [{"surface": "風", "reading": "かぜ"}, {"surface": "風車", "reading": "ふうしゃ"}]
+        self.assertEqual([u["speak"] for u in utterances.split_book(b)][1:], ["かざぐるまが回る。ふうしゃとかぜ。"])
+        # a ruby span cut by the edge of the utterance keeps its book text and gets no dictionary reading
+        table = utterances.reading_dictionary(b["reading_dict"])
+        self.assertEqual(utterances.speak_text("あ風車い", 0, 2, [{"surface": "風車", "reading": "x", "start": 1, "end": 3}], table), "あ風")
+
+    def test_changing_the_dictionary_changes_the_cache_key(self):
+        a = utterances.digest(utterances.split_book(book(DICT_BOOK)))
+        b = book(DICT_BOOK)
+        b["reading_dict"] = [self.ENTRY]
+        self.assertNotEqual(a, utterances.digest(utterances.split_book(b)))
+
+
 class Run(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
