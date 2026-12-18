@@ -11,6 +11,9 @@ HOST = "127.0.0.1"
 class Settings:
     data_dir: Path
     owner: str = "local"  # single user for now; the Host-resolved actor replaces this
+    fake_sonic: bool = False        # TALEFORGE_FAKE_SONIC=1: FakeSonicForge instead of the Host route (says so on screen)
+    fake_delay_ms: int = 0          # pause per fake batch, so progress / stop / resume can be watched
+    narrator_voice_id: str = ""     # default narrator voice when the user has not chosen one
 
     @property
     def db_path(self) -> Path:
@@ -29,4 +32,13 @@ def default_data_dir() -> Path:
 
 
 def load() -> Settings:
-    return Settings(data_dir=default_data_dir())
+    env = os.environ
+    return Settings(data_dir=default_data_dir(),
+                    fake_sonic=env.get("TALEFORGE_FAKE_SONIC") == "1",
+                    fake_delay_ms=max(0, min(int(env.get("TALEFORGE_FAKE_DELAY_MS") or 0), 10000)),
+                    narrator_voice_id=env.get("TALEFORGE_NARRATOR_VOICE", ""))
+
+
+def port() -> int:
+    """TALEFORGE_PORT lets an isolated check run beside the resident service (loopback only)."""
+    return int(os.environ.get("TALEFORGE_PORT") or PORT)

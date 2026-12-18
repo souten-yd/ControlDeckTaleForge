@@ -61,6 +61,15 @@ def children(store: Store, owner: str, job_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def for_work(store: Store, owner: str, work_id: str, kind: str | None = None) -> list[dict]:
+    """All jobs of one work (optionally one kind), oldest update first."""
+    q = sa.select(jobs).where(jobs.c.owner == owner, jobs.c.work_id == work_id)
+    if kind:
+        q = q.where(jobs.c.kind == kind)
+    with store.engine.connect() as c:
+        return [dict(r) for r in c.execute(q.order_by(jobs.c.updated)).mappings().all()]
+
+
 def transition(store: Store, owner: str, job_id: str, state: str, *, wait_reason: str | None = None,
                error: str | None = None, done: int | None = None) -> dict:
     with store.engine.begin() as c:

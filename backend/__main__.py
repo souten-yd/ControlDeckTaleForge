@@ -9,7 +9,7 @@ def main(argv):
         import uvicorn
         from .app import create_app
         s = config.load()
-        uvicorn.run(create_app(s), host=config.HOST, port=config.PORT, log_level="info")
+        uvicorn.run(create_app(s), host=config.HOST, port=config.port(), log_level="info")
     elif cmd == "doctor":
         import shutil
         s = config.load()

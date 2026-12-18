@@ -1,0 +1,520 @@
+"""What the workspace screen reads and does: work summaries, "needs attention" marks, one-line fixes,
+and the narration runner (start / stop after the current batch / continue).
+
+Nothing here stops the user: import problems become marks that can be fixed one at a time, and the
+book can be narrated before they are. Progress is read from the durable job tree and the files on
+disk, so a reloaded page (or a restarted server) shows the same state.
+"""
+import hashlib
+import logging
+import re
+import shutil
+import subprocess
+import threading
+import time
+import wave
+from pathlib import Path
+
+from . import generate, jobs, utterances
+from .config import Settings
+from .delegation import DelegationError, FakeSonicForge
+from .novel_import import MAX_BYTES, ImportError_, import_bytes
+from .store import Store
+
+log = logging.getLogger("taleforge.workspace")
+
+FAKE_VOICES = [{"id": "fake-narrator-1", "name": "偽の声 A（試験用）"},
+               {"id": "fake-narrator-2", "name": "偽の声 B（試験用）"}]
+WARNING_KINDS = frozenset({"gaiji_unresolved", "stray_ruby_bar", "ruby_without_base",
+                           "heading_target_missing", "heading_close_without_open"})
+MAX_ATTENTION = 300
+CONTEXT = 36
+TITLE_MAX = 160
+
+
+class WorkspaceError(Exception):
+    def __init__(self, code: str, message: str = "", status: int = 422):
+        super().__init__(message or code)
+        self.code, self.message, self.status = code, message, status
+
+
+def clean_title(value: str, fallback: str = "無題") -> str:
+    """One line, no controls or backslashes (the M4B metadata writer refuses them)."""
+    out = "".join(c for c in str(value) if ord(c) >= 32 and ord(c) != 127 and c != "\\")
+    return " ".join(out.split())[:TITLE_MAX] or fallback
+
+
+def guess_title(name: str, result: dict) -> str:
+    """Aozora text files start with the title line; otherwise the file name without its suffix."""
+    if result.get("format") == "txt":
+        first = result["text"].lstrip("\n").split("\n", 1)[0].strip(" 　\t")
+        if 0 < len(first) <= 40 and not first.endswith(("。", "」")):
+            return clean_title(first)
+    return clean_title(Path(name).stem)
+
+
+def _context(text: str, start: int, end: int) -> dict:
+    ls = text.rfind("\n", 0, start) + 1
+    le = text.find("\n", end)
+    le = len(text) if le < 0 else le
+    return {"before": text[max(ls, start - CONTEXT):start], "mark": text[start:end],
+            "after": text[end:min(le, end + CONTEXT)]}
+
+
+def _chapter_at(chapters: list, pos: int) -> int:
+    for i, c in enumerate(chapters):
+        if c["start"] <= pos < c["end"]:
+            return i
+    return max(0, len(chapters) - 1)
+
+
+def attention_items(book: dict) -> list[dict]:
+    """Marks from the import, in reading order. Each can be settled on its own; none blocks narration."""
+    text, chapters = book["text"], book["chapters"]
+    resolved = set(book.get("resolved") or [])
+    choices = {e["surface"]: e["reading"] for e in book.get("reading_dict") or []}
+    items = []
+    if book.get("chapters_need_review"):
+        items.append({"id": "chapters", "kind": "chapters_guessed", "pos": -1, "chapter": None,
+                      "count": len(chapters)})
+    surfaces: dict[str, list] = {}
+    for e in book.get("reading_entries") or []:
+        if e.get("conflict"):
+            surfaces.setdefault(e["surface"], []).append({"reading": e["reading"], "count": e["count"]})
+    first_at = {}
+    for r in book.get("ruby") or []:
+        if r["surface"] in surfaces:
+            first_at.setdefault(r["surface"], (r["start"], r["end"]))
+    for surface, readings in surfaces.items():
+        s, e = first_at.get(surface, (0, 0))
+        items.append({"id": f"reading:{surface}", "kind": "reading_conflict", "pos": s,
+                      "chapter": _chapter_at(chapters, s), "surface": surface, "readings": readings,
+                      "chosen": choices.get(surface), "context": _context(text, s, e)})
+    for w in book.get("warnings") or []:
+        kind, _, at = str(w).partition("@")
+        if kind not in WARNING_KINDS or not at.isdigit():
+            continue
+        pos = min(int(at), max(0, len(text) - 1))
+        items.append({"id": str(w), "kind": kind, "pos": pos, "chapter": _chapter_at(chapters, pos),
+                      "context": _context(text, pos, min(len(text), pos + 1))})
+    for it in items:
+        it["resolved"] = it["id"] in resolved or bool(it.get("chosen"))
+    items.sort(key=lambda it: it["pos"])
+    return items[:MAX_ATTENTION]
+
+
+FIRST_MIN_UTTERANCES = 5
+
+
+def first_target(per: list) -> list[int]:
+    """"First chapter" for the listener: a text often opens with a title block that is cut as its own
+    short chapter (冒頭). Those are taken along until the first chapter with a real body."""
+    out = []
+    for i, us in enumerate(per):
+        if not us:
+            continue
+        out.append(i)
+        if len(us) >= FIRST_MIN_UTTERANCES:
+            break
+    return out
+
+
+class Workspace:
+    def __init__(self, settings: Settings, store: Store, delegation, *, fetch_audio=None):
+        self.settings, self.store, self.owner = settings, store, settings.owner
+        self.root = settings.works_dir
+        self.fake = settings.fake_sonic
+        self.delegation = delegation
+        self.fetch_audio = fetch_audio or (FakeSonicForge.fetch_audio if self.fake else _no_receiver)
+        self._lock = threading.Lock()
+        self._runs: dict[str, dict] = {}
+        self._plans: dict[str, dict] = {}
+
+    # ------------------------------------------------------------ voices / settings
+
+    def ui_prefs(self) -> dict:
+        saved = self.store.get_prefs(self.owner, "ui")
+        return {"expert": bool(saved.get("expert", False)), "locale": str(saved.get("locale", "")),
+                "narrator_voice_id": str(saved.get("narrator_voice_id", ""))}
+
+    def set_ui_prefs(self, value: dict) -> dict:
+        cur = self.ui_prefs()
+        for key in ("expert", "locale", "narrator_voice_id"):
+            if key in value and isinstance(value[key], type(cur[key])):
+                cur[key] = value[key]
+        cur["locale"] = cur["locale"] if cur["locale"] in ("", "ja", "en") else ""
+        cur["narrator_voice_id"] = cur["narrator_voice_id"].strip()[:200]
+        self.store.set_prefs(self.owner, "ui", cur)
+        return cur
+
+    def default_voice(self) -> str:
+        return (self.ui_prefs()["narrator_voice_id"] or self.settings.narrator_voice_id
+                or (FAKE_VOICES[0]["id"] if self.fake else ""))
+
+    def voices(self) -> dict:
+        """The narrator choices. SonicForge's voice list is not a declared delegation yet
+        (`sonic.voice.list` is absent from addon.json and a delegation needs a Host Job), so the
+        real answer is the one configured default voice; the fake offers two to exercise the picker."""
+        if self.fake:
+            return {"source": "fake", "voices": FAKE_VOICES, "default": self.default_voice()}
+        vid = self.default_voice()
+        return {"source": "default", "voices": [{"id": vid, "name": ""}] if vid else [], "default": vid}
+
+    def work_prefs(self, work_id: str) -> dict:
+        saved = self.store.get_prefs(self.owner, f"work:{work_id}")
+        return {"voice_id": str(saved.get("voice_id") or ""), "batch_size": int(saved.get("batch_size") or 50),
+                "pause_ms": int(saved.get("pause_ms") if saved.get("pause_ms") is not None else 350),
+                "scope": saved.get("scope") if saved.get("scope") in ("first", "all") else "first"}
+
+    def gen_settings(self, work_id: str) -> generate.GenerateSettings | None:
+        wp = self.work_prefs(work_id)
+        voice = wp["voice_id"] or self.default_voice()
+        if not voice:
+            return None
+        return generate.GenerateSettings(narrator_voice_id=voice, batch_size=wp["batch_size"], pause_ms=wp["pause_ms"])
+
+    # ------------------------------------------------------------ import / edits
+
+    def import_upload(self, name: str, data: bytes, rights_confirmed: bool) -> dict:
+        if rights_confirmed is not True:
+            raise WorkspaceError("rights_required")
+        if len(data) > MAX_BYTES:
+            raise WorkspaceError("too_large", status=413)
+        suffix = Path(name).suffix.lower()
+        if suffix not in (".txt", ".epub"):
+            raise WorkspaceError("unsupported_format")
+        try:
+            result = import_bytes(data, suffix)
+        except ImportError_ as e:
+            msg = str(e)
+            code = ("unknown_encoding" if "encoding" in msg else "no_text" if "No text" in msg
+                    else "unsupported_format" if "Unsupported format" in msg else "import_failed")
+            raise WorkspaceError(code) from e
+        work = self.store.create_work(self.owner, guess_title(name, result))
+        self.store.save_book(self.owner, work["id"], result)
+        return self.detail(work["id"])
+
+    def _book(self, work_id: str) -> dict:
+        book = self.store.get_book(self.owner, work_id)
+        if book is None:
+            raise WorkspaceError("not_found", status=404)
+        return book
+
+    def _edit(self, work_id: str, change) -> dict:
+        """Apply `change(book)` and save. Refused while narration is running (ids would shift under it)."""
+        if self.running(work_id):
+            raise WorkspaceError("busy", status=409)
+        book = self._book(work_id)
+        change(book)
+        self.store.save_book(self.owner, work_id, book)
+        self._plans.pop(work_id, None)
+        return self.detail(work_id)
+
+    def resolve_attention(self, work_id: str, item_id: str, *, reading: str | None = None,
+                          same_kind: bool = False) -> dict:
+        def change(book):
+            items = {it["id"]: it for it in attention_items(book)}
+            item = items.get(item_id)
+            if item is None:
+                raise WorkspaceError("not_found", status=404)
+            resolved = set(book.get("resolved") or [])
+            if item["kind"] == "reading_conflict":
+                if reading not in [r["reading"] for r in item["readings"]]:
+                    raise WorkspaceError("invalid_request")
+                # The book's reading dictionary (TF-I08 c): settles the surface everywhere, ruby-less too.
+                # Shaped (surface, reading, source, decided_by) so a series ledger can take it over.
+                book["reading_dict"] = [e for e in book.get("reading_dict") or [] if e["surface"] != item["surface"]] + [
+                    {"surface": item["surface"], "reading": reading, "source": "ruby_conflict",
+                     "decided_by": self.owner}]
+            elif same_kind:
+                resolved.update(i for i, it in items.items() if it["kind"] == item["kind"])
+            else:
+                resolved.add(item_id)
+            book["resolved"] = sorted(resolved)
+        # Marking does not move any text, so it is allowed while narration runs.
+        book = self._book(work_id)
+        change(book)
+        self.store.save_book(self.owner, work_id, book)
+        self._plans.pop(work_id, None)
+        return self.detail(work_id)
+
+    def rename_work(self, work_id: str, title: str) -> dict:
+        if self.store.get_work(self.owner, work_id) is None:
+            raise WorkspaceError("not_found", status=404)
+        self.store.set_title(self.owner, work_id, clean_title(title))
+        return self.detail(work_id)
+
+    def rename_chapter(self, work_id: str, index: int, title: str) -> dict:
+        def change(book):
+            if not 0 <= index < len(book["chapters"]):
+                raise WorkspaceError("not_found", status=404)
+            book["chapters"][index]["title"] = clean_title(title, f"第{index + 1}章")
+        return self._edit(work_id, change)
+
+    def merge_chapter(self, work_id: str, index: int) -> dict:
+        """Join chapter `index` onto the one before it (a wrongly detected cut)."""
+        def change(book):
+            ch = book["chapters"]
+            if not 1 <= index < len(ch):
+                raise WorkspaceError("not_found", status=404)
+            ch[index - 1]["end"] = ch[index]["end"]
+            del ch[index]
+        return self._edit(work_id, change)
+
+    def delete_work(self, work_id: str) -> None:
+        if self.running(work_id):
+            raise WorkspaceError("busy", status=409)
+        if not self.store.delete_work(self.owner, work_id):
+            raise WorkspaceError("not_found", status=404)
+        self._plans.pop(work_id, None)
+        self._runs.pop(work_id, None)
+        shutil.rmtree(self.root / work_id, ignore_errors=True)  # work_id came from our own table
+
+    # ------------------------------------------------------------ reading state
+
+    def _plan(self, work_id: str) -> dict:
+        """Book + utterances per chapter, cached until the book is edited."""
+        plan = self._plans.get(work_id)
+        if plan is None:
+            book = self._book(work_id)
+            us = utterances.split_book(book)
+            per = [[] for _ in book["chapters"]]
+            for u in us:
+                per[u["chapter"]].append(u)
+            plan = {"book": book, "per": per, "names": {}}
+            self._plans[work_id] = plan
+        return plan
+
+    def running(self, work_id: str) -> bool:
+        run = self._runs.get(work_id)
+        return bool(run and run["thread"].is_alive())
+
+    def _chapter_states(self, work_id: str, plan: dict, gs) -> tuple[list[str], list[int]]:
+        """Per chapter: state and the number of utterances whose audio is already on disk."""
+        per = plan["per"]
+        if gs is None:
+            return ["empty" if not us else "none" for us in per], [0] * len(per)
+        key = (gs.narrator_voice_id, gs.quality, gs.pause_ms, gs.batch_size)
+        names = plan["names"].get(key)
+        if names is None:
+            names = {"audio": [[generate.audio_path(self.root, work_id, u, gs).name for u in us] for us in per],
+                     "chapter": [generate.chapter_path(self.root, work_id, ci, us, gs) for ci, us in enumerate(per)],
+                     "op": [f"chapter:{work_id}:{ci}:" + utterances.digest(
+                         us, f"{gs.narrator_voice_id}{gs.quality}{gs.batch_size}") for ci, us in enumerate(per)]}
+            plan["names"] = {key: names}
+        try:
+            have = {e.name for e in (self.root / work_id / "audio").iterdir()}
+        except OSError:
+            have = set()
+        by_op = {j["operation_key"]: j for j in jobs.for_work(self.store, self.owner, work_id, "chapter")}
+        states, done = [], []
+        for ci, us in enumerate(per):
+            n = sum(1 for name in names["audio"][ci] if name in have)
+            done.append(n)
+            if not us:
+                states.append("empty")
+            elif names["chapter"][ci].exists():
+                states.append("done")
+            elif (by_op.get(names["op"][ci]) or {}).get("state") == "failed":
+                states.append("failed")
+            else:
+                states.append("none")
+        return states, done
+
+    def _rate(self, work_id: str) -> float | None:
+        """Measured seconds per utterance, from this work's finished batches. None until one exists."""
+        spent = count = 0.0
+        for j in jobs.for_work(self.store, self.owner, work_id, "batch"):
+            if j["state"] == "succeeded" and j["done"] > 0 and j["updated"] > j["created"]:
+                spent += j["updated"] - j["created"]
+                count += j["done"]
+        return spent / count if count and spent > 0 else None
+
+    def detail(self, work_id: str) -> dict:
+        work = self.store.get_work(self.owner, work_id)
+        if work is None:
+            raise WorkspaceError("not_found", status=404)
+        plan = self._plan(work_id)
+        book, per = plan["book"], plan["per"]
+        gs = self.gen_settings(work_id)
+        wp = self.work_prefs(work_id)
+        states, done = self._chapter_states(work_id, plan, gs)
+        run = self._runs.get(work_id)
+        alive = self.running(work_id)
+        scope = run["scope"] if alive else wp["scope"]
+        real = [i for i, us in enumerate(per) if us]
+        target = first_target(per) if scope == "first" else real
+        pending = [i for i in target if states[i] != "done"]
+        if alive and pending:
+            states[pending[0]] = "running"
+        book_jobs = jobs.for_work(self.store, self.owner, work_id, "book")
+        last = book_jobs[-1] if book_jobs else None
+        error = None
+        all_done = bool(real) and all(states[i] == "done" for i in real)
+        if alive:
+            state = "stopping" if run["stop"].is_set() else "running"
+        elif all_done:
+            state = "done"
+        elif last is None:
+            state = "idle"
+        elif last["state"] in ("interrupted", "running", "waiting", "queued") and pending:
+            state = "paused"
+        elif last["state"] == "failed" and pending:
+            state = "failed"
+            m = re.match(r"([a-z][a-z0-9_]{2,63}): (.*)", last.get("error") or "", re.S)
+            error = {"code": m.group(1) if m else "chapter_failed", "message": ""}
+        else:
+            state = "idle"
+        rate = self._rate(work_id)
+        total_u = sum(len(per[i]) for i in real)
+        target_u = sum(len(per[i]) for i in target)
+        target_done = sum(done[i] if states[i] != "done" else len(per[i]) for i in target)
+        all_left = sum(len(per[i]) - done[i] for i in real if states[i] != "done")
+        waiting = next((j for j in jobs.for_work(self.store, self.owner, work_id) if j["state"] == "waiting"), None)
+        items = attention_items(book)
+        chapters_done = sum(states[i] == "done" for i in real)
+        summary_state = ("generating" if alive else "done" if all_done else "paused" if state == "paused"
+                         else "failed" if state == "failed" else "partial" if chapters_done else "imported")
+        return {
+            "id": work_id, "title": work["title"], "created": work["created"], "state": summary_state,
+            "format": book.get("format") or "", "chars": len(book["text"]), "ruby_count": len(book.get("ruby") or []),
+            "chapters_total": len(real), "chapters_done": chapters_done, "utterances_total": total_u,
+            "attention": sum(not it["resolved"] for it in items),
+            "attention_items": [{k: v for k, v in it.items() if k != "pos"} for it in items],
+            "chapters": [{"index": i, "title": c["title"], "part": c.get("part"), "chars": c["end"] - c["start"],
+                          "utterances": len(per[i]), "state": states[i]} for i, c in enumerate(book["chapters"])],
+            "voice_id": gs.narrator_voice_id if gs else "",
+            "settings": {"batch_size": wp["batch_size"], "pause_ms": wp["pause_ms"]},
+            "progress": {
+                "state": state, "scope": scope,
+                "chapter_now": pending[0] if pending else None,
+                "chapters_done": sum(states[i] == "done" for i in target), "chapters_target": len(target),
+                "utterances_done": target_done, "utterances_target": target_u,
+                "eta_sec": round(rate * (target_u - target_done)) if rate and alive else None,
+                "rest_sec": round(rate * all_left) if rate else None,
+                "wait": {"reason": waiting.get("wait_reason")} if waiting else None,
+                "error": error,
+            },
+            "m4b_ready": chapters_done > 0 and not alive,
+            "fake_audio": self.fake,
+        }
+
+    def summary(self, work_id: str) -> dict:
+        d = self.detail(work_id)
+        return {k: d[k] for k in ("id", "title", "created", "state", "chars", "chapters_total", "chapters_done",
+                                  "attention", "fake_audio")} | {"progress": d["progress"]}
+
+    def list(self) -> list[dict]:
+        out = []
+        for w in self.store.list_works(self.owner):
+            if self.store.get_book(self.owner, w["id"]) is not None:
+                out.append(self.summary(w["id"]))
+        return out[::-1]  # newest first
+
+    # ------------------------------------------------------------ narration runner
+
+    def start(self, work_id: str, scope: str, *, voice_id: str | None = None, batch_size: int | None = None,
+              pause_ms: int | None = None) -> dict:
+        if scope not in ("first", "all"):
+            raise WorkspaceError("invalid_request")
+        self._book(work_id)
+        with self._lock:
+            if self.running(work_id):
+                raise WorkspaceError("busy", status=409)
+            wp = self.work_prefs(work_id)
+            wp["scope"] = scope
+            if voice_id is not None:
+                wp["voice_id"] = voice_id.strip()[:200]
+            if batch_size is not None:
+                wp["batch_size"] = max(1, min(int(batch_size), generate.BATCH_MAX))
+            if pause_ms is not None:
+                wp["pause_ms"] = max(0, min(int(pause_ms), 3000))
+            self.store.set_prefs(self.owner, f"work:{work_id}", wp)
+            gs = self.gen_settings(work_id)
+            if gs is None:
+                raise WorkspaceError("voice_required")
+            stop = threading.Event()
+            thread = threading.Thread(target=self._run, args=(work_id, scope, gs, stop), daemon=True,
+                                      name=f"taleforge-narrate-{work_id[:8]}")
+            self._runs[work_id] = {"thread": thread, "stop": stop, "scope": scope}
+            thread.start()
+        return self.detail(work_id)
+
+    def stop(self, work_id: str) -> dict:
+        run = self._runs.get(work_id)
+        if run and run["thread"].is_alive():
+            run["stop"].set()
+        return self.detail(work_id)
+
+    def wait(self, work_id: str, timeout: float = 30.0) -> None:
+        run = self._runs.get(work_id)
+        if run:
+            run["thread"].join(timeout)
+
+    def _run(self, work_id: str, scope: str, gs, stop: threading.Event) -> None:
+        delegation = _Paced(self.delegation, self.settings.fake_delay_ms / 1000, stop) if self.fake else self.delegation
+        try:
+            generate.run(self.store, self.owner, work_id, delegation, self.fetch_audio, gs, self.root,
+                         "fake-host-job" if self.fake else "",
+                         chapters=first_target(self._plan(work_id)["per"]) if scope == "first" else "all",
+                         should_stop=stop.is_set)
+        except Exception as e:  # keep the tree resumable whatever happened; never log book text
+            log.error("narration run failed: %s", type(e).__name__)
+            for j in jobs.for_work(self.store, self.owner, work_id):
+                if j["state"] in ("running", "waiting"):
+                    try:
+                        jobs.transition(self.store, self.owner, j["id"], "interrupted")
+                    except jobs.JobError:
+                        pass
+
+    # ------------------------------------------------------------ results
+
+    def chapter_audio(self, work_id: str, index: int) -> Path:
+        plan = self._plan(work_id)
+        gs = self.gen_settings(work_id)
+        if gs is None or not 0 <= index < len(plan["per"]):
+            raise WorkspaceError("not_found", status=404)
+        path = generate.chapter_path(self.root, work_id, index, plan["per"][index], gs)
+        if not path.exists():
+            raise WorkspaceError("not_found", status=404)
+        return path
+
+    def m4b(self, work_id: str) -> tuple[Path, str]:
+        """Chapter-marked M4B of every finished chapter. Built once per set of finished chapters."""
+        work = self.store.get_work(self.owner, work_id)
+        plan = self._plan(work_id)
+        gs = self.gen_settings(work_id)
+        if work is None or gs is None:
+            raise WorkspaceError("not_found", status=404)
+        parts = [generate.chapter_path(self.root, work_id, ci, us, gs) for ci, us in enumerate(plan["per"])]
+        ready = [p.name for p in parts if p.exists()]
+        if not ready:
+            raise WorkspaceError("nothing_to_export", status=409)
+        key = hashlib.sha256("\0".join([work["title"], *ready]).encode()).hexdigest()[:16]
+        out = (self.root / work_id / "export" / f"{key}.m4b").absolute()
+        if not out.exists():
+            out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                generate.export_m4b(self.store, self.owner, work_id, out, clean_title(work["title"]), gs, self.root)
+            except ValueError as e:
+                # audio_package is still the prototype (128 MiB / 64 chapters); a long book needs TF1-6.
+                raise WorkspaceError("export_too_large" if "128" in str(e) or "64" in str(e) else "export_failed") from e
+            except (OSError, RuntimeError, wave.Error, EOFError, subprocess.SubprocessError) as e:
+                raise WorkspaceError("export_failed", status=500) from e
+        return out, clean_title(work["title"])
+
+
+class _Paced:
+    """Fake only: wait a little per batch so progress, stop and continue can be watched on screen."""
+
+    def __init__(self, inner, delay: float, stop: threading.Event):
+        self.inner, self.delay, self.stop = inner, delay, stop
+
+    def call(self, *args, **kwargs):
+        if self.delay:
+            time.sleep(self.delay)
+        return self.inner.call(*args, **kwargs)
+
+
+def _no_receiver(item, utterance) -> bytes:
+    raise DelegationError("audio receiver is not connected yet", code="audio_receiver_not_connected")

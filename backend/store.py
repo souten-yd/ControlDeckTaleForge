@@ -45,6 +45,17 @@ books = sa.Table(
     sa.Column("body", sa.Text, nullable=False),  # import result as JSON (text, ruby, chapters, reading_entries)
 )
 
+prefs = sa.Table(
+    "prefs", meta,
+    sa.Column("owner", sa.String, primary_key=True),
+    sa.Column("scope", sa.String, primary_key=True),  # "ui" or "work:<id>"
+    sa.Column("body", sa.Text, nullable=False),
+)
+
+BOOK_KEYS = ("text", "ruby", "chapters", "reading_entries")
+# Kept when present: what the workspace needs to show and resolve "needs attention" marks.
+BOOK_OPTIONAL = ("warnings", "chapters_need_review", "format", "source_sha256", "resolved", "reading_dict")
+
 
 class Store:
     def __init__(self, path: Path | str):
@@ -75,8 +86,8 @@ class Store:
     def save_book(self, owner: str, work_id: str, result: dict) -> None:
         if self.get_work(owner, work_id) is None:
             raise KeyError("unknown work")
-        body = json.dumps({k: result[k] for k in ("text", "ruby", "chapters", "reading_entries")},
-                          ensure_ascii=False)
+        body = json.dumps({**{k: result[k] for k in BOOK_KEYS},
+                           **{k: result[k] for k in BOOK_OPTIONAL if k in result}}, ensure_ascii=False)
         with self.engine.begin() as c:
             c.execute(sa.delete(books).where(books.c.work_id == work_id, books.c.owner == owner))
             c.execute(sa.insert(books).values(work_id=work_id, owner=owner, body=body))
@@ -86,3 +97,32 @@ class Store:
             r = c.execute(sa.select(books.c.body).where(books.c.owner == owner,
                                                        books.c.work_id == work_id)).first()
         return json.loads(r[0]) if r else None
+
+    def set_title(self, owner: str, work_id: str, title: str) -> None:
+        with self.engine.begin() as c:
+            c.execute(sa.update(works).where(works.c.owner == owner, works.c.id == work_id).values(title=title))
+
+    def delete_work(self, owner: str, work_id: str) -> bool:
+        """Remove a work with its book, jobs and prefs (files are removed by the caller)."""
+        if self.get_work(owner, work_id) is None:
+            return False
+        with self.engine.begin() as c:
+            c.execute(sa.delete(prefs).where(prefs.c.owner == owner, prefs.c.scope == f"work:{work_id}"))
+            c.execute(sa.delete(books).where(books.c.owner == owner, books.c.work_id == work_id))
+            # children before parents (batch -> chapter -> book)
+            for kind in ("batch", "chapter", "book"):
+                c.execute(sa.delete(jobs).where(jobs.c.owner == owner, jobs.c.work_id == work_id,
+                                                jobs.c.kind == kind))
+            c.execute(sa.delete(works).where(works.c.owner == owner, works.c.id == work_id))
+        return True
+
+    def get_prefs(self, owner: str, scope: str) -> dict:
+        with self.engine.connect() as c:
+            r = c.execute(sa.select(prefs.c.body).where(prefs.c.owner == owner, prefs.c.scope == scope)).first()
+        return json.loads(r[0]) if r else {}
+
+    def set_prefs(self, owner: str, scope: str, value: dict) -> None:
+        body = json.dumps(value, ensure_ascii=False)
+        with self.engine.begin() as c:
+            c.execute(sa.delete(prefs).where(prefs.c.owner == owner, prefs.c.scope == scope))
+            c.execute(sa.insert(prefs).values(owner=owner, scope=scope, body=body))

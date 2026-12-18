@@ -1,0 +1,253 @@
+"""Workspace API (screen A): import -> marks -> "first chapter" -> progress -> listen -> M4B.
+
+Purpose: the two-step path to sound works end to end over HTTP with the fake SonicForge, and
+nothing in it is a gate (marks never block narration). Basis: docs/04-workspace-ux.md, AGENTS "UI".
+Fixture text is self-written (Aozora notation); no real work is used.
+"""
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from backend.app import create_app
+from backend.config import Settings
+from backend.delegation import FakeSonicForge
+from backend.store import Store
+
+BOOK = """みなとの灯台
+架空 作者
+
+第一章　朝［＃「第一章　朝」は中見出し］
+
+　灯台守《とうだいもり》の朝は早い。風《かぜ》が鳴っていた。
+「おはよう」と少女は言った。
+　海は静かだった。
+「いい天気」
+
+第二章　夜［＃「第二章　夜」は中見出し］
+
+　風《ふう》の音がやんだ。※印の残る行。
+「おやすみ」
+"""
+PLAIN = "区切りの印が無い文章です。\n" + "海は静かだった。\n" * 30
+
+
+class Gate(FakeSonicForge):
+    """Blocks every batch until released, so the running / stopping states can be observed."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def call(self, *a, **k):
+        self.entered.set()
+        self.release.wait(10)
+        return super().call(*a, **k)
+
+
+class Api(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.settings = Settings(data_dir=Path(self.tmp.name), fake_sonic=True)
+        self.fake = FakeSonicForge()
+        self.app = create_app(self.settings, Store(self.settings.db_path), self.fake)
+        self.ws = self.app.state.workspace
+        self.c = TestClient(self.app)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def put(self, text=BOOK, name="minato.txt", rights="true"):
+        return self.c.put("/api/works/import", params={"name": name, "rights_confirmed": rights},
+                          content=text.encode())
+
+    def run_to_end(self, wid, scope="first", **body):
+        r = self.c.post(f"/api/works/{wid}/generate", json={"scope": scope, **body})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.ws.wait(wid)
+        return self.c.get(f"/api/works/{wid}").json()
+
+    def test_page_is_one_self_contained_document(self):
+        page = self.c.get("/").text
+        self.assertIn("ForgeKit", page)
+        self.assertNotIn('<script src=', page)
+        self.assertNotIn('rel="stylesheet"', page)
+        self.assertIn('data-start-view="settings"', self.c.get("/settings").text)
+
+    def test_import_needs_the_rights_check_once(self):
+        r = self.put(rights="false")
+        self.assertEqual((r.status_code, r.json()["detail"]["code"]), (422, "rights_required"))
+        self.assertEqual(self.c.get("/api/works").json(), [])
+
+    def test_import_reports_chapters_ruby_and_marks_without_blocking(self):
+        d = self.put().json()
+        self.assertEqual(d["title"], "みなとの灯台")
+        self.assertEqual([c["title"] for c in d["chapters"]], ["冒頭", "第一章 朝", "第二章 夜"])
+        self.assertEqual(d["ruby_count"], 3)
+        kinds = {i["kind"]: i for i in d["attention_items"]}
+        self.assertEqual(set(kinds), {"reading_conflict", "gaiji_unresolved"})
+        self.assertEqual({r["reading"] for r in kinds["reading_conflict"]["readings"]}, {"かぜ", "ふう"})
+        self.assertEqual(kinds["gaiji_unresolved"]["context"]["mark"], "※")
+        self.assertEqual(d["attention"], 2)
+        self.assertEqual(d["progress"]["state"], "idle")
+        # the marks are not a gate: narration starts with both still open
+        self.assertEqual(self.run_to_end(d["id"])["chapters"][0]["state"], "done")
+
+    def test_unsupported_and_empty_files_are_refused_with_a_code(self):
+        self.assertEqual(self.put(name="a.pdf").json()["detail"]["code"], "unsupported_format")
+        self.assertEqual(self.put(text="\n\n").json()["detail"]["code"], "no_text")
+
+    def test_first_chapter_then_the_rest_then_m4b(self):
+        wid = self.put().json()["id"]
+        d = self.run_to_end(wid)
+        # "first chapter" takes the short title block (冒頭) along with the first chapter that has a body
+        self.assertEqual([c["state"] for c in d["chapters"]], ["done", "done", "none"])
+        self.assertEqual((d["progress"]["state"], d["state"], d["m4b_ready"]), ("idle", "partial", True))
+        audio = self.c.get(f"/api/works/{wid}/chapters/0/audio")
+        self.assertEqual((audio.status_code, audio.content[:4]), (200, b"RIFF"))
+        self.assertEqual(self.c.get(f"/api/works/{wid}/chapters/2/audio").status_code, 404)
+        sent = len(self.fake.calls)
+        d = self.run_to_end(wid, "all")
+        self.assertEqual((d["progress"]["state"], d["state"]), ("done", "done"))
+        self.assertEqual(len(self.fake.calls), sent + 1)  # finished chapters were not sent again
+        m4b = self.c.get(f"/api/works/{wid}/m4b")
+        self.assertEqual(m4b.status_code, 200)
+        self.assertEqual(m4b.content[4:8], b"ftyp")
+        self.assertIn("attachment", m4b.headers["content-disposition"])
+        self.assertTrue(all(c["local_only"] for c in self.fake.calls))
+
+    def test_stop_keeps_finished_batches_and_continue_skips_them(self):
+        gate = Gate()
+        app = create_app(self.settings, Store(self.settings.db_path), gate)
+        ws, c = app.state.workspace, TestClient(app)
+        wid = c.put("/api/works/import", params={"name": "p.txt", "rights_confirmed": "true"},
+                    content=PLAIN.encode()).json()["id"]
+        d = c.post(f"/api/works/{wid}/generate", json={"scope": "first", "batch_size": 10}).json()
+        self.assertEqual(d["progress"]["state"], "running")
+        self.assertTrue(gate.entered.wait(5))
+        self.assertEqual(c.post(f"/api/works/{wid}/generate", json={"scope": "first"}).status_code, 409)
+        self.assertEqual(c.post(f"/api/works/{wid}/stop").json()["progress"]["state"], "stopping")
+        gate.release.set()
+        ws.wait(wid)
+        d = c.get(f"/api/works/{wid}").json()
+        self.assertEqual(d["progress"]["state"], "paused")
+        self.assertEqual(d["progress"]["utterances_done"], 10)   # the batch in flight was kept
+        self.assertEqual(len(gate.calls), 1)
+        c.post(f"/api/works/{wid}/generate", json={"scope": "first"})
+        ws.wait(wid)
+        d = c.get(f"/api/works/{wid}").json()
+        self.assertEqual(d["chapters"][0]["state"], "done")
+        self.assertEqual(sum(len(x["body"]["items"]) for x in gate.calls), d["chapters"][0]["utterances"])
+        self.assertIsNotNone(d["progress"]["rest_sec"] if d["progress"]["state"] != "done" else 0)
+
+    def test_failure_is_shown_and_retry_sends_only_what_is_missing(self):
+        self.fake.fail_marker = "おはよう"
+        wid = self.put().json()["id"]
+        d = self.run_to_end(wid, "all")
+        self.assertEqual(d["progress"]["state"], "failed")
+        self.assertEqual(d["progress"]["error"]["code"], "chapter_failed")
+        self.assertEqual(d["chapters"][1]["state"], "failed")
+        self.assertEqual(d["chapters"][2]["state"], "done")       # other chapters still finish
+        self.fake.fail_marker = None
+        sent = len(self.fake.calls)
+        d = self.run_to_end(wid, "all")
+        self.assertEqual(d["state"], "done")
+        self.assertEqual([len(x["body"]["items"]) for x in self.fake.calls[sent:]], [1])
+
+    def test_route_not_configured_is_a_named_failure(self):
+        app = create_app(Settings(data_dir=Path(self.tmp.name) / "real", narrator_voice_id="v1"))
+        ws, c = app.state.workspace, TestClient(app)
+        wid = c.put("/api/works/import", params={"name": "m.txt", "rights_confirmed": "true"},
+                    content=BOOK.encode()).json()["id"]
+        c.post(f"/api/works/{wid}/generate", json={"scope": "first"})
+        ws.wait(wid)
+        d = c.get(f"/api/works/{wid}").json()
+        self.assertEqual((d["progress"]["state"], d["progress"]["error"]["code"]), ("failed", "not_configured"))
+        self.assertFalse(d["fake_audio"])
+
+    def test_voice_is_required_when_none_is_configured(self):
+        app = create_app(Settings(data_dir=Path(self.tmp.name) / "novoice"))
+        c = TestClient(app)
+        self.assertEqual(c.get("/api/voices").json()["voices"], [])
+        wid = c.put("/api/works/import", params={"name": "m.txt", "rights_confirmed": "true"},
+                    content=BOOK.encode()).json()["id"]
+        r = c.post(f"/api/works/{wid}/generate", json={"scope": "first"})
+        self.assertEqual(r.json()["detail"]["code"], "voice_required")
+
+    def test_marks_are_fixed_one_at_a_time(self):
+        d = self.put().json()
+        wid = d["id"]
+        d = self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:風", "reading": "かぜ"}).json()
+        self.assertEqual(d["attention"], 1)
+        self.assertEqual(next(i for i in d["attention_items"] if i["kind"] == "reading_conflict")["chosen"], "かぜ")
+        bad = self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:風", "reading": "ちがう"})
+        self.assertEqual(bad.status_code, 422)
+        gaiji = next(i for i in d["attention_items"] if i["kind"] == "gaiji_unresolved")
+        d = self.c.post(f"/api/works/{wid}/attention", json={"id": gaiji["id"]}).json()
+        self.assertEqual(d["attention"], 0)
+
+    def test_a_chosen_reading_reaches_the_unmarked_same_word_and_what_is_sent(self):
+        """TF-I08 (c): the choice lands in the book's reading dictionary and the narration uses it where the
+        book gave no ruby (ruby-marked places keep the book's own reading); a later choice replaces it."""
+        text = "第一章　風［＃「第一章　風」は中見出し］\n\n　風《かぜ》が鳴る。\n　風《ふう》の便り。\n　台風と風。\n"
+        wid = self.put(text=text).json()["id"]
+        self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:風", "reading": "ふう"})
+        self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:風", "reading": "かぜ"})
+        book = self.ws.store.get_book("local", wid)
+        self.assertEqual(book["reading_dict"], [{"surface": "風", "reading": "かぜ", "source": "ruby_conflict",
+                                                 "decided_by": "local"}])
+        self.run_to_end(wid, "all")
+        sent = [it["input"]["text"] for call in self.fake.calls for it in call["body"]["items"]]
+        self.assertIn("台風とかぜ。", sent)
+        self.assertIn("ふうの便り。", sent)
+        self.assertIn("かぜが鳴る。", sent)
+
+    def test_guessed_chapters_are_marked_and_can_be_renamed_or_joined(self):
+        d = self.put(text="印の無い本文。\n" + "波の音がした。\n" * 2500, name="long.txt").json()
+        wid = d["id"]
+        self.assertEqual(d["attention_items"][0]["kind"], "chapters_guessed")
+        n = len(d["chapters"])
+        self.assertGreater(n, 1)
+        d = self.c.post(f"/api/works/{wid}/chapters/1/merge").json()
+        self.assertEqual(len(d["chapters"]), n - 1)
+        self.assertEqual(sum(c["chars"] for c in d["chapters"]), d["chars"])  # still covers the whole text
+        d = self.c.put(f"/api/works/{wid}/chapters/0", json={"title": "はじまり"}).json()
+        self.assertEqual(d["chapters"][0]["title"], "はじまり")
+        self.assertEqual(self.c.post(f"/api/works/{wid}/chapters/0/merge").status_code, 404)
+        d = self.c.post(f"/api/works/{wid}/attention", json={"id": "chapters"}).json()
+        self.assertEqual(d["attention"], 0)
+
+    def test_library_rename_delete_and_owner_scope(self):
+        wid = self.put().json()["id"]
+        self.run_to_end(wid)
+        works = self.c.get("/api/works").json()
+        self.assertEqual([(w["title"], w["state"], w["chapters_done"]) for w in works], [("みなとの灯台", "partial", 2)])
+        self.assertEqual(self.c.put(f"/api/works/{wid}/title", json={"title": "灯台\\の本"}).json()["title"], "灯台の本")
+        other = create_app(Settings(data_dir=Path(self.tmp.name), owner="someone-else", fake_sonic=True),
+                           Store(self.settings.db_path), self.fake)
+        oc = TestClient(other)
+        self.assertEqual(oc.get("/api/works").json(), [])
+        self.assertEqual(oc.get(f"/api/works/{wid}").status_code, 404)
+        self.assertEqual(oc.delete(f"/api/works/{wid}").status_code, 404)
+        self.assertEqual(self.c.delete(f"/api/works/{wid}").status_code, 200)
+        self.assertEqual(self.c.get("/api/works").json(), [])
+        self.assertFalse((self.settings.works_dir / wid).exists())
+
+    def test_preferences_live_on_the_server(self):
+        self.assertEqual(self.c.get("/api/ui/preferences").json()["expert"], False)
+        self.c.put("/api/ui/preferences", json={"expert": True, "locale": "en"})
+        self.assertEqual(self.c.get("/api/ui/preferences").json(),
+                         {"expert": True, "locale": "en", "narrator_voice_id": ""})
+
+    def test_state_survives_a_restart(self):
+        wid = self.put().json()["id"]
+        self.run_to_end(wid)
+        again = TestClient(create_app(self.settings, Store(self.settings.db_path), FakeSonicForge()))
+        d = again.get(f"/api/works/{wid}").json()
+        self.assertEqual([c["state"] for c in d["chapters"]], ["done", "done", "none"])
+
+
+if __name__ == "__main__":
+    unittest.main()
