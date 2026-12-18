@@ -104,7 +104,6 @@ registerMessages({
     "cast.person.add": "人物を足す",
     "cast.person.addDo": "足す",
     "cast.person.showLines": "この人の台詞を見る（{n} 行）",
-    "cast.person.voiceSoon": "声の割り当ては次の段です",
     "cast.person.isPersona": "この名前は「{who}」の変装（見かけ）です。声の方針は「{who}」の側で選びます。",
     "cast.merged.title": "同じ人物としてまとめた名前",
     "cast.merged.hint": "別の人なら分けられます。分けると、その名前で書かれていた台詞が戻ります。",
@@ -141,7 +140,6 @@ registerMessages({
     "cast.policy.per_persona.hint": "「{persona}」として話す台詞は、ずっと「{persona}」の声で読みます。",
     "cast.plan": "声が要る相手 {n}: {names}",
     "cast.plan.more": " ほか",
-    "cast.plan.soon": "声の割り当ては次の段です。",
 
     "cast.lines.filter": "見る台詞",
     "cast.lines.attention": "要対応 {n}",
@@ -329,7 +327,6 @@ registerMessages({
     "cast.person.add": "Add a character",
     "cast.person.addDo": "Add",
     "cast.person.showLines": "See this character's lines ({n})",
-    "cast.person.voiceSoon": "Voices are assigned in the next stage",
     "cast.person.isPersona": "This name is a disguise of “{who}”. Choose the voice policy on “{who}”.",
     "cast.merged.title": "Names merged into this character",
     "cast.merged.hint": "Split a name off if it is someone else. Lines written under that name go back to it.",
@@ -366,7 +363,6 @@ registerMessages({
     "cast.policy.per_persona.hint": "Lines spoken as “{persona}” always use the voice of “{persona}”.",
     "cast.plan": "Voices needed for {n}: {names}",
     "cast.plan.more": " and more",
-    "cast.plan.soon": "Voices are assigned in the next stage.",
 
     "cast.lines.filter": "Lines to show",
     "cast.lines.attention": "To check {n}",

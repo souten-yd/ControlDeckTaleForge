@@ -1,5 +1,6 @@
 import { confirmDialog, createStore, describeError, t, toast } from "@forge/kit";
 import { castRunning, loadCast } from "./cast/state";
+import { setCastChanged } from "./cv/state";
 import { backend, type GenerateBody, type Scope, type VoiceList, type WorkDetail, type WorkSummary } from "./api";
 
 export type View = "create" | "library" | "activity" | "settings";
@@ -29,6 +30,9 @@ export const app = createStore<AppState>({
   view: "create", workId: "", work: null, works: [], loaded: false, voices: null,
   importing: "", importError: null, actionError: null, attentionOpen: false, rename: null, playing: null, voiceChoice: "",
 });
+
+// 配役が変わると、できた章が作り直しになる。開いている本の状態を読み直す。
+setCastChanged(() => { const id = app.get().workId; if (id) void backend().detail(id).then((work) => app.set({ work })).catch(() => {}); void reloadWorks(); });
 
 export const isRunning = (work: Pick<WorkSummary, "progress"> | null): boolean =>
   work?.progress.state === "running" || work?.progress.state === "stopping";

@@ -86,6 +86,41 @@ Qwen4-35B-A3B（Q4_K_M）で、人物一覧も自動の条件。967 台詞（青
   | 台詞 1 つの試聴 | `POST …/lines/{utt}/preview` | その台詞の声の主（`voice_subject`）の声で 1 発話だけ `generate.batch`。返すのは音声の asset id だけ（本文を Job の結果に出さない）。ナレーター・不明は既定の声 |
   | 人物ごとの読み上げ | `POST …/characters/{cid}/read` | その人物の声で読む発話の範囲（章・全部）を束にして親 Job（kind `batch`）へ。声が未決の人物があれば 422 で一覧を返す。再開・見積りは M0 の生成と同じ |
   既存の `GET …/voice-plan`（声が要る相手と発話数）が、これらの入口になる。
+- 上の「API の形の案」のうち、人物→声と声の候補は §4.1 の形で実装した（台詞 1 つの試聴・人物ごとの読み上げの口は未実装。人物ごとの声は通常の生成に入った）。
+
+### 4.1 CV スタジオ（実装: tf3/cv-studio・2026-12-19）
+**噛み砕き**: 利用者「CV スタジオで、参照音声や説明文などから作れ、作品のシリーズごとに CV モデルを保存でき、別途呼び出せるようにして」。言い直し＝声を作り（試聴つき）、棚に名前を付けて取っておき、別の巻・別の人物の配役から呼び出す。例は例＝「参照音声」「説明文」は入力の例で、SonicForge が持つ作り方（既にある声を使う）も同じ画面に並べる。置いた前提＝棚は「シリーズ」と「ライブラリ（共通。ナレーターなど）」の 2 つ／配役はシリーズに入っていればシリーズへ、無ければその本へ書く／参照音声は取り込みの前に権利の確認（自分の声・許諾を得た声・合成した声）を必ず通す／SonicForge の声に版は無い（id は不変・作り直すと別 id）ので、版は CV の `rev`（声を差し替えるたび +1）で持つ。
+
+- **データ**（`backend/cv/tables.py`）: `cv_voices`（id・名前・棚 library／series と series_id・作り方 description／reference／existing・説明文・見本の文・SonicForge の voice_id・rev・seed・権利の根拠と確認・メモ・fake・作成／更新）、`cv_drafts`（作りかけ: 状態・候補・進み）、`cv_cast`（鍵は `series:<id>` または `work:<id>` ＋人物の名前 → CV）、`cv_cast_history`（変更履歴）。試聴の音は `data/cv/voices/<id>/sample.wav`。**配役の鍵に本文の版（source_rev）は入れない**。
+- **作り方と委譲**（すべて Host Job の中・`local_only`。Host が local_only を確認しない応答は捨てて失敗にする）:
+  | 作り方 | 委譲 | 状態 |
+  |---|---|---|
+  | 説明文 | `sonic.voice.cast` の `design`（候補 1〜6・採点とおすすめは SonicForge）→ 保存のとき `preset`（選んだ候補の asset を声に登録） | 偽の Host／SonicForge で通し済み。実機は未確認 |
+  | 参照音声 | `sonic.voice.create` の `clone`（`reference_grant`・`rights_confirmed`） | **実 Host では使えない**（§4.2）。偽物では通し済み |
+  | SonicForge の声 | `sonic.voice.list` → `sonic.generate.batch` 1 件で見本を読ませる | 偽物で通し済み。委譲の許可が要る |
+- **権利**: 参照音声は `PUT /api/cv/reference?rights_basis=&rights_confirmed=true` でだけ受け取る（確認が無ければ本体を読む前に 422 `voice_rights_required`）。2〜60 秒・20 MB まで・PCM16 へ直して保存。保存した声か捨てた下書きの参照音声は消す（24 時間たった下書きと参照音声も消す）。CV の台帳に権利の根拠を残す。
+- **配役の引き方**: 人物の名前 → 別名・まとめた名前 → シリーズ台帳の別名、の順。シリーズの配役が先、その本だけの配役が後。次の巻は、同じシリーズに入れて同じ人物がいれば、何もしなくても同じ声が付く。
+- **生成**: `generate` は発話ごとの声（`GenerateSettings.voices`）で読む。音の鍵に「その発話を読む声」が入るので、配役を変えると**その人物の発話だけ**が作り直しになり、章は組み直しになる（配役が無い本の鍵は前と同じ）。保存した声はナレーターの選択肢（`/api/voices`）にも出る。
+- **API**:
+  | 操作 | 道 |
+  |---|---|
+  | 使える作り方 | `GET /api/cv/capabilities`（`methods.{description,reference,existing}.{available,reason}`・`fake`） |
+  | 作る・進み・取り消し・捨てる | `POST /api/cv/drafts`・`GET /api/cv/drafts/{id}`（`progress {phase, done, total}`）・`POST …/cancel`・`DELETE …` |
+  | 候補を聞く | `GET /api/cv/drafts/{id}/candidates/{n}/audio` |
+  | 保存（`replace` で既存の CV の声を差し替え・rev+1） | `POST /api/cv/drafts/{id}/save` `{name, shelf, series_id, candidate, note, replace}` |
+  | 棚の一覧・名前と棚の変更・削除（`dry_run` で使っている人物の数） | `GET /api/cv/voices`・`PUT /api/cv/voices/{id}`・`DELETE /api/cv/voices/{id}` |
+  | 見本・打った文の試聴 | `GET /api/cv/voices/{id}/sample`・`POST /api/cv/voices/{id}/preview` → `GET …/preview` |
+  | 参照音声・SonicForge の声 | `PUT /api/cv/reference`・`GET /api/cv/sonic-voices` |
+  | 配役を読む・決める・外す・履歴 | `GET /api/works/{id}/speakers/cast-voices`・`PUT …/characters/{cid}/voice` `{cv_id\|null, dry_run, expected_cv_id}`（`dry_run` は別の声で読み直しになる発話と字数。食い違いは 409 `cast_conflict`）・`GET …/cast-voices/history` |
+- CV を消しても SonicForge の声は消さない（`sonic.voice.delete` は宣言していない）。
+
+### 4.2 SonicForge・Host に要る変更（参照音声）
+- いまの `sonic.voice.cast` は**説明文だけ**（design／preset／cast／synth）。参照音声は受け取らない。参照音声から作れるのは `sonic.voice.create` の `method: clone` で、入力は `reference_grant`（Host の grant）か `upload_id`（SonicForge 自身の `/addon/v1/uploads`。委譲では届かない）。
+- TaleForge が持つ録音（ブラウザから受け取ったバイト列）を Host の grant にする口が無い（grant は Host の `files.pick` からしか生まれない）。そのため実 Host では `reference_route_missing` を返し、画面は理由を出して押せなくしている。
+- 案 A（Host）: Job の中で Add-on が自分のデータを預けて短命の grant を受け取る口（例 `POST /api/v1/addon-runtime/{addon}/jobs/{id}/inputs`）。TaleForge は `CvService.stage_reference` にこれを結ぶだけで通る。委譲のとき、入力の中の `reference_grant` を委譲先向けの写しの id に置き換えるかも Host 側で要確認。
+- 案 B（SonicForge）: `sonic.voice.cast` に `stage: clone`（`reference_grant`・`rights_confirmed`・`rights_basis`・ASR の関門つき）を足す。grant の口は案 A がやはり要る。
+- 声の改名・版の口は無い（CV の名前と rev は TaleForge が持つ）。
+
 - 演技（一行ごとの感情）・録音・マイク・吹き替えは後続の文書（M1では送らない）。`generate.batch` の `input.emotion` と `voice.list` の対応が合う声だけ後で扱う。
 
 ## 5. 生成・見積り・連結

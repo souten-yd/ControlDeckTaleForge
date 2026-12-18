@@ -9,6 +9,8 @@ from starlette.concurrency import run_in_threadpool
 from . import jobs as jobs_mod
 from . import ui
 from .config import Settings
+from .cv import routes as cv_routes
+from .cv.service import CvError, CvService
 from .delegation import Delegation, FakeSonicForge, HostDelegation
 from .novel_import import MAX_BYTES
 from .speakers import routes as speaker_routes
@@ -17,7 +19,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.1.3"
+VERSION = "0.2.0"
 
 
 class WorkIn(BaseModel):
@@ -72,10 +74,18 @@ def create_app(settings: Settings, store: Store | None = None,
                 lambda status, error: job.finish(status, error=error)
         return factory
     speaker_routes.add(app, speakers, host_ai)
+    cv = CvService(settings, store, delegation, speakers, rate_fn=ws._rate)
+    app.state.cv = cv
+    ws.voice_map_fn, ws.cv_voices_fn = cv.voice_map, cv.shelves
+    cv_routes.add(app, cv)
     page = ui.build_page()
 
     @app.exception_handler(WorkspaceError)
     async def workspace_error(_request, e: WorkspaceError):
+        return JSONResponse({"detail": {"code": e.code, "message": e.message}}, status_code=e.status)
+
+    @app.exception_handler(CvError)
+    async def cv_error(_request, e: CvError):
         return JSONResponse({"detail": {"code": e.code, "message": e.message}}, status_code=e.status)
 
     @app.exception_handler(SpeakerError)
@@ -146,6 +156,7 @@ def create_app(settings: Settings, store: Store | None = None,
     @app.delete("/api/works/{work_id}")
     def delete_work(work_id: str):
         ws.delete_work(work_id)
+        cv.forget_work(work_id)
         return {"deleted": work_id}
 
     @app.post("/api/works/{work_id}/attention")

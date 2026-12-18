@@ -2,7 +2,7 @@
   "api_version": "2",
   "id": "tale-forge",
   "name": "TaleForge",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Turn novels into audiobooks with local-only processing",
   "publisher": "souten-yd",
   "requires": { "addon_contract": ">=2.0 <3.0" },
@@ -20,14 +20,27 @@
     "jobs.read",
     "jobs.write",
     "notifications.show",
-    "ai.inference"
+    "ai.inference",
+    "audio.capture"
   ],
   "delegations": [
     {
       "addon": "sonic-forge",
       "kind": "workflow_executors",
       "contribution": "sonic.voice.cast",
-      "reason": "登場人物の声を割り当てるため（M1。M0 では呼ばない）"
+      "reason": "説明文から声の候補を作り、選んだ声を登録するため（CV スタジオ）"
+    },
+    {
+      "addon": "sonic-forge",
+      "kind": "agent_tools",
+      "contribution": "sonic.voice.list",
+      "reason": "SonicForge に既にある声を CV の棚へ入れるため（CV スタジオ）"
+    },
+    {
+      "addon": "sonic-forge",
+      "kind": "agent_tools",
+      "contribution": "sonic.voice.create",
+      "reason": "権利を確認した参照音声から声を作るため（CV スタジオ。参照音声を渡す Host の口ができるまで呼ばない）"
     },
     {
       "addon": "sonic-forge",

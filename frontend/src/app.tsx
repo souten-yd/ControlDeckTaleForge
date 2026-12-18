@@ -7,6 +7,10 @@ import { FixSheet } from "./cast/lines";
 import { SeriesSheet } from "./cast/page";
 import { analysisProgress, cast, castRunning, openCast, stopAnalysis } from "./cast/state";
 import { CreateView } from "./create";
+import "./cv/messages";
+import { CvPicker, CvSheet } from "./cv/shelf";
+import { cv } from "./cv/state";
+import { CvStudio } from "./cv/studio";
 import { ActivityView, LibraryView, PageError, SettingsView } from "./library";
 import "./messages";
 import { AttentionSheet, RenameSheet } from "./sheets";
@@ -23,6 +27,8 @@ function App() {
   const analysis = cast.use((state) => state.status);
   const castOpen = cast.use((state) => state.open);
   const stopAsked = cast.use((state) => state.stopAsked);
+  // CV スタジオは、どこから開いても同じ 1 枚（戻るで元の画面へ）。
+  const studioOpen = cv.use((state) => state.studio.open) && view !== "settings";
   const active = works.filter(isRunning).length || (isRunning(work) ? 1 : 0);
   const nav: NavItem<Exclude<View, "settings">>[] = [
     { id: "create", label: t("fk.create"), icon: "create" },
@@ -43,15 +49,18 @@ function App() {
   return (
     <Shell title="TaleForge" nav={nav} current={view === "settings" ? null : view} onNavigate={navigate}
       settingsActive={view === "settings"} onSettings={() => navigate(view === "settings" ? "create" : "settings")} mini={mini}>
-      {view !== "create" && <PageError />}
-      {view === "create" && <CreateView />}
-      {view === "library" && <LibraryView />}
-      {view === "activity" && (statusView ? statusView() : <ActivityView />)}
+      {!studioOpen && view !== "create" && <PageError />}
+      {studioOpen && <CvStudio />}
+      {!studioOpen && view === "create" && <CreateView />}
+      {!studioOpen && view === "library" && <LibraryView />}
+      {!studioOpen && view === "activity" && (statusView ? statusView() : <ActivityView />)}
       {view === "settings" && <SettingsView />}
       <AttentionSheet />
       <RenameSheet />
       <FixSheet work={work} />
       <SeriesSheet />
+      <CvSheet />
+      <CvPicker />
     </Shell>
   );
 }

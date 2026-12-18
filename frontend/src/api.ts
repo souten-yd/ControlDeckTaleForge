@@ -1,6 +1,7 @@
 import { connectHost, createPrefs, createRestTransport, type HostBridge, type Prefs, type WaitInfo } from "@forge/kit";
 import { createRestCast, type CastApi, type SpeakersOverview } from "./cast/api";
 import type { AttentionItem } from "./core/book";
+import { createRestCv, type CvApi } from "./cv/api";
 
 export type { AttentionItem };
 
@@ -40,7 +41,7 @@ export interface WorkDetail extends WorkSummary {
   settings: { batch_size: number; pause_ms: number };
   m4b_ready: boolean;
 }
-export interface VoiceList { source: "fake" | "default" | "browser"; voices: { id: string; name: string }[]; default: string }
+export interface VoiceList { source: "fake" | "default" | "browser"; voices: { id: string; name: string; cv_id?: string }[]; default: string }
 export interface GenerateBody { scope: Scope; voice_id?: string; batch_size?: number; pause_ms?: number }
 export interface UiPrefs { expert: boolean; locale: string; narrator_voice_id: string }
 
@@ -77,6 +78,8 @@ export interface Backend {
   speaker?: Speaker;
   /** 人物と声（M1）: 話者の解析・台詞の直し・人物の整理・声の方針・シリーズの台帳。 */
   cast: CastApi;
+  /** CV スタジオ: 声を作る・試聴・棚・人物への割り当て。 */
+  cv: CvApi;
 }
 
 export function createRestBackend(): Backend {
@@ -106,6 +109,7 @@ export function createRestBackend(): Backend {
     audioUrl: (id, index) => api.url(`${work(id)}/chapters/${index}/audio`),
     m4bUrl: (id) => api.url(`${work(id)}/m4b`),
     cast: createRestCast(api),
+    cv: createRestCv(api),
   };
 }
 
