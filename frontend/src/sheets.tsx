@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Badge, Button, Field, Notice, Row, Sheet, Stack, TextInput, t, toast, useLocale } from "@forge/kit";
 import type { AttentionItem, WorkDetail } from "./api";
 import { app, resolveAttention, submitRename } from "./state";
-import { count } from "./create";
+import { count } from "./format";
 
 /* 要対応を 1 件ずつ直す（画面 C の土台）。止める関門ではないので、いつ閉じてもよい。
    M1 では同じ形で「話者は？」の行がここに並ぶ。操作は指の届く下に置く。 */

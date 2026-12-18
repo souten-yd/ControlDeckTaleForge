@@ -46,3 +46,11 @@ TF0-0 初期設計PR。第一弾（M0）を文字の小説（TXT・EPUB・ルビ
 - PASS（`TF_PYTHON=… ./tf.sh tests`）: 試験の目的・根拠は各ファイルの先頭。`test_speaker_doc`（単位・印・位置・根拠の照合・解析）、`test_speaker_pipeline`（自作の短い話で: 名前の揺れ・変装・根拠外れ・K3 の記録・要対応の順・追跡の切替・見積り・停止と再開で呼び出しの重複なし・直しが再解析で消えない・周りは候補だけ・指紋・統合/分離の可逆と作り直し数・声の方針・手で足した人物・シリーズ台帳・Host 窓口は local_only と来歴を必ず付け無ければ拒否）、`test_speaker_replay`（精度の回帰: 怪人二十面相 冒頭 84 台詞。再生した答えで実走の正解率を下回らない）。
 - NOT TESTED: 実 Host の `ai.inference`・実 Qwen4（プロンプトの質・時間・来歴の中身）・3 作 967 台詞での再測定・別の変装ものでの変装の段・並列数（Host の受け入れ待ち）・長編（10 万字超）の呼び出し数と時間・画面。
 - 実機の手順: (1) ControlDeck で Add-on の `ai.inference` を許可し、実行設定の text.generate が alias `qwen4-35b-a3b`（llama.cpp 等の手元ランタイム。来歴に対応するもの）を指すようにする。(2) TaleForge に Host の URL と Job の資格を結ぶ（`create_app(..., ai=HostAI(base_url, credentials))`。委譲と同じく未結線だと「口が結ばれていません」で止まる）。(3) 青空文庫の作品を取り込み、`GET …/analysis/estimate` で見積り→`POST …/analysis`。(4) 評価の正解（~/ControlDeck-評価/話者判定/gold）と `…/lines` を突き合わせ、正解率・unknown 率・呼び出し回数と秒（`GET …/analysis` の per_stage）を記録。(5) 止めて再開して呼び出しが重複しないこと。
+
+## TF3 画面「人物と声」（tf3/speaker-ui）
+- 設計: 04「画面 B」。実装: `frontend/src/cast/`（`api.ts` 口・`state.ts` 状態・`analysis.tsx` 解析の 1 枚と入口・`people.tsx` 人物・`lines.tsx` 台詞と 1 件ずつ直す・`page.tsx` 画面とシリーズ・`messages.ts` 日英）。試し版の役は `frontend/src/demo/cast.ts`（見本の文章に台本・ほかの本は簡単な規則。偽の解析と画面に明記）。見本の文章（自作）に第四〜六章を足した（名前の揺れ・変装・掛け合い・大勢）。
+- 裏側（backend）は変えていない。本番の口は `/api/works/{id}/speakers/…` をそのまま呼ぶ。
+- PASS: `./tf.sh ui-build --check`（型・日英の辞書・成果物の一致）、`./tf.sh tests` 113 件。
+- 実ブラウザ（playwright-core・/usr/bin/google-chrome・試し版の 1 枚）: 1280px と 320px（明・暗）で、入口 → 見積り → 調べる → 止める → 続きから → 済み → まとめる（量の確認）→ 元に戻すの表示 → 分ける → 声の方針 → 1 件ずつ直す（決める・ほかの人・取り消す）→ 台詞の絞り込み → シリーズの台帳 → 本の見出しの印。横のはみ出し 0・console エラー 0。
+- NOT TESTED: 本番の REST（実サーバー＋偽の AI での画面の通し）・実 Host の iframe・iPhone 実機・英語表示の実画面・数千台詞の本での一覧の速さ・解析の失敗の表示（試し版に失敗を起こす道が無い）。
+- API への要望は 04「API に無く、画面が代わりにしていること」の 7 点。

@@ -9,7 +9,7 @@ const JA: { stages: Step[]; prs: Step[]; next: Step[]; labels: Record<string, st
   labels: { title: "開発の状況", asof: "2026-12-18 時点", stages: "段（M0〜M3）", prs: "M0 の部品（PR）", next: "次にやること", done: "できた", now: "いまここ", next_: "これから", note: "PR はすべて下書き（未マージ）です。「できた」は、偽の SonicForge を相手にした試験が通っている、という意味です。" },
   stages: [
     { state: "now", title: "M0　文字の小説 → ナレーター 1 人 → 章つき M4B", tag: "いまここ", body: "TXT（青空文庫の書式）と EPUB。「ファイルを選ぶ →まず 1 章を作る」の 2 手で音が出るまで。残りは SonicForge の実機との結合です。" },
-    { state: "next", title: "M1　人物ごとの声", body: "規則で切った発話に、手元の LLM が話者を付ける → 配役（CV Studio）→ 話者が不明な行を 1 件ずつ直す。分からない行はナレーターが読み、止めません。" },
+    { state: "next", title: "M1　人物ごとの声", tag: "画面を試せます", body: "話者の解析・人物の整理・変装の声の方針・要対応を 1 件ずつ直す所までの画面ができました（「作る」→ 声 →「人物と声」。ここでは見本の答え）。声の割り当てと人物ごとの読み上げはこれから。分からない台詞はナレーターが読み、止めません。" },
     { state: "next", title: "M2　文字の入った PDF", body: "縦書き・ルビ・段組みの読み取りを、実物で測ってから入れます。" },
     { state: "next", title: "M3　スキャンした PDF・複数巻", body: "読み取りは ControlDeck 側の口（手元の文書用 VLM）を使います。巻をまたぐ人物の名寄せもここから。" },
   ],
@@ -32,7 +32,7 @@ const EN: typeof JA = {
   labels: { title: "Development status", asof: "as of 2026-12-18", stages: "Stages (M0–M3)", prs: "M0 pieces (PRs)", next: "What comes next", done: "Done", now: "Now", next_: "Later", note: "All PRs are drafts (not merged). “Done” means the tests pass against a fake SonicForge." },
   stages: [
     { state: "now", title: "M0  Text novel → one narrator → M4B with chapters", tag: "Now", body: "TXT (Aozora notation) and EPUB. Two steps to sound: choose a file, then create the first chapter. What remains is the live connection to SonicForge." },
-    { state: "next", title: "M1  A voice per character", body: "A local LLM assigns speakers to rule-split utterances → casting (CV Studio) → fix unknown speakers one line at a time. Unknown lines are read by the narrator; nothing blocks." },
+    { state: "next", title: "M1  A voice per character", tag: "Screens to try", body: "The screens for speaker analysis, organising characters, voice policy for disguises and fixing unclear lines one by one are ready (Create → Voice → “Characters & voices”; mock answers here). Assigning voices and per-character reading come next. Unknown lines are read by the narrator; nothing blocks." },
     { state: "next", title: "M2  PDF with embedded text", body: "Vertical text, ruby and columns are measured on real files first." },
     { state: "next", title: "M3  Scanned PDF, multiple volumes", body: "Reading uses ControlDeck's document VLM route. Cross-volume character matching starts here." },
   ],

@@ -4,16 +4,12 @@ import {
   Progress, Row, Section, Select, Stack, TextInput, WaitNotice, t, useExpert, useLocale, type MenuItem,
 } from "@forge/kit";
 import { backend, type ChapterInfo, type WorkDetail } from "./api";
+import { CastAttention, CastEntry } from "./cast/analysis";
+import { CastPage } from "./cast/page";
+import { cast } from "./cast/state";
+import { count, formatRest } from "./format";
 import { app, chooseVoice, deleteWork, generate, importFile, importSample, isRunning, mergeChapter, navigate, newBook, play, stop } from "./state";
 
-/** 残りの見込み。「約 40 秒」「約 12 分」「約 5 時間 10 分」。 */
-export function formatRest(seconds: number): string {
-  if (seconds < 90) return t("eta.seconds", { n: Math.max(5, Math.round(seconds / 5) * 5) });
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 90) return t("eta.minutes", { n: minutes });
-  return t("eta.hours", { h: Math.floor(minutes / 60), m: minutes % 60 });
-}
-export const count = (value: number): string => value.toLocaleString();
 
 /* ── ① 本を入れる ───────────────────────────────────────────────────────── */
 function ImportCard() {
@@ -96,6 +92,7 @@ function BookHead({ work }: { work: WorkDetail }) {
             <Button variant="ghost" size="sm" onClick={() => app.set({ attentionOpen: true })}>{t("attention.review")}</Button>
           </Row>
         ) : null}
+        <CastAttention />
       </Stack>
     </Card>
   );
@@ -120,13 +117,15 @@ function VoiceCard({ work }: { work: WorkDetail }) {
               <span className="tf-radio" data-on="true" />
               <span>{t("voice.narrator")}</span>
             </div>
-            {/* 画面 B（CV Studio）の入口。M1 で開く。いまは押せないことを言葉で示す。 */}
-            <div className="tf-mode" role="radio" aria-checked="false" aria-disabled="true" data-tf-cast-entry>
+            {/* 人物ごとの読み上げ（声の割り当て）は次の段。いまは押せないことを言葉で示し、
+                先にできる準備（話者の解析・人物の整理・声の方針）の入口をすぐ下に置く。 */}
+            <div className="tf-mode" role="radio" aria-checked="false" aria-disabled="true">
               <span className="tf-radio" />
               <span>{t("voice.cast")}<small>{t("voice.castHint")}</small></span>
               <Badge>{t("soon.m1")}</Badge>
             </div>
           </div>
+          <CastEntry />
           {voices && list.length === 0 && !backend().demo && (
             <Notice tone="warn" actions={<Button size="sm" onClick={() => navigate("settings")}>{t("fk.openSettings")}</Button>}>{t("voice.none")}</Notice>
           )}
@@ -364,7 +363,9 @@ function ChapterList({ work }: { work: WorkDetail }) {
 export function CreateView() {
   useLocale();
   const work = app.use((state) => state.work);
+  const castOpen = cast.use((state) => state.open);
   const demo = backend().demo;
+  if (work && castOpen) return <CastPage work={work} />;
   return (
     <div className="tf-page" data-tf-view="create">
       {demo && <Notice tone="info">{t("demo.banner")}</Notice>}

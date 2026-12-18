@@ -1,4 +1,5 @@
 import { connectHost, createPrefs, createRestTransport, type HostBridge, type Prefs, type WaitInfo } from "@forge/kit";
+import { createRestCast, type CastApi } from "./cast/api";
 import type { AttentionItem } from "./core/book";
 
 export type { AttentionItem };
@@ -72,6 +73,8 @@ export interface Backend {
   audioUrl?(id: string, index: number): string;
   m4bUrl?(id: string): string;
   speaker?: Speaker;
+  /** 人物と声（M1）: 話者の解析・台詞の直し・人物の整理・声の方針・シリーズの台帳。 */
+  cast: CastApi;
 }
 
 export function createRestBackend(): Backend {
@@ -100,6 +103,7 @@ export function createRestBackend(): Backend {
     stop: (id) => api.post(`${work(id)}/stop`),
     audioUrl: (id, index) => api.url(`${work(id)}/chapters/${index}/audio`),
     m4bUrl: (id) => api.url(`${work(id)}/m4b`),
+    cast: createRestCast(api),
   };
 }
 
