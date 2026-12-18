@@ -1,0 +1,175 @@
+"""The book as speaker analysis sees it: quotes (the unit that gets a speaker), a marked text, chunks, runs.
+
+A quote is one bracketed span 「…」/『…』. M0's utterance splitter may cut a long quote into several
+utterances; they all belong to one quote and share its speaker. The marked text carries `⟦q0001⟧` just before each
+opening bracket, so the model can name a line without quoting it. Positions are code points of `book["text"]`.
+"""
+from dataclasses import dataclass, field
+import bisect
+import re
+
+from .. import utterances as utt
+
+MARK = re.compile(r"⟦(q\d{4,})⟧")
+CHUNK_SIZE, CHUNK_CTX = 4000, 1000
+WIDE = 4000                      # +-chars of context when a line is judged again
+MAX_RUN_GAP_LINES = 2
+
+
+@dataclass
+class Quote:
+    qid: str
+    idx: int
+    utt_ids: list
+    chapter: int
+    open: int          # position of the opening bracket
+    start: int         # first character inside
+    end: int           # end of the content (closing bracket excluded)
+    close: int         # just after the closing bracket (== end when the quote is unclosed)
+    text: str
+    m_start: int = 0   # marker position in the marked text
+    m_end: int = 0     # position of `close` in the marked text
+
+
+@dataclass
+class Doc:
+    text: str
+    marked: str
+    quotes: list
+    by_qid: dict = field(default_factory=dict)
+    by_utt: dict = field(default_factory=dict)
+    _flat: tuple | None = None
+    _opens: list | None = None
+    _shift: list | None = None
+
+
+def qid_of(n: int) -> str:
+    return f"q{n:04d}"
+
+
+def build(book: dict, utterances: list | None = None) -> Doc:
+    text = book["text"]
+    utterances = utterances if utterances is not None else utt.split_book(book)
+    groups: list[list[dict]] = []
+    prev = None
+    for u in utterances:
+        if u["kind"] != "dialogue":
+            prev = None
+            continue
+        cont = prev is not None and prev["chapter"] == u["chapter"] and \
+            not text[prev["end"]:u["start"]].strip(utt.TRIM + "\n")
+        if cont:
+            groups[-1].append(u)
+        else:
+            groups.append([u])
+        prev = u
+    quotes = []
+    for n, g in enumerate(groups, 1):
+        a, b = g[0]["start"], g[-1]["end"]
+        o = a - 1
+        while o > 0 and text[o] in utt.TRIM:
+            o -= 1
+        if text[o] not in utt.OPEN:
+            o = a
+        close = b + 1 if b < len(text) and text[b] in utt.CLOSE else b
+        quotes.append(Quote(qid_of(n), n, [u["id"] for u in g], g[0]["chapter"], o, a, b, close, text[a:b]))
+    out, last, shift = [], 0, 0
+    for q in quotes:
+        mark = f"⟦{q.qid}⟧"
+        out.append(text[last:q.open])
+        out.append(mark)
+        q.m_start = q.open + shift
+        shift += len(mark)
+        q.m_end = q.close + shift
+        last = q.open
+    out.append(text[last:])
+    d = Doc(text=text, marked="".join(out), quotes=quotes)
+    d.by_qid = {q.qid: q for q in quotes}
+    d.by_utt = {uid: q for q in quotes for uid in q.utt_ids}
+    return d
+
+
+def chunks(doc: Doc) -> list[dict]:
+    """About 4000 characters each, cut at a line end; the previous 1000 characters are read-only context.
+    Targets are the quotes whose marker starts inside the chunk body. Chunks without a quote are skipped."""
+    t, out, pos, n = doc.marked, [], 0, 0
+    while pos < len(t):
+        end = min(len(t), pos + CHUNK_SIZE)
+        nl = t.find("\n", end)
+        end = len(t) if nl < 0 or nl - end > 1500 else nl
+        body, ctx = t[pos:end], t[max(0, pos - CHUNK_CTX):pos]
+        ids = MARK.findall(body)
+        if ids:
+            n += 1
+            out.append({"n": n, "ids": ids, "body": body, "ctx": ctx})
+        pos = end
+    return out
+
+
+def cast_listing(cast: list) -> str:
+    return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])) or 'なし'}）{c.get('note', '')}" for c in cast)
+
+
+def chunk_task(ch: dict, cast: list | None, label: str = "塊") -> str:
+    head = "" if cast is None else "## 人物一覧\n" + cast_listing(cast) + "\n\n"
+    return (f"# {label} {ch['n']}\n対象の台詞: {', '.join(ch['ids'])}\n\n{head}"
+            f"## 直前の文脈（読むだけ・対象外）\n{ch['ctx']}\n\n## 本文\n{ch['body']}\n")
+
+
+def wide(doc: Doc, qid: str, cur: dict, span: int = WIDE) -> tuple[str, str]:
+    """Context of +-`span` characters around one quote with the target marked; the other markers are removed.
+    Second value: the current speaker of up to 40 nearby quotes (a hint that may be wrong)."""
+    t, q = doc.marked, doc.by_qid[qid]
+    s = q.m_start
+    lo, hi = max(0, s - span), min(len(t), s + span)
+    near = [i for i in MARK.findall(t[lo:hi]) if i != qid]
+    mlen = len(qid) + 2
+    body = MARK.sub("", t[lo:s]) + "⟦TARGET⟧" + MARK.sub("", t[s + mlen:hi])
+    return body, "\n".join(f"{i}\t{cur.get(i, '-')}" for i in near[:40])
+
+
+def find_runs(doc: Doc, minlen: int = 3) -> list[list[Quote]]:
+    """Quotes with no narration between them (only blank space and at most two line breaks)."""
+    runs, cur = [], []
+    for q in doc.quotes:
+        if cur:
+            gap = doc.text[cur[-1].close:q.open]
+            if not gap.strip(utt.TRIM + "\n") and gap.count("\n") <= MAX_RUN_GAP_LINES:
+                cur.append(q)
+                continue
+            if len(cur) >= minlen:
+                runs.append(cur)
+        cur = [q]
+    if len(cur) >= minlen:
+        runs.append(cur)
+    return runs
+
+
+def verify_quote(doc: Doc, quote: str) -> int | None:
+    """Position of `quote` in the book text, or None. Machine check of a model's evidence: whitespace is ignored
+    on both sides, nothing else is normalised, and a quote shorter than 6 characters is never accepted."""
+    q = re.sub(r"\s+", "", quote or "")
+    if len(q) < 6:
+        return None
+    if doc._flat is None:
+        idx = [i for i, ch in enumerate(doc.text) if not ch.isspace()]
+        doc._flat = ("".join(doc.text[i] for i in idx), idx)
+    flat, idx = doc._flat
+    k = flat.find(q)
+    return idx[k] if k >= 0 else None
+
+
+def to_marked(doc: Doc, pos: int) -> int:
+    """Position in the marked text of position `pos` of the book text."""
+    if doc._opens is None:
+        doc._opens = [q.open for q in doc.quotes]
+        doc._shift = [0]
+        for q in doc.quotes:
+            doc._shift.append(doc._shift[-1] + len(q.qid) + 2)
+    return pos + doc._shift[bisect.bisect_right(doc._opens, pos)]
+
+
+def quote_at_or_after(doc: Doc, pos: int) -> Quote | None:
+    """The first quote that opens at or after `pos` (text position)."""
+    i = bisect.bisect_left([q.open for q in doc.quotes], pos)
+    return doc.quotes[i] if i < len(doc.quotes) else None
