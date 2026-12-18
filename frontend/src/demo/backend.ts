@@ -212,13 +212,13 @@ export function createDemoBackend(): Backend {
       const list = japaneseVoices().map((voice) => ({ id: voice.voiceURI, name: voice.name }));
       return { source: "browser", voices: list, default: list[0]?.id ?? "" };
     },
-    list: async () => [...works.values()].map(summary).reverse(),
+    list: async () => [...works.values()].map((work) => ({ ...summary(work), speakers: cast.overview(work.id) })).reverse(),
     async importFile(file) {
       try { return add(file.name, await importBytes(file.name, new Uint8Array(await file.arrayBuffer()))); }
       catch (error) { throw new ForgeError(error instanceof ImportFailure ? error.code : "import_failed", "", 422); }
     },
     importSample: async () => add(SAMPLE_NAME, await importBytes(SAMPLE_NAME, new TextEncoder().encode(SAMPLE_TEXT)), true),
-    detail: async (id) => detail(get(id)),
+    detail: async (id) => ({ ...detail(get(id)), speakers: cast.overview(id) }),
     renameWork: async (id, title) => { const work = get(id); work.title = cleanTitle(title); return detail(work); },
     deleteWork: async (id) => { const work = get(id); clearTimeout(work.timer); cast.forget(id); works.delete(id); },
     async resolve(id, itemId, options = {}) {

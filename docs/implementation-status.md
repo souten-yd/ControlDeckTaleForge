@@ -55,6 +55,14 @@ TF0-0 初期設計PR。第一弾（M0）を文字の小説（TXT・EPUB・ルビ
 - NOT TESTED: 本番の REST（実サーバー＋偽の AI での画面の通し）・実 Host の iframe・iPhone 実機・英語表示の実画面・数千台詞の本での一覧の速さ・解析の失敗の表示（試し版に失敗を起こす道が無い）。
 - API への要望は 04「API に無く、画面が代わりにしていること」の 7 点。
 
+## TF3 話者の口の追加（tf3/speaker-api）
+- 画面（tf3/speaker-ui）の要望 6 点を埋めた。設計は 06 §3.3・§3.4、結果は 04「裏側への要望の結果」。足した口: `GET …/lines/{utt}/context`（地の文つき）・`GET /api/works/{id}/series`・本の一覧／詳細の `speakers`・`quotes`／`attention_quotes`／`suspect_quotes`（台詞の単位）・状態の `progress`（`backend/speakers/progress.py`）と `stop_requested`。
+- 不具合: 話者が変わらない直し（AI の案のまま確定）でも周りに「候補」の印が付き、直すほど要対応が増えた。話者が変わったときだけ印を付ける。
+- 画面側: `cast/api.ts`（口の写し。context・seriesOf は必須に）・`cast/progress.ts`（進み具合の計算。本番はサーバーの答えを使い、試し版だけがこれで同じ形を作る）・`demo/cast.ts`。画面の自前の件数の集計・進み具合の計算・地の文なしの前後の代用は外した（台詞の本文を発話から 1 つにまとめる表示用の処理は残る）。本棚に「話者の要対応 n 件」の印。
+- 試し版と本番のずれの検出: `tests/test_cast_parity.py`（前後の文・進み具合の規則を完全一致、答えのキーの一致、直しの振る舞い）。試し版の「誰が話したか」の解析は偽物なので比べない。
+- NOT TESTED: 実ブラウザでの本棚の印・止める依頼の表示（試し版の画面は未確認）、実 Host での通し、数千台詞の本での context／overview の速さ（本棚は本ごとに台詞を読むので、冊数が増えたら要測定）。
+- 次の段（未実装）: 人物→voice_id・台詞 1 つの試聴・人物ごとの読み上げ。口の案は 06 §4。
+
 ## TF1 Host 結線（ブランチ tf1/host-wiring）
 - 結線（`backend/host.py`・`workspace.py`・`generate.py`）: Host が画面の要求に付ける短命なトークンで **Host Job を 1 本**（`local_only: true`）開き、その Job 用の資格（メモリだけ・残り 5 分で正式な refresh）で `sonic.generate.batch` を委譲する。進捗は束ごとに Job へ（2Hz 以内）、Host 側の取り消しは 5 秒ごとに見て束の境目で止まる（終わりは succeeded / failed / canceled）。音声の受け取り `fetch_audio` は Host の委譲の成果物の口（ControlDeck の別 PR）を使う。PCM16 以外の WAV は ffmpeg で 1 度だけ PCM16 mono へ直す。M1 の HostAI と同じく `(base_url, credentials)` の渡し方。
 - 長い本: `audio_package` の M4B は章ごとに AAC → ストリームコピーで結合（128 MiB・64 章の上限を外した。章 999・元音声 24 GiB・1 章 2 GiB）。単一 WAV の出力だけ 128 MiB のまま。

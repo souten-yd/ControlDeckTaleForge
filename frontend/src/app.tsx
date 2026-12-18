@@ -21,7 +21,6 @@ function App() {
   const work = app.use((state) => state.work);
   const works = app.use((state) => state.works);
   const analysis = cast.use((state) => state.status);
-  const estimate = cast.use((state) => state.estimate);
   const castOpen = cast.use((state) => state.open);
   const stopAsked = cast.use((state) => state.stopAsked);
   const active = works.filter(isRunning).length || (isRunning(work) ? 1 : 0);
@@ -38,8 +37,8 @@ function App() {
   ) : work && analysis && castRunning(analysis) && !(view === "create" && castOpen) ? (
     // 話者の解析は長い。ほかの画面にいる間も、下の帯で見せる（押すと「人物と声」へ）。
     <MiniProgress count={1} onOpen={() => { navigate("create"); openCast(); }} onCancel={() => void stopAnalysis()}
-      job={{ id: `cast-${work.id}`, title: t("cast.run.title", { i: analysisProgress(analysis, estimate).step, n: analysisProgress(analysis, estimate).steps, stage: t(`cast.stage.${analysis.stage || "cast"}`) }),
-        state: "running", cancelRequested: stopAsked, progress: analysisProgress(analysis, estimate).value }} />
+      job={{ id: `cast-${work.id}`, title: t("cast.run.title", { i: analysisProgress(analysis).step, n: analysisProgress(analysis).steps, stage: t(`cast.stage.${analysis.stage || "cast"}`) }),
+        state: "running", cancelRequested: stopAsked || Boolean(analysis.stop_requested), progress: analysisProgress(analysis).value }} />
   ) : undefined;
   return (
     <Shell title="TaleForge" nav={nav} current={view === "settings" ? null : view} onNavigate={navigate}

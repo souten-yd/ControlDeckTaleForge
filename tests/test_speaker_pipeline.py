@@ -152,6 +152,30 @@ class Resume(Base):
         got = {q: (l["speaker"]["name"], l["persona"] and l["persona"]["name"]) for q, l in self.lines().items()}
         self.assertEqual(got, want_lines)
 
+    def test_status_tells_progress_and_that_a_stop_was_asked(self):
+        """Purpose: the screen shows the remaining time and 「止める依頼を受けた」 from the server, not its own sums."""
+        self.assertEqual(self.c.get(self.base() + "/analysis").json()["state"], "none")
+        seen = {}
+        inner = self.script.answer
+        calls = {"n": 0}
+
+        def watcher(messages, thinking):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                seen["running"] = self.c.get(self.base() + "/analysis").json()
+            if calls["n"] == 5:
+                seen["asked"] = self.c.post(self.base() + "/analysis/stop").json()
+            return inner(messages, thinking)
+        self.ai.answer = watcher
+        done = self.analyse()
+        self.assertEqual((done["state"], done["stop_requested"]), ("interrupted", False))
+        self.assertNotIn("progress", done)
+        run = seen["running"]
+        self.assertEqual((run["state"], run["stop_requested"]), ("running", False))
+        self.assertEqual(set(run["progress"]), {"value", "rest_sec", "step", "steps"})
+        self.assertTrue(0 <= run["progress"]["value"] < 1)
+        self.assertTrue(seen["asked"]["stop_requested"])
+
     def test_stop_keeps_what_is_cached(self):
         calls = {"n": 0}
         inner = self.script.answer
@@ -216,6 +240,60 @@ class Fixes(Base):
         self.assertTrue(flagged)
         self.assertTrue(all(after[q]["needs_attention"] for q in flagged))
         self.assertFalse(after["q0003"]["needs_attention"])
+
+    def test_confirming_the_analysis_answer_marks_no_neighbours(self):
+        """Purpose: 「AI の案のまま確定」 must not add work. Evaluation: the speaker stays the same -> nothing around is marked
+        and the attention count only goes down (it went up before: 4 fixes left 15 of 15). Basis: docs/06 §3.3."""
+        before = self.c.get(self.base() + "/attention").json()
+        target = next(l for l in before["lines"])
+        same = target["speaker"]["id"]
+        out = self.fix(target["qid"], same)
+        self.assertEqual((out["suspects"], out["suspect_quotes"]), ([], 0))
+        after = self.c.get(self.base() + "/attention").json()
+        self.assertEqual(after["quotes"], before["quotes"] - 1)
+        self.assertFalse([q for q, l in self.lines().items() if l["suspect_from"]])
+        # choosing the same person again over a person's own fix is also no news
+        self.assertEqual(self.fix(target["qid"], same)["suspect_quotes"], 0)
+
+    def test_a_changed_speaker_marks_neighbours_and_counts_them_in_quotes(self):
+        out = self.fix("q0003", self.ids["灯"])
+        flagged = {q for q, l in self.lines().items() if l["suspect_from"]}
+        self.assertTrue(flagged)
+        self.assertEqual(out["suspect_quotes"], len(flagged))
+
+    def test_attention_is_counted_per_quote_not_per_utterance(self):
+        """A quote cut into several utterances is one line to fix. Evaluation: totals in quotes equal the distinct qids."""
+        for url in ("/attention", "/lines?attention=true"):
+            r = self.c.get(self.base() + url).json()
+            self.assertEqual(r["quotes"], len({l["qid"] for l in r["lines"]}))
+            self.assertLessEqual(r["quotes"], r["total"])
+        people = self.c.get(self.base() + "/characters").json()["characters"]
+        self.assertEqual(sum(p["attention_quotes"] for p in people) + len({l["qid"] for l in self.lines().values()
+                         if l["speaker"]["id"].startswith("_") and l["needs_attention"]}), self.c.get(self.base() + "/attention").json()["quotes"])
+
+    def test_context_returns_narration_around_a_line_and_marks_the_target(self):
+        """Purpose: 「文脈と一緒に見せる」. The pieces come in reading order, narration included, target marked once."""
+        uid = self.L["q0003"]["utt_id"]
+        r = self.c.get(self.base() + f"/lines/{uid}/context")
+        self.assertEqual(r.status_code, 200, r.text)
+        pieces = r.json()["pieces"]
+        target = [p for p in pieces if p.get("target")]
+        self.assertEqual([(p["kind"], p["text"]) for p in target], [("line", self.L["q0003"]["text"])])
+        self.assertIn("narration", {p["kind"] for p in pieces})
+        self.assertTrue(any(p["kind"] == "line" and not p["target"] for p in pieces))
+        self.assertEqual(self.c.get(self.base() + "/lines/nope/context").status_code, 404)
+
+    def test_series_of_a_work_and_analysis_state_on_the_shelf(self):
+        self.assertEqual(self.c.get(f"/api/works/{self.wid}/series").json(), {"work_id": self.wid, "series_id": None, "series": None})
+        sid = self.c.post("/api/series", json={"title": "灯台の町"}).json()["id"]
+        self.c.put(f"/api/works/{self.wid}/series", json={"series_id": sid})
+        got = self.c.get(f"/api/works/{self.wid}/series").json()
+        self.assertEqual((got["series_id"], got["series"]["title"]), (sid, "灯台の町"))
+        self.assertEqual(self.c.get("/api/works/nope/series").status_code, 404)
+        want = self.c.get(self.base() + "/attention").json()["quotes"]
+        for work in (self.c.get(f"/api/works/{self.wid}").json(), next(w for w in self.c.get("/api/works").json() if w["id"] == self.wid)):
+            self.assertEqual(work["speakers"]["state"], "succeeded")
+            self.assertEqual((work["speakers"]["attention"], work["speakers"]["stale"]), (want, False))
 
     def test_fix_adds_the_line_to_the_fingerprint_and_revert_gives_it_back(self):
         c0 = self.cast()["灯"]

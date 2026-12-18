@@ -1,5 +1,5 @@
 import { connectHost, createPrefs, createRestTransport, type HostBridge, type Prefs, type WaitInfo } from "@forge/kit";
-import { createRestCast, type CastApi } from "./cast/api";
+import { createRestCast, type CastApi, type SpeakersOverview } from "./cast/api";
 import type { AttentionItem } from "./core/book";
 
 export type { AttentionItem };
@@ -27,6 +27,8 @@ export type WorkState = "imported" | "generating" | "paused" | "partial" | "done
 export interface WorkSummary {
   id: string; title: string; created: number; state: WorkState; chars: number;
   chapters_total: number; chapters_done: number; attention: number; fake_audio: boolean; progress: Progress;
+  /** 話者の解析の状態と要対応の数（本の一覧・詳細だけに付く）。 */
+  speakers?: SpeakersOverview;
 }
 export interface WorkDetail extends WorkSummary {
   format: string;

@@ -19,6 +19,7 @@ function WorkRow({ work }: { work: WorkSummary }) {
       </>}
       side={<Row>
         {work.attention > 0 && <Badge tone="warn">{t("attention.count", { n: work.attention })}</Badge>}
+        {work.speakers?.state === "succeeded" && work.speakers.attention > 0 && <Badge tone="warn">{t("cast.attention.count", { n: work.speakers.attention })}</Badge>}
         <Badge tone={TONE[work.state]}>{t(`library.state.${work.state}`)}</Badge>
         <MenuButton label={t("fk.more")} items={[
           { id: "open", label: t("library.open"), icon: "play", onSelect: () => void openWork(work.id) },

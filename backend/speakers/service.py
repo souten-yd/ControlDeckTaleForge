@@ -15,7 +15,7 @@ import uuid
 
 from .. import jobs, utterances as utt
 from ..store import Store
-from . import cast as C, doc as D, pipeline, repo as R, voice
+from . import cast as C, doc as D, pipeline, progress as P, repo as R, voice
 from .ai import AI, AIError
 from .llm import Caller, Stopped
 
@@ -229,7 +229,8 @@ class SpeakerService:
         self.repo.clear_auto_labels(work_id)
         self.repo.save_labels(work_id, out)
         stats = self.repo.call_stats(run["id"])
-        self.repo.update_run(run["id"], summary={**result["stats"], "attention": sum(1 for x in out if x["attention"]) ,
+        self.repo.update_run(run["id"], summary={**result["stats"], "attention": sum(1 for x in out if x["attention"]),
+                                                 "attention_quotes": len({x["qid"] for x in out if x["attention"]}),
                                                  "lines": len(out), "calls": stats["calls"], "sec": stats["sec"],
                                                  "provenance": self.repo.provenance_sample(run["id"])})
 
@@ -246,11 +247,37 @@ class SpeakerService:
             state = "interrupted"
         stats = self.repo.call_stats(run["id"])
         idx = pipeline.STAGES.index(run["stage"]) if run["stage"] in pipeline.STAGES else -1
-        return {"work_id": work_id, "run_id": run["id"], "state": state, "stage": run["stage"], "stage_index": idx,
-                "stages": list(pipeline.STAGES), "calls": stats["calls"], "seconds": stats["sec"], "per_stage": stats["stages"],
-                "error": job.get("error"), "can_resume": state in ("interrupted", "failed"),
-                "stale": run["input_rev"] != self._rev(utts, doc), "config": run["config"], "summary": run["summary"],
-                "provenance": self.repo.provenance_sample(run["id"])}
+        r = self._runs.get(work_id)
+        # A stop was asked and the run is still finishing the call in hand (it ends as `interrupted`).
+        stop_requested = bool(state == "running" and r and r["stop"].is_set())
+        out = {"work_id": work_id, "run_id": run["id"], "state": state, "stage": run["stage"], "stage_index": idx,
+               "stages": list(pipeline.STAGES), "calls": stats["calls"], "seconds": stats["sec"], "per_stage": stats["stages"],
+               "error": job.get("error"), "can_resume": state in ("interrupted", "failed"), "stop_requested": stop_requested,
+               "stale": run["input_rev"] != self._rev(utts, doc), "config": run["config"], "summary": run["summary"],
+               "provenance": self.repo.provenance_sample(run["id"])}
+        if state == "running":
+            out["progress"] = P.compute(list(pipeline.STAGES), run["stage"], run["config"].get("tracking", True) is not False,
+                                        stats["stages"], self.estimate(work_id, run["config"]))
+        return out
+
+    def overview(self, work_id: str) -> dict:
+        """What the shelf shows per book: the analysis state and how many quotes need a person (one count per bracketed
+        line, not per utterance)."""
+        utts, doc = self._doc(work_id)
+        runs = self.repo.runs_of(work_id)
+        if not runs:
+            return {"state": "none", "stale": False, "attention": 0, "lines": 0}
+        run = runs[0]
+        state = jobs.get(self.store, self.owner, run["job_id"])["state"]
+        if state == "running" and not self.alive(work_id):
+            state = "interrupted"
+        labels = self.repo.labels(work_id)
+        return {"state": state, "stale": run["input_rev"] != self._rev(utts, doc), "attention": self._attention_quotes(labels),
+                "lines": len({lb["qid"] for lb in labels})}
+
+    @staticmethod
+    def _attention_quotes(labels) -> int:
+        return len({lb["qid"] for lb in labels if lb["attention"] and not lb["human"]})
 
     def estimate(self, work_id: str, config: dict | None = None) -> dict:
         """Calls and time per stage before starting. Seconds come from this installation's own measured calls; until
@@ -324,7 +351,8 @@ class SpeakerService:
             out.append((lb, u))
         total = len(out)
         page = out[max(0, offset):max(0, offset) + max(1, min(limit, 1000))]
-        return {"total": total, "offset": offset, "lines": [self._line(u, lb, chars, order) for lb, u in page]}
+        return {"total": total, "quotes": len({lb["qid"] for lb, _u in out}), "offset": offset,
+                "lines": [self._line(u, lb, chars, order) for lb, u in page]}
 
     def attention(self, work_id, limit=200) -> dict:
         """Lines that need a person, lowest confidence first (unknown first of all)."""
@@ -332,16 +360,54 @@ class SpeakerService:
         by = {u["id"]: u for u in utts}
         rows = [lb for lb in labels if lb["attention"] and not lb["human"] and lb["utt_id"] in by]
         rows.sort(key=lambda lb: (lb["speaker"] != "_unknown", lb["conf"], lb["idx"]))
-        return {"total": len(rows), "lines": [self._line(by[lb["utt_id"]], lb, chars, order) for lb in rows[:max(1, min(limit, 1000))]]}
+        return {"total": len(rows), "quotes": len({lb["qid"] for lb in rows}), "lines": [self._line(by[lb["utt_id"]], lb, chars, order) for lb in rows[:max(1, min(limit, 1000))]]}
+
+    def context(self, work_id, utt_id, before=4, after=2) -> list:
+        """The text around a quote, narration included, in reading order: `before` utterances ahead and `after` behind
+        (a quote cut into pieces counts its pieces; it is shown once). Same chapter only, headings left out. Used to
+        decide who speaks without opening the book."""
+        utts, doc, chars, labels, order = self._state(work_id)
+        q = doc.by_utt.get(utt_id)
+        if q is None:
+            raise SpeakerError("not_a_line", "this utterance is narration", status=404)
+        first, last = order[q.utt_ids[0]], order[q.utt_ids[-1]]
+        by_utt = {lb["utt_id"]: lb for lb in labels}
+        out = []
+        for u in utts[max(0, first - before):last + after + 1]:
+            if u["kind"] == "heading" or u["chapter"] != utts[first]["chapter"]:
+                continue
+            own = doc.by_utt.get(u["id"])
+            if own is None:
+                out.append({"kind": "narration", "text": u["text"]})
+                continue
+            if own.utt_ids[0] != u["id"]:
+                continue
+            lb = by_utt.get(u["id"])
+            who = None
+            if lb and lb["speaker"] not in SPECIAL:
+                ref = self._ref(chars, lb.get("persona") or lb["speaker"])
+                who = ref["name"] if ref else None
+            piece = {"kind": "line", "text": own.text, "target": own.qid == q.qid}
+            if who:
+                piece["speaker"] = who
+            out.append(piece)
+        return out
+
+    def series_of(self, work_id) -> dict:
+        self._work(work_id)
+        sid = self.repo.series_of(work_id)
+        return {"work_id": work_id, "series_id": sid, "series": self.repo.get_series(sid) if sid else None}
 
     def characters(self, work_id, include_merged=False) -> dict:
         utts, doc, chars, labels, order = self._state(work_id)
-        count, human, attn, personas = {}, {}, {}, {}
+        count, human, attn, personas, attn_q = {}, {}, {}, {}, {}
         for lb in labels:
             cid = voice.resolve_id(chars, lb["speaker"])
             count[cid] = count.get(cid, 0) + 1
             human[cid] = human.get(cid, 0) + (1 if lb["human"] else 0)
             attn[cid] = attn.get(cid, 0) + (1 if lb["attention"] else 0)
+            if lb["attention"] and not lb["human"]:
+                attn_q.setdefault(cid, set()).add(lb["qid"])
             if lb.get("persona"):
                 personas.setdefault(cid, set()).add(voice.resolve_id(chars, lb["persona"]))
         out = []
@@ -353,6 +419,7 @@ class SpeakerService:
                         "merged_into": c.get("merged_into"), "voice_policy": c["voice_policy"], "fingerprint": c["fingerprint"],
                         "merged": [{"id": k["id"], "name": k["name"]} for k in kids], "lines": count.get(c["id"], 0),
                         "human_lines": human.get(c["id"], 0), "attention_lines": attn.get(c["id"], 0),
+                        "attention_quotes": len(attn_q.get(c["id"], ())),
                         "personas": [self._ref(chars, p) for p in sorted(personas.get(c["id"], ()))]})
         return {"characters": out, "voice_policies": list(voice.POLICIES)}
 
@@ -498,11 +565,16 @@ class SpeakerService:
         labels2 = self.repo.labels(work_id)
         after = self._subjects(labels2, chars, order)
         impact = self._impact(work_id, before, {i: after[i] for i in q.utt_ids if i in after})
-        suspects = self._mark_suspects(work_id, doc, chars, labels2, q, {old["speaker"] if old else None, speaker}, utt_id)
+        # Only a changed speaker casts doubt on the lines around it. Confirming what the analysis said (or choosing the
+        # same person again) tells nothing new about the neighbours; marking them anyway made every fix add work.
+        changed = old is None or voice.resolve_id(chars, old["speaker"]) != speaker
+        suspects = self._mark_suspects(work_id, doc, chars, labels2, q, {old["speaker"] if old else None, speaker}, utt_id) if changed else []
         self._refresh_fingerprints(work_id)
         line = next(lb for lb in self.repo.labels(work_id) if lb["utt_id"] == utt_id)
         by = {u["id"]: u for u in utts}
-        return {"line": self._line(by[utt_id], line, chars, order), "rebuild": impact, "suspects": suspects}
+        asked = set(suspects)
+        return {"line": self._line(by[utt_id], line, chars, order), "rebuild": impact, "suspects": suspects,
+                "suspect_quotes": len({lb["qid"] for lb in labels2 if lb["utt_id"] in asked})}
 
     def _mark_suspects(self, work_id, doc, chars, labels, q, speakers, utt_id) -> list:
         """Neighbours (the same exchange, or +-3 quotes) that an analysis gave to one of the two people involved become

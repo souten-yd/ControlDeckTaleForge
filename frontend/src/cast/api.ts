@@ -5,6 +5,8 @@ import type { Transport } from "@forge/kit";
 export type AnalysisState = "none" | "queued" | "running" | "interrupted" | "failed" | "succeeded";
 export type Stage = "cast" | "attribution" | "style" | "disguise" | "tracking" | "finish";
 export interface StageStats { calls: number; sec: number }
+/** 動いている間だけ付く。本番はサーバーが数え、残りは測ってある段だけの合計（無ければ null）。 */
+export interface AnalysisProgress { value: number | null; rest_sec: number | null; step: number; steps: number }
 export interface AnalysisConfig { tracking?: boolean; attention_threshold?: number; parallel?: number }
 export interface AnalysisStatus {
   work_id: string;
@@ -19,10 +21,13 @@ export interface AnalysisStatus {
   per_stage?: Record<string, StageStats>;
   error?: string | null;
   can_resume?: boolean;
+  /** 止める依頼を受けた（いまの呼び出しが終わると止まる）。 */
+  stop_requested?: boolean;
+  progress?: AnalysisProgress;
   /** 解析の後で本文の区切りが変わった。 */
   stale?: boolean;
   config?: AnalysisConfig;
-  summary?: { lines?: number; attention?: number; calls?: number; sec?: number } | null;
+  summary?: { lines?: number; attention?: number; attention_quotes?: number; calls?: number; sec?: number } | null;
 }
 export interface StageEstimate { stage: Stage; calls: number; seconds: number | null; basis: string | null }
 export interface Estimate {
@@ -30,6 +35,9 @@ export interface Estimate {
   /** 測っていない段が 1 つでもあると null。 */
   seconds: number | null;
 }
+
+/** 本棚・本の詳細に付く、話者の解析の要約。`attention` は台詞（括弧）の数。 */
+export interface SpeakersOverview { state: AnalysisState; stale: boolean; attention: number; lines: number }
 
 export const SPECIAL = ["_unknown", "_multi", "_none"] as const;
 export interface Ref { id: string; name: string }
@@ -43,7 +51,8 @@ export interface RawLine {
   needs_attention: AttentionKind | null; suspect_from: string | null;
   evidence: Evidence[]; voice_subject: string;
 }
-export interface LineList { total: number; offset?: number; lines: RawLine[] }
+/** `total` は発話の数、`quotes` は台詞（括弧 1 つ）の数。 */
+export interface LineList { total: number; quotes: number; offset?: number; lines: RawLine[] }
 export interface LineQuery { chapter?: number; attention?: boolean; speaker?: string; human?: boolean; offset?: number; limit?: number }
 
 export type VoicePolicy = "identity" | "appearance_then_identity" | "per_persona";
@@ -51,16 +60,17 @@ export interface Fingerprint { first_person: string[]; endings: string[]; exampl
 export interface Character {
   id: string; name: string; aliases: string[]; note: string; origin: "auto" | "human" | "ledger";
   merged_into: string | null; voice_policy: VoicePolicy; fingerprint: Fingerprint | null;
-  merged: Ref[]; lines: number; human_lines: number; attention_lines: number; personas: (Ref | null)[];
+  merged: Ref[]; lines: number; human_lines: number; attention_lines: number; /** 要対応の台詞（括弧）の数。 */ attention_quotes: number; personas: (Ref | null)[];
 }
 /** 別の声で読み直しになる量（統合・分離・声の方針・直しのたびに返る）。 */
 export interface Impact { lines: number; chars: number; seconds: number | null; applied?: boolean }
-export interface CorrectResult { line: RawLine; rebuild: Impact; suspects: string[] }
+/** `suspects` は周りで候補になった発話、`suspect_quotes` はその台詞の数。話者が変わらない直しでは 0。 */
+export interface CorrectResult { line: RawLine; rebuild: Impact; suspects: string[]; suspect_quotes: number }
 export interface CorrectBody { speaker: string; persona?: string; clear_persona?: boolean }
 export interface VoicePlan { subjects: { id: string; name: string; lines: number }[] }
 export interface Series { id: string; title: string; author: string }
 export interface LedgerEntry { name: string; aliases: string[]; note: string; voice_policy: VoicePolicy; personas: string[]; corrections: number }
-/** 台詞の前後（地の文つき）。いまの API には無く、試し版だけが返す。 */
+/** 台詞の前後（地の文つき）。 */
 export interface ContextPiece { kind: "narration" | "line"; text: string; speaker?: string; target?: boolean }
 
 export interface CastApi {
@@ -84,10 +94,10 @@ export interface CastApi {
   setSeries(workId: string, seriesId: string | null): Promise<unknown>;
   ledger(seriesId: string): Promise<{ series: Series; characters: LedgerEntry[] }>;
   syncLedger(workId: string): Promise<{ characters: number }>;
-  /** この本が入っているシリーズ。API に読む口がまだ無いので、本番では未実装（undefined）。 */
-  seriesOf?(workId: string): Promise<string | null>;
-  /** 台詞の前後を地の文つきで返す。API にまだ無いので、本番では未実装（前後の台詞だけを画面が並べる）。 */
-  context?(workId: string, uttId: string): Promise<ContextPiece[]>;
+  /** この本が入っているシリーズ（無ければ null）。 */
+  seriesOf(workId: string): Promise<string | null>;
+  /** 台詞の前後を地の文つきで返す（前 4・後 2 の発話）。 */
+  context(workId: string, uttId: string): Promise<ContextPiece[]>;
 }
 
 export function createRestCast(api: Transport): CastApi {
@@ -118,5 +128,7 @@ export function createRestCast(api: Transport): CastApi {
     setSeries: (id, seriesId) => api.put(`/works/${encodeURIComponent(id)}/series`, { series_id: seriesId }),
     ledger: (seriesId) => api.get(`/series/${encodeURIComponent(seriesId)}/ledger`),
     syncLedger: (id) => api.post(`${base(id)}/ledger/sync`),
+    seriesOf: async (id) => (await api.get<{ series_id: string | null }>(`/works/${encodeURIComponent(id)}/series`)).series_id,
+    context: async (id, utt) => (await api.get<{ pieces: ContextPiece[] }>(`${base(id)}/lines/${encodeURIComponent(utt)}/context`)).pieces,
   };
 }

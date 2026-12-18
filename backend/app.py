@@ -100,7 +100,7 @@ def create_app(settings: Settings, store: Store | None = None,
 
     @app.get("/api/works")
     def list_works():
-        return ws.list()
+        return [{**w, "speakers": speakers.overview(w["id"])} for w in ws.list()]
 
     @app.post("/api/works", status_code=201)
     def create_work(body: WorkIn):
@@ -123,7 +123,7 @@ def create_app(settings: Settings, store: Store | None = None,
 
     @app.get("/api/works/{work_id}")
     def get_work(work_id: str):
-        return ws.detail(work_id)
+        return {**ws.detail(work_id), "speakers": speakers.overview(work_id)}
 
     @app.put("/api/works/{work_id}/title")
     def rename_work(work_id: str, body: TitleIn):
