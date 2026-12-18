@@ -19,6 +19,7 @@ from . import generate, jobs, utterances
 from .config import Settings
 from .delegation import DelegationError, FakeSonicForge, HostDelegation
 from .host import HostError, HostRuntime
+from .speakers.ai import MODEL_ALIAS, AIUnavailable, host_models
 from .novel_import import MAX_BYTES, ImportError_, import_bytes
 from .store import Store
 
@@ -136,15 +137,17 @@ class Workspace:
     def ui_prefs(self) -> dict:
         saved = self.store.get_prefs(self.owner, "ui")
         return {"expert": bool(saved.get("expert", False)), "locale": str(saved.get("locale", "")),
-                "narrator_voice_id": str(saved.get("narrator_voice_id", ""))}
+                "narrator_voice_id": str(saved.get("narrator_voice_id", "")),
+                "llm_model": str(saved.get("llm_model", ""))}   # "" = ControlDeck's default choice
 
     def set_ui_prefs(self, value: dict) -> dict:
         cur = self.ui_prefs()
-        for key in ("expert", "locale", "narrator_voice_id"):
+        for key in ("expert", "locale", "narrator_voice_id", "llm_model"):
             if key in value and isinstance(value[key], type(cur[key])):
                 cur[key] = value[key]
         cur["locale"] = cur["locale"] if cur["locale"] in ("", "ja", "en") else ""
         cur["narrator_voice_id"] = cur["narrator_voice_id"].strip()[:200]
+        cur["llm_model"] = cur["llm_model"] if MODEL_ALIAS.fullmatch(cur["llm_model"]) else ""
         self.store.set_prefs(self.owner, "ui", cur)
         return cur
 
@@ -466,6 +469,25 @@ class Workspace:
             raise WorkspaceError("host_job_refused", e.code, status=502 if (e.status or 0) >= 500 else 403) from e
 
     _host_transport = None  # tests inject an httpx.MockTransport
+
+    # ------------------------------------------------------------ which LLM judges the speakers
+
+    def llm_choice(self, authorization: str | None) -> dict:
+        """The local LLMs of ControlDeck and the one in use. `authorization` is the credential of the request in hand
+        (used once, kept nowhere). A saved model that ControlDeck no longer lists is given up for the default, and the
+        answer says so once (`removed`). When the list cannot be read the saved choice is kept as it is."""
+        saved = self.ui_prefs()["llm_model"]
+        out = {"source": "unavailable", "models": [], "selected": saved, "removed": None, "reason": None}
+        if self.fake or not authorization or not self.settings.host_url:
+            return {**out, "reason": "not_configured"}
+        try:
+            models = host_models(self.settings.host_url, authorization, transport=self._host_transport)
+        except AIUnavailable as e:
+            return {**out, "reason": e.code}
+        if saved and all(m["alias"] != saved for m in models):
+            self.set_ui_prefs({"llm_model": ""})
+            out.update(selected="", removed=saved)
+        return {**out, "source": "host", "models": models}
 
     def stop(self, work_id: str) -> dict:
         run = self._runs.get(work_id)

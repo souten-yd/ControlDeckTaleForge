@@ -1,10 +1,10 @@
-import { Badge, Button, Card, Chips, EmptyState, ErrorNotice, Field, List, ListItem, MenuButton, Notice, Progress, Row, Section, Stack, Tabs, TextInput, setLocale, t, useExpert, useLocale } from "@forge/kit";
+import { Badge, Button, Card, Chips, EmptyState, ErrorNotice, ExpertHint, ExpertOnly, Facts, Field, List, ListItem, MenuButton, Notice, Progress, Row, Section, Select, Stack, Tabs, TextInput, setLocale, t, useExpert, useLocale } from "@forge/kit";
 import { useEffect, useState } from "react";
 import { backend, type WorkState, type WorkSummary } from "./api";
 import { ShelfView } from "./cv/shelf";
 import { cv, loadShelves } from "./cv/state";
 import { count, formatRest } from "./format";
-import { app, deleteWork, isRunning, navigate, newBook, openWork } from "./state";
+import { app, chooseLlm, deleteWork, isRunning, navigate, newBook, openWork, reloadLlm } from "./state";
 
 const TONE: Record<WorkState, "ok" | "warn" | "danger" | "accent" | undefined> = {
   imported: undefined, generating: "accent", paused: "warn", partial: "accent", done: "ok", failed: "danger",
@@ -73,6 +73,42 @@ export function ActivityView() {
   );
 }
 
+const contextText = (tokens: number | null): string => (tokens ? t("llm.context", { k: Math.round(tokens / 1000) }) : "");
+
+/** 話者の判定に使う LLM。ControlDeck に登録された手元の LLM から選ぶ（止まっていれば ControlDeck が起こす）。 */
+function LlmField() {
+  const llm = app.use((state) => state.llm);
+  if (!llm) return null;
+  const picked = llm.models.find((model) => model.alias === llm.selected);
+  const label = (model: (typeof llm.models)[number]) =>
+    [model.display_name, t(model.loaded ? "llm.loaded" : "llm.stopped"), contextText(model.context_tokens)].filter(Boolean).join(t("list.dot"));
+  return (
+    <Field label={t("llm.title")} hint={t("llm.hint")}>
+      <Stack gap={2}>
+        {llm.removed && <Notice tone="warn"><span data-tf-llm-removed>{t("llm.removed", { name: llm.removed })}</span></Notice>}
+        {llm.models.length > 0 ? (
+          <Select aria-label={t("llm.title")} data-tf-llm value={llm.selected} onChange={(alias) => void chooseLlm(alias)}
+            options={[{ value: "", label: t("llm.default") }, ...llm.models.map((model) => ({ value: model.alias, label: label(model) }))]} />
+        ) : (
+          <Notice tone="info" actions={<Button size="sm" onClick={() => void reloadLlm()}>{t("fk.refresh")}</Button>}>
+            {t(llm.reason === "not_configured" ? "llm.unavailable.outside" : "llm.unavailable")}{llm.selected ? t("llm.unavailable.kept", { name: llm.selected }) : ""}
+          </Notice>
+        )}
+        {picked && !picked.loaded && <p className="fk-hint">{t("llm.wakeHint")}</p>}
+        {picked && !picked.thinking && <p className="fk-hint">{t("llm.noThinking")}</p>}
+        {llm.source === "demo" && <p className="fk-hint">{t("llm.demo")}</p>}
+        {picked && <ExpertHint items={[t("llm.details")]} />}
+        {picked && (
+          <ExpertOnly>
+            <Facts items={[["alias", picked.alias], [t("llm.runtime"), picked.runtime || "-"], [t("llm.thinking"), t(picked.thinking ? "llm.yes" : "llm.no")],
+              [t("llm.contextLabel"), picked.context_tokens ? picked.context_tokens.toLocaleString() : "-"]]} />
+          </ExpertOnly>
+        )}
+      </Stack>
+    </Field>
+  );
+}
+
 export function SettingsView() {
   useLocale();
   const api = backend();
@@ -106,6 +142,7 @@ export function SettingsView() {
               </Field>
             )}
             {needsVoice && voices.voices.length === 0 && <Notice tone="warn">{t("voice.none")}</Notice>}
+            <LlmField />
             {!api.prefs.persistent() && !api.demo && <Notice tone="info">{t("fk.prefsNotSaved")}</Notice>}
           </Stack>
         </Card>

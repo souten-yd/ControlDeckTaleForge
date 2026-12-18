@@ -239,7 +239,7 @@ class Api(unittest.TestCase):
         self.assertEqual(self.c.get("/api/ui/preferences").json()["expert"], False)
         self.c.put("/api/ui/preferences", json={"expert": True, "locale": "en"})
         self.assertEqual(self.c.get("/api/ui/preferences").json(),
-                         {"expert": True, "locale": "en", "narrator_voice_id": ""})
+                         {"expert": True, "locale": "en", "narrator_voice_id": "", "llm_model": ""})
 
     def test_state_survives_a_restart(self):
         wid = self.put().json()["id"]

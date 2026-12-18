@@ -42,6 +42,11 @@ class SpeakerService:
         self._runs: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._docs: dict[str, tuple] = {}
+        self._llm: dict[str, tuple] = {}   # work id -> (what the run uses, the Host client): memory only
+
+    def set_llm(self, work_id: str, info: dict, client=None):
+        """Which model the run of this work uses (told by the app when it opens the Host Job)."""
+        self._llm[work_id] = (info, client)
 
     # ------------------------------------------------------------ book / doc
     def _work(self, work_id):
@@ -273,6 +278,12 @@ class SpeakerService:
                "error": job.get("error"), "can_resume": state in ("interrupted", "failed"), "stop_requested": stop_requested,
                "stale": run["input_rev"] != self._rev(utts, doc), "config": run["config"], "summary": run["summary"],
                "provenance": self.repo.provenance_sample(run["id"])}
+        if work_id in self._llm:
+            info, client = self._llm[work_id]
+            # Waking: the run is on, the model was stopped when it began, and no answer has come back yet. The Host
+            # wakes it inside the first call, so this is a wait with a reason, not a failure.
+            out["llm"] = {**info, "waking": bool(state == "running" and info.get("loaded_at_start") is False
+                                                 and client is not None and not client.answered)}
         if state == "running":
             out["progress"] = P.compute(list(pipeline.STAGES), run["stage"], run["config"].get("tracking", True) is not False,
                                         stats["stages"], self.estimate(work_id, run["config"]))

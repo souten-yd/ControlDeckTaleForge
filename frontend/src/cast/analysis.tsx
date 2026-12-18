@@ -6,6 +6,7 @@ import {
 import type { AnalysisStatus, Estimate, Stage } from "./api";
 import { analysisProgress, cast, castDone, castRunning, openCast, openQueue, setTracking, startAnalysis, stopAnalysis } from "./state";
 import { count, formatRest } from "../format";
+import { app, llmName, navigate } from "../state";
 
 /** 時間の見込み。測っていない段があるときは、分かっている分だけを「少なくとも」で出す（数字を作らない）。 */
 function timeText(estimate: Estimate): string {
@@ -61,6 +62,7 @@ function StartForm({ estimate, again }: { estimate: Estimate | null; again?: boo
         <small className="tf-sub">{tracking && trackingCost ? t("cast.trackingCost", { eta: formatRest(trackingCost) }) : t("cast.trackingHint")}</small>
       </Checkbox>
       {series.currentId && <p className="fk-hint">{t("cast.series.used")}</p>}
+      <LlmLine />
       <Button variant="primary" block icon="search" data-tf-cast-start onClick={start}>{t(again ? "cast.start.again" : "cast.start")}</Button>
       <p className="fk-hint">{t("cast.start.hint")}</p>
       <ExpertHint items={[t("cast.expert.threshold"), t("cast.expert.parallel")]} />
@@ -74,6 +76,19 @@ function StartForm({ estimate, again }: { estimate: Estimate | null; again?: boo
   );
 }
 
+/** いま使う LLM を 1 行で。変える所（設定）へ行ける。 */
+function LlmLine() {
+  const llm = app.use((state) => state.llm);
+  const name = llmName(llm);
+  const picked = llm?.models.find((model) => model.alias === llm.selected);
+  return (
+    <p className="fk-hint tf-llm" data-tf-cast-llm={llm?.selected ?? ""}>
+      <span>{name ? t("cast.llm.using", { name }) : t("cast.llm.usingDefault")}{picked && !picked.loaded ? t("cast.llm.willWake") : ""}</span>
+      <button type="button" className="tf-link" onClick={() => navigate("settings")}>{t("cast.llm.change")}</button>
+    </p>
+  );
+}
+
 function Running({ status }: { status: AnalysisStatus }) {
   const asked = cast.use((state) => state.stopAsked);
   const stopping = asked || Boolean(status.stop_requested);
@@ -84,7 +99,10 @@ function Running({ status }: { status: AnalysisStatus }) {
         <span className="fk-job-title">{t("cast.run.title", { i: progress.step, n: progress.steps, stage: t(`cast.stage.${status.stage || "cast"}`) })}</span>
         <Button size="sm" icon="stop" disabled={stopping} data-tf-cast-stop onClick={() => void stopAnalysis()}>{stopping ? t("run.stopping") : t("run.stop")}</Button>
       </div>
-      <Progress value={progress.value} />
+      <Progress value={status.llm?.waking ? null : progress.value} />
+      {/* 止まっていた LLM は Host が起こす。待ちの理由を言う（失敗ではない）。 */}
+      {status.llm?.waking && <Notice tone="info"><span data-tf-cast-waking>{t("cast.llm.waking", { name: status.llm.display_name || t("cast.llm.default") })}</span></Notice>}
+      {status.llm?.removed && <Notice tone="warn">{t("cast.llm.removed", { name: status.llm.removed })}</Notice>}
       <Stages status={status} />
       <p className="fk-hint" role="status" data-tf-cast-progress>
         {t("cast.run.calls", { n: count(status.calls ?? 0) })}{t("list.dot")}

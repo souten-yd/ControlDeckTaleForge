@@ -1,7 +1,7 @@
 import { confirmDialog, createStore, describeError, t, toast } from "@forge/kit";
 import { castRunning, loadCast } from "./cast/state";
 import { setCastChanged } from "./cv/state";
-import { backend, type GenerateBody, type Scope, type VoiceList, type WorkDetail, type WorkSummary } from "./api";
+import { backend, type GenerateBody, type LlmChoice, type Scope, type VoiceList, type WorkDetail, type WorkSummary } from "./api";
 
 export type View = "create" | "library" | "activity" | "settings";
 export interface RenameTarget { kind: "work" | "chapter"; index: number; value: string }
@@ -14,6 +14,8 @@ interface AppState {
   works: WorkSummary[];
   loaded: boolean;
   voices: VoiceList | null;
+  /** 話者の判定に使える LLM（ControlDeck の手元の LLM）と、いま選んでいる物。 */
+  llm: LlmChoice | null;
   /** 読み取り中のファイル名。 */
   importing: string;
   importError: unknown;
@@ -27,7 +29,7 @@ interface AppState {
 }
 
 export const app = createStore<AppState>({
-  view: "create", workId: "", work: null, works: [], loaded: false, voices: null,
+  view: "create", workId: "", work: null, works: [], loaded: false, voices: null, llm: null,
   importing: "", importError: null, actionError: null, attentionOpen: false, rename: null, playing: null, voiceChoice: "",
 });
 
@@ -39,6 +41,7 @@ export const isRunning = (work: Pick<WorkSummary, "progress"> | null): boolean =
 
 export function navigate(view: View): void {
   app.set({ view });
+  if (view === "settings") void reloadLlm();
   backend().host.syncRoute(view === "create" ? "/" : `/${view}`);
   if (view === "library" || view === "activity") void reloadWorks();
 }
@@ -82,6 +85,27 @@ async function poll(): Promise<void> {
   schedule();
 }
 
+/** 選べる LLM を読み直す。選んでいたモデルが無くなっていたら、サーバーが既定に戻して `removed` で知らせる。 */
+export async function reloadLlm(): Promise<void> {
+  try {
+    const next = await backend().llmModels();
+    const before = app.get().llm;
+    // 「無くなっていた」の知らせは 1 回しか届かない。設定を開いている間は残す。
+    app.set({ llm: { ...next, removed: next.removed ?? (before && before.selected === next.selected ? before.removed : null) } });
+  } catch { app.set({ llm: { source: "unavailable", models: [], selected: backend().prefs.get().llm_model, removed: null, reason: "network" } }); }
+}
+
+export async function chooseLlm(alias: string): Promise<void> {
+  backend().prefs.set({ llm_model: alias });
+  app.set((state) => ({ llm: state.llm && { ...state.llm, selected: alias, removed: null } }));
+}
+
+/** いま使う LLM の名前（表示用）。選んでいなければ null（＝ ControlDeck の既定）。 */
+export function llmName(choice: LlmChoice | null): string | null {
+  if (!choice?.selected) return null;
+  return choice.models.find((model) => model.alias === choice.selected)?.display_name ?? choice.selected;
+}
+
 export async function reloadWorks(): Promise<void> {
   try { app.set({ works: await backend().list(), loaded: true }); }
   catch (error) { app.set({ loaded: true, actionError: error }); }
@@ -91,6 +115,7 @@ export async function reloadWorks(): Promise<void> {
 /** 最初の読み込み・橋がつながり直したとき。開いていた本はサーバーの状態から戻す。 */
 export async function reloadAll(): Promise<void> {
   void backend().voices().then((voices) => app.set({ voices })).catch(() => app.set({ voices: { source: "default", voices: [], default: "" } }));
+  void reloadLlm();
   await reloadWorks();
   const state = app.get();
   const id = state.workId || state.works.find((work) => work.state !== "done")?.id || "";
