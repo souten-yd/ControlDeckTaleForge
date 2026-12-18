@@ -17,7 +17,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 
 
 class WorkIn(BaseModel):
@@ -75,7 +75,9 @@ def create_app(settings: Settings, store: Store | None = None,
 
     @app.get("/health")
     def health():
-        return {"status": "healthy", "version": VERSION}
+        # Host の Add-on 契約 2.0（AddonHealthReport は extra=forbid）: 決まった項目だけを返す。版は setup の detail に載せる
+        return {"status": "healthy", "contract_version": "2.0",
+                "setup": [{"id": "core", "label": "TaleForge core", "state": "ok", "detail": f"version {VERSION}"}]}
 
     @app.get("/", response_class=HTMLResponse)
     def index():
