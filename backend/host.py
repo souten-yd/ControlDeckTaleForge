@@ -1,0 +1,198 @@
+"""The Host runtime API TaleForge uses while it narrates: one Host Job per run, the job-scoped service
+credential (memory only, refreshed before it expires), progress, cancel, and receiving the audio that
+SonicForge made (through the Host; TaleForge never learns SonicForge's URL).
+
+Routes (ControlDeck `backend/app/addon_runtime`):
+  POST  /api/v1/addon-runtime/tale-forge/jobs                         {title, local_only}  -> {job, access_token, expires_at}
+  POST  /api/v1/addon-runtime/tale-forge/jobs/{id}/credential/refresh                       -> {access_token, expires_at}
+  PATCH /api/v1/addon-runtime/tale-forge/jobs/{id}                    {phase, progress, status?}
+  GET   /api/v1/addon-runtime/tale-forge/jobs/{id}/control                                  -> {cancel_requested}
+  GET   /api/v1/addon-runtime/tale-forge/delegate/sonic-forge/assets/{asset}/content?job_id=   (Host PR: delegation asset fetch)
+
+Books are always local_only: the Host Job is created with the flag and it cannot be lowered.
+No token, book text or raw path is logged or returned in an error.
+"""
+import json
+import threading
+import time
+from urllib.parse import quote
+
+import httpx
+
+from .delegation import CALLER, DelegationError, DelegationUnavailable
+
+API = "/api/v1/addon-runtime"
+REFRESH_BEFORE_SEC = 300      # Host tokens live ~10 min; refresh when less than this is left
+ASSET_MAX_BYTES = 64 * 1024 * 1024   # the Host refuses more than this per asset as well
+RESULT_MAX_BYTES = 12 * 1024         # the Host keeps a terminal result to 16 KiB
+MIN_PROGRESS_GAP_SEC = 0.6           # the Host accepts job updates at 2 Hz at most
+
+
+class HostError(Exception):
+    def __init__(self, message, *, code="host_error", status=None):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+def _detail(r: httpx.Response) -> tuple[str, str]:
+    try:
+        d = r.json().get("detail", {})
+    except (ValueError, AttributeError):
+        d = {}
+    if isinstance(d, dict):
+        return str(d.get("code") or f"http_{r.status_code}"), str(d.get("message") or "")[:200]
+    return f"http_{r.status_code}", str(d)[:200]
+
+
+class HostRuntime:
+    def __init__(self, base_url: str, *, transport: httpx.BaseTransport | None = None, timeout: float = 30.0):
+        self.base_url = (base_url or "").rstrip("/")
+        self._client = httpx.Client(timeout=timeout, follow_redirects=False, transport=transport)
+
+    def _headers(self, authorization: str) -> dict:
+        return {"Authorization": authorization, "X-Control-Deck-Addon-ID": CALLER}
+
+    def open_job(self, incoming_authorization: str, title: str) -> "HostJob":
+        """Create the Host Job for one narration run with the (short-lived) token the Host put on the
+        user's request. The answer carries the job-scoped credential used from here on."""
+        if not self.base_url or not incoming_authorization:
+            raise DelegationUnavailable("Host runtime is not configured", code="not_configured")
+        try:
+            r = self._client.post(f"{self.base_url}{API}/{CALLER}/jobs",
+                                  json={"title": title[:300], "local_only": True},
+                                  headers=self._headers(incoming_authorization))
+        except httpx.HTTPError as e:
+            raise DelegationUnavailable(f"Host unreachable: {type(e).__name__}", code="host_unreachable") from e
+        if r.status_code != 201:
+            code, msg = _detail(r)
+            raise HostError(msg or "Host refused to create the job", code=code, status=r.status_code)
+        try:
+            body = r.json()
+            job = body["job"]["id"]
+            token, exp = body["access_token"], int(body["expires_at"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise HostError("malformed Host answer", code="invalid_host_response") from e
+        if body.get("created") is not True:
+            raise HostError("Host did not create a new job", code="invalid_host_response")
+        return HostJob(self, job, f"Bearer {token}", exp)
+
+
+class HostJob:
+    """One Host Job. Thread-safe. The credential is held in memory only."""
+
+    def __init__(self, host: HostRuntime, job_id: str, authorization: str, expires_at: int):
+        self.host, self.id = host, job_id
+        self._auth, self._exp = authorization, expires_at
+        self._lock = threading.Lock()
+        self._last_update = 0.0
+        self._last_control = 0.0
+        self._cancel = False
+        self.finished = False
+
+    # -- credential
+
+    def authorization(self) -> str:
+        """The current Authorization value; rolled first when it is about to expire (heartbeat)."""
+        with self._lock:
+            if self._exp - time.time() < REFRESH_BEFORE_SEC:
+                self._refresh_locked()
+            return self._auth
+
+    def _refresh_locked(self):
+        h = self.host
+        try:
+            r = h._client.post(f"{h.base_url}{API}/{CALLER}/jobs/{quote(self.id, safe='')}/credential/refresh",
+                               headers=h._headers(self._auth))
+        except httpx.HTTPError as e:
+            raise DelegationUnavailable(f"Host unreachable: {type(e).__name__}", code="host_unreachable") from e
+        if r.status_code != 200:   # fail closed: an expired or revoked credential is never replaced by anything else
+            code, msg = _detail(r)
+            raise DelegationUnavailable(msg or "credential refresh refused", code=f"credential_{code}", status=r.status_code)
+        try:
+            body = r.json()
+            self._auth, self._exp = f"Bearer {body['access_token']}", int(body["expires_at"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise DelegationError("malformed Host answer", code="invalid_host_response") from e
+
+    # -- job state
+
+    def _patch(self, body: dict):
+        h = self.host
+        r = h._client.patch(f"{h.base_url}{API}/{CALLER}/jobs/{quote(self.id, safe='')}", json=body,
+                            headers=h._headers(self.authorization()))
+        if r.status_code != 200:
+            code, msg = _detail(r)
+            raise HostError(msg or "Host job update refused", code=code, status=r.status_code)
+
+    def progress(self, done: int, total: int, phase: str = "narrating", message: str | None = None, *, force=False):
+        """Best effort: a failed or throttled progress update never stops the narration."""
+        now = time.monotonic()
+        if not force and now - self._last_update < MIN_PROGRESS_GAP_SEC:
+            return
+        self._last_update = now
+        body = {"phase": phase, "progress": {"completed": max(0, done), "total": max(1, total)}}
+        if message:
+            body["message"] = message[:200]
+        try:
+            self._patch(body)
+        except (HostError, DelegationError, httpx.HTTPError):
+            pass
+
+    def cancel_requested(self, *, every: float = 5.0) -> bool:
+        """True once the user cancelled this Host Job from the Host's job list (polled, not pushed)."""
+        if self._cancel:
+            return True
+        now = time.monotonic()
+        if now - self._last_control < every:
+            return False
+        self._last_control = now
+        h = self.host
+        try:
+            r = h._client.get(f"{h.base_url}{API}/{CALLER}/jobs/{quote(self.id, safe='')}/control",
+                              headers=h._headers(self.authorization()))
+            if r.status_code == 200 and r.json().get("cancel_requested") is True:
+                self._cancel = True
+        except (httpx.HTTPError, ValueError, DelegationError):
+            pass
+        return self._cancel
+
+    def finish(self, status: str, *, result: dict | None = None, error: str | None = None):
+        """Terminal update (succeeded / failed / canceled). Never raises; the TaleForge job tree is the record."""
+        if self.finished:
+            return
+        self.finished = True
+        body: dict = {"phase": "finished", "status": status}
+        if status == "failed":
+            body["error"] = (error or "narration failed")[:1000]
+        if result is not None and len(json.dumps(result).encode()) <= RESULT_MAX_BYTES:
+            body["result"] = result
+        try:
+            self._patch(body)
+        except (HostError, DelegationError, httpx.HTTPError):
+            pass
+
+    # -- audio
+
+    def fetch_audio(self, item: dict, utterance: dict) -> bytes:
+        """The bytes of the asset SonicForge reported for this utterance, through the Host."""
+        asset = item.get("asset_id")
+        if not isinstance(asset, str) or not asset.startswith("asset:"):
+            raise ValueError("no asset id in the result item")
+        h = self.host
+        path = f"{API}/{CALLER}/delegate/sonic-forge/assets/{quote(asset, safe=':')}/content"
+        try:
+            with h._client.stream("GET", f"{h.base_url}{path}", params={"job_id": self.id},
+                                  headers=h._headers(self.authorization())) as r:
+                if r.status_code != 200:
+                    r.read()
+                    code, msg = _detail(r)
+                    raise DelegationError(msg or "audio could not be received", code=code, status=r.status_code)
+                chunks, total = [], 0
+                for chunk in r.iter_bytes():
+                    total += len(chunk)
+                    if total > ASSET_MAX_BYTES:
+                        raise ValueError("audio asset is too large")
+                    chunks.append(chunk)
+        except httpx.HTTPError as e:
+            raise DelegationUnavailable(f"Host unreachable: {type(e).__name__}", code="host_unreachable") from e
+        return b"".join(chunks)
