@@ -274,3 +274,57 @@ class LongBook(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpeakerAnalysisThroughTheHost(unittest.TestCase):
+    """The speaker run reaches the Host's ai.inference with the credential of its own Host Job.
+
+    Purpose: 2026-12-19 the production screen said 「手元の LLM を呼ぶ口…まだ結ばれていません」 — create_app built
+    HostAI() with no base URL and no credential, so every analysis failed with not_configured. Narration had the
+    Host Job wiring; the speaker run did not. Basis: ControlDeck addon_runtime ai.py (`/{addon}/ai/complete` needs
+    ai.inference on the runtime credential) and the narration path above. Target: backend/app.py (host_ai),
+    backend/speakers/routes.py, backend/speakers/service.py (ai_factory / finish).
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.host = FakeHost()
+        self.ai_calls: list[httpx.Request] = []
+        inner = self.host
+
+        def handler(r: httpx.Request) -> httpx.Response:
+            if r.url.path == f"{BASE}/ai/complete":
+                inner.requests.append(r)
+                self.ai_calls.append(r)
+                return httpx.Response(200, json={"content": "{}", "capability": "text.generate",
+                                                 "execution_policy": "local_only", "provenance": {"model": "m"}})
+            return inner(r)
+        self.handler = handler
+        self.settings = Settings(data_dir=Path(self.tmp.name), host_url="http://host.test", narrator_voice_id="voice:narrator")
+
+    def test_analysis_calls_the_host_ai_with_the_job_credential_and_closes_the_job(self):
+        app = create_app(self.settings, Store(self.settings.db_path))
+        app.state.workspace._host_transport = httpx.MockTransport(self.handler)
+        c = TestClient(app)
+        wid = c.put("/api/works/import", params={"name": "m.txt", "rights_confirmed": "true"}, content=BOOK.encode()).json()["id"]
+        r = c.post(f"/api/works/{wid}/speakers/analysis", json={},
+                   headers={"Authorization": "Bearer from-the-host-proxy", "X-Control-Deck-Addon-ID": "tale-forge"})
+        self.assertEqual(r.status_code, 200, r.text)
+        app.state.speakers.wait(wid)
+        self.assertTrue(self.ai_calls, "the run never reached the Host's ai.inference")
+        self.assertTrue(all(a.headers["authorization"] == "Bearer tok-1" for a in self.ai_calls))
+        self.assertEqual(self.host.requests[0].headers["authorization"], "Bearer from-the-host-proxy")
+        self.assertEqual({q.url.host for q in self.host.requests}, {"host.test"})
+        self.assertIn(self.host.job_updates[-1]["status"], ("succeeded", "failed"))   # the Host Job is closed either way
+        status = c.get(f"/api/works/{wid}/speakers/analysis").json()
+        self.assertNotIn("not_configured", json.dumps(status))
+
+    def test_without_the_host_token_nothing_is_opened(self):
+        app = create_app(self.settings, Store(self.settings.db_path))
+        app.state.workspace._host_transport = httpx.MockTransport(self.handler)
+        c = TestClient(app)
+        wid = c.put("/api/works/import", params={"name": "m.txt", "rights_confirmed": "true"}, content=BOOK.encode()).json()["id"]
+        c.post(f"/api/works/{wid}/speakers/analysis", json={})
+        app.state.speakers.wait(wid)
+        self.assertEqual(self.host.requests, [])

@@ -17,7 +17,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 
 
 class WorkIn(BaseModel):
@@ -59,7 +59,19 @@ def create_app(settings: Settings, store: Store | None = None,
     app.state.workspace = ws
     speakers = SpeakerService(store, owner, ai or HostAI(), rate_fn=ws._rate)
     app.state.speakers = speakers
-    speaker_routes.add(app, speakers)
+
+    def host_ai(work_id: str, auth: str | None):
+        """The speaker run calls the Host's ai.inference with the credential of its own Host Job (the same
+        machinery as narration). Without a Host route (tests, fake mode, a direct call) the service's own AI is used."""
+        if ai is not None or ws.fake or not auth or not settings.host_url:
+            return None
+
+        def factory():
+            job = ws._open_host_job(work_id, auth, kind="人物と声の判定")
+            return HostAI(settings.host_url, job.authorization, transport=ws._host_transport), \
+                lambda status, error: job.finish(status, error=error)
+        return factory
+    speaker_routes.add(app, speakers, host_ai)
     page = ui.build_page()
 
     @app.exception_handler(WorkspaceError)

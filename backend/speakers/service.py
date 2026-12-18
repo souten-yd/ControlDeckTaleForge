@@ -71,17 +71,23 @@ class SpeakerService:
         r = self._runs.get(work_id)
         return bool(r and r["thread"].is_alive())
 
-    def start(self, work_id: str, config: dict | None = None, fresh: bool = False) -> dict:
+    def start(self, work_id: str, config: dict | None = None, fresh: bool = False, *, ai_factory=None) -> dict:
+        """`ai_factory()`: opens what this run calls (the Host Job and its job-scoped credential) and returns
+        `(ai, finish)`; `finish(status, error)` closes the Host Job. None uses the service's own `ai`."""
         utts, doc = self._doc(work_id)
         with self._lock:
             if self.alive(work_id):
                 return self.status(work_id)
+            # open the Host Job first: when the Host refuses, nothing of this run has been written yet
+            ai, finish = ai_factory() if ai_factory else (self.ai, None)
             rev = self._rev(utts, doc)
             runs = self.repo.runs_of(work_id)
             run = None
             if runs and not fresh and runs[0]["input_rev"] == rev:
                 job = jobs.get(self.store, self.owner, runs[0]["job_id"])
                 if job and job["state"] == "succeeded":
+                    if finish is not None:
+                        finish("succeeded", None)        # nothing to run: close the Host Job just opened
                     return self.status(work_id)          # already analysed: only `fresh` runs it again
                 if job and job["state"] in ("interrupted", "failed"):
                     run = runs[0]
@@ -93,7 +99,8 @@ class SpeakerService:
                 run = self.repo.create_run(work_id, job["id"], cfg.__dict__, rev)
             jobs.transition(self.store, self.owner, run["job_id"], "running")
             stop = threading.Event()
-            t = threading.Thread(target=self._run, args=(work_id, run, stop), daemon=True, name=f"speakers-{work_id[:6]}")
+            t = threading.Thread(target=self._run, args=(work_id, run, stop, ai, finish), daemon=True,
+                                 name=f"speakers-{work_id[:6]}")
             self._runs[work_id] = {"thread": t, "stop": stop}
             t.start()
         return self.status(work_id)
@@ -110,9 +117,10 @@ class SpeakerService:
         if r:
             r["thread"].join(timeout)
 
-    def _run(self, work_id, run, stop):
+    def _run(self, work_id, run, stop, ai=None, finish=None):
         job_id = run["job_id"]
-        call = Caller(self.repo, self.ai, self.owner, work_id, run["id"], stop=stop, backoff=self.backoff)
+        call = Caller(self.repo, ai or self.ai, self.owner, work_id, run["id"], stop=stop, backoff=self.backoff)
+        outcome = ["failed", "speaker analysis failed"]
 
         def progress(stage):
             call.stage = stage
@@ -124,17 +132,27 @@ class SpeakerService:
             result = pipeline.analyze(call, doc, cfg, seeds, fixed, progress, human_lines)
             self._persist(work_id, run, doc, cfg, result)
             jobs.transition(self.store, self.owner, job_id, "succeeded", done=len(pipeline.STAGES))
+            outcome[:] = ["succeeded", None]
             self._sync_ledger(work_id)
         except Stopped:
             jobs.transition(self.store, self.owner, job_id, "interrupted")
+            outcome[:] = ["canceled", None]
         except AIError as e:
             jobs.transition(self.store, self.owner, job_id, "failed", error=f"{e.code}: {str(e)[:120]}")
+            outcome[1] = e.code
         except Exception as e:   # the run stays resumable; never log book text
             log.error("speaker analysis failed: %s", type(e).__name__)
+            outcome[1] = type(e).__name__
             try:
                 jobs.transition(self.store, self.owner, job_id, "failed", error=f"internal_error: {type(e).__name__}")
             except jobs.JobError:
                 pass
+        finally:
+            if finish is not None:
+                try:
+                    finish(outcome[0], outcome[1])
+                except Exception as e:  # closing the Host Job must not hide the run's own result
+                    log.warning("closing the Host job failed: %s", type(e).__name__)
 
     # ------------------------------------------------------------ seeds / persistence
     def _canon(self, chars: dict, cid):
