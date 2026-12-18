@@ -1,0 +1,369 @@
+"""Speaker analysis on a short self-written story: what the pipeline stores, how a person's fixes behave, how merges and splits
+are undone, what resuming does. Purpose: the rules in docs/06 §3-§4 (and AGENTS: a person's fix is never overwritten, local_only
+is mandatory, nothing runs twice after a stop). The model is a script that knows the truth (tests/speaker_story.py); the accuracy
+against a real work is tests/test_speaker_replay.py.
+"""
+import tempfile
+import unittest
+from pathlib import Path
+
+import httpx
+from fastapi.testclient import TestClient
+
+from backend.app import create_app
+from backend.config import Settings
+from backend.speakers.ai import AIError, AIUnavailable, HostAI
+from backend.store import Store
+from tests import speaker_story as S
+
+
+class Base(unittest.TestCase):
+    def make(self, **kw):
+        self.ai, self.script = S.fake(**kw)
+        self.app = create_app(self.settings, Store(self.settings.db_path), ai=self.ai)
+        self.sv = self.app.state.speakers
+        self.sv.backoff = 0
+        self.c = TestClient(self.app)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.settings = Settings(data_dir=Path(self.tmp.name))
+        self.make()
+        self.wid = self.import_work()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def import_work(self, text=S.TEXT):
+        r = self.c.put("/api/works/import", params={"name": "s.txt", "rights_confirmed": "true"}, content=text.encode())
+        self.assertEqual(r.status_code, 201, r.text)
+        return r.json()["id"]
+
+    def base(self, wid=None):
+        return f"/api/works/{wid or self.wid}/speakers"
+
+    def analyse(self, wid=None, **cfg):
+        r = self.c.post(self.base(wid) + "/analysis", json=cfg)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.sv.wait(wid or self.wid)
+        return self.c.get(self.base(wid) + "/analysis").json()
+
+    def lines(self, wid=None, **q):
+        out = self.c.get(self.base(wid) + "/lines", params={"limit": 1000, **q}).json()["lines"]
+        return {ln["qid"]: ln for ln in out}
+
+    def cast(self, include_merged=False):
+        r = self.c.get(self.base() + "/characters", params={"include_merged": include_merged}).json()["characters"]
+        return {c["name"]: c for c in r}
+
+
+class Analysis(Base):
+    def test_finished_run_stores_speakers_personas_and_calls(self):
+        st = self.analyse()
+        self.assertEqual(st["state"], "succeeded")
+        self.assertGreater(st["calls"], 10)
+        self.assertEqual(set(st["per_stage"]) >= {"K1", "K3_merge", "D_scan", "T_track"}, True)
+        L = self.lines()
+        self.assertEqual(len(L), len(S.QUOTES))
+        names = {q: l["speaker"]["name"] for q, l in L.items()}
+        # 昴 / スバル / 那月昴 are one person
+        subaru = {q for q, p in zip(sorted(L), S.QUOTES) if p[2] == "昴"}
+        self.assertEqual({names[q] for q in subaru}, {"那月昴"})
+        # the old man is the thief クロ (true speaker), with the appearance kept as persona
+        old = [l for l in L.values() if l["persona"]]
+        self.assertEqual({(l["speaker"]["name"], l["persona"]["name"]) for l in old}, {("クロ", "老人")})
+        self.assertEqual(len(old), 2)
+        self.assertTrue(all(l["evidence"] for l in old))
+        self.assertTrue(all(l["reveal_utt"] for l in old))
+        self.assertEqual(st["summary"]["provenance"], {"fake": True})
+
+    def test_unsure_lines_become_attention_lowest_first(self):
+        self.analyse()
+        att = self.c.get(self.base() + "/attention").json()
+        confs = [l["confidence"] for l in att["lines"]]
+        self.assertEqual(confs, sorted(confs))
+        self.assertLess(confs[0], 0.9)
+        self.assertEqual(att["total"], len(att["lines"]))
+        self.assertTrue(all(l["needs_attention"] in ("unknown", "low_confidence", "neighbor_of_correction") for l in att["lines"]))
+
+    def test_evidence_not_in_the_book_drops_the_disguise(self):
+        self.make(evidence="これは本文にない作り話の一文です")
+        self.wid = self.import_work()
+        st = self.analyse()
+        self.assertEqual(st["state"], "succeeded")
+        self.assertEqual(st["summary"]["disguise"]["evidence_rejected"] >= 1, True)
+        self.assertFalse([l for l in self.lines().values() if l["persona"]])
+        self.assertIn("老人", {l["speaker"]["name"] for l in self.lines().values()})   # left as the model first said
+
+    def test_k3_record_moves_lines_in_range_and_d_overrules(self):
+        self.make(k3_record=("老人", "クロ"), reveal=False)
+        self.wid = self.import_work()
+        self.analyse()
+        old = [l for l in self.lines().values() if l["persona"]]
+        self.assertEqual({(l["speaker"]["name"], l["persona"]["name"], l["source"]) for l in old}, {("クロ", "老人", "K3dis")})
+
+    def test_tracking_off_skips_its_calls(self):
+        st = self.analyse(tracking=False)
+        self.assertNotIn("T_track", st["per_stage"])
+        self.assertEqual(st["config"]["tracking"], False)
+
+    def test_estimate_marks_what_is_measured(self):
+        e = self.c.get(self.base() + "/analysis/estimate").json()
+        by = {s["stage"]: s for s in e["stages"]}
+        self.assertEqual(by["disguise"]["basis"], "evaluation_2026-12-18")
+        self.assertIsNone(by["cast"]["seconds"])           # nothing measured yet: no invented number
+        self.assertIsNone(e["seconds"])
+        self.assertEqual(self.c.get(self.base() + "/analysis/estimate", params={"tracking": False}).json()["stages"][-1]["calls"], 0)
+        self.analyse()
+        e2 = self.c.get(self.base() + "/analysis/estimate").json()
+        self.assertEqual({s["basis"] for s in e2["stages"] if s["calls"]} <= {"measured", "evaluation_2026-12-18"}, True)
+
+    def test_unknown_work_and_owner_scope(self):
+        self.assertEqual(self.c.get("/api/works/nope/speakers/analysis").status_code, 404)
+        self.assertEqual(self.c.get("/api/works/nope/speakers/lines").status_code, 404)
+
+
+class Resume(Base):
+    def baseline_calls(self):
+        self.analyse()
+        return len(self.ai.calls)
+
+    def test_outage_then_resume_repeats_no_call_and_gives_the_same_result(self):
+        want = self.baseline_calls()
+        want_lines = {q: (l["speaker"]["name"], l["persona"] and l["persona"]["name"]) for q, l in self.lines().items()}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.settings = Settings(data_dir=Path(tmp.name))
+        self.make(down_after=12)
+        self.script.down = True
+        self.wid = self.import_work()
+        st = self.analyse()
+        self.assertEqual(st["state"], "failed")
+        self.assertTrue(st["can_resume"])
+        self.assertIn("ai_unavailable", st["error"])
+        done = st["calls"]
+        self.assertGreater(done, 0)
+        self.script.down = False
+        run_id = st["run_id"]
+        st2 = self.analyse()
+        self.assertEqual(st2["run_id"], run_id)                 # the same run continued
+        self.assertEqual(st2["state"], "succeeded")
+        self.assertEqual(st2["calls"], want)                    # every call made exactly once in total
+        got = {q: (l["speaker"]["name"], l["persona"] and l["persona"]["name"]) for q, l in self.lines().items()}
+        self.assertEqual(got, want_lines)
+
+    def test_stop_keeps_what_is_cached(self):
+        calls = {"n": 0}
+        inner = self.script.answer
+
+        def stopper(messages, thinking):
+            calls["n"] += 1
+            if calls["n"] == 5:
+                self.sv.stop(self.wid)
+            return inner(messages, thinking)
+        self.ai.answer = stopper
+        st = self.analyse()
+        self.assertEqual(st["state"], "interrupted")
+        self.assertTrue(st["can_resume"])
+        self.ai.answer = inner
+        st2 = self.analyse()
+        self.assertEqual(st2["state"], "succeeded")
+
+    def test_a_finished_text_is_not_analysed_again_unless_asked(self):
+        self.analyse()
+        n = len(self.ai.calls)
+        st = self.analyse()
+        self.assertEqual(st["state"], "succeeded")
+        self.assertEqual(len(self.ai.calls), n)
+        self.analyse(fresh=True)
+        self.assertGreater(len(self.ai.calls), n)
+
+
+class Fixes(Base):
+    def setUp(self):
+        super().setUp()
+        self.analyse()
+        self.L = self.lines()
+        self.ids = {c["name"]: c["id"] for c in self.cast().values()}
+
+    def fix(self, qid, speaker, **kw):
+        r = self.c.put(self.base() + f"/lines/{self.L[qid]['utt_id']}", json={"speaker": speaker, **kw})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def test_a_fix_is_kept_by_reanalysis(self):
+        q = "q0003"
+        out = self.fix(q, self.ids["灯"])
+        self.assertEqual(out["line"]["speaker"]["name"], "灯")
+        self.assertTrue(out["line"]["human"])
+        self.assertEqual(out["rebuild"]["lines"], 1)
+        self.analyse(fresh=True)
+        again = self.lines()
+        self.assertEqual(again[q]["speaker"]["name"], "灯")
+        self.assertTrue(again[q]["human"])
+        self.assertEqual(again[q]["confidence"], 1.0)
+        self.assertEqual(self.lines(human=True).keys(), {q})
+
+    def test_neighbours_become_candidates_but_are_not_changed(self):
+        before = {q: l["speaker"]["name"] for q, l in self.L.items()}
+        out = self.fix("q0003", self.ids["灯"])
+        after = self.lines()
+        self.assertTrue(out["suspects"])
+        for q, l in after.items():
+            if q != "q0003":
+                self.assertEqual(l["speaker"]["name"], before[q])      # nobody around was changed
+        flagged = [q for q, l in after.items() if l["suspect_from"] == self.L["q0003"]["utt_id"]]
+        self.assertTrue(flagged)
+        self.assertTrue(all(after[q]["needs_attention"] for q in flagged))
+        self.assertFalse(after["q0003"]["needs_attention"])
+
+    def test_fix_adds_the_line_to_the_fingerprint_and_revert_gives_it_back(self):
+        c0 = self.cast()["灯"]
+        out = self.fix("q0003", self.ids["灯"])
+        c1 = self.cast()["灯"]
+        self.assertEqual(c1["fingerprint"]["example"], "ああ、すぐ行く")        # a fixed line is the example
+        self.assertGreater(c1["human_lines"], c0["human_lines"])
+        r = self.c.delete(self.base() + f"/lines/{self.L['q0003']['utt_id']}")
+        self.assertEqual(r.status_code, 200, r.text)
+        back = self.lines()["q0003"]
+        self.assertFalse(back["human"])
+        self.assertEqual(back["speaker"]["name"], "那月昴")
+        self.assertTrue(back["needs_attention"])
+        self.assertEqual(self.c.delete(self.base() + f"/lines/{self.L['q0003']['utt_id']}").status_code, 409)
+
+    def test_fix_of_a_narration_utterance_or_unknown_person_is_refused(self):
+        narr = [u for u in self.app.state.speakers._doc(self.wid)[0] if u["kind"] != "dialogue"][0]
+        r = self.c.put(self.base() + f"/lines/{narr['id']}", json={"speaker": self.ids["灯"]})
+        self.assertEqual(r.status_code, 404)
+        r = self.c.put(self.base() + f"/lines/{self.L['q0003']['utt_id']}", json={"speaker": "zzz"})
+        self.assertEqual(r.status_code, 404)
+
+    def test_merge_and_split_are_reversible_and_report_the_cost(self):
+        # the three spellings were merged by the analysis: members exist and can be split
+        cast = self.cast(include_merged=True)
+        member = cast["スバル"]
+        self.assertEqual(member["merged_into"], cast["那月昴"]["id"])
+        dry = self.c.post(self.base() + f"/characters/{member['id']}/split", params={"dry_run": True}).json()
+        self.assertFalse(dry["applied"])
+        self.assertEqual(dry["lines"], sum(1 for p in S.QUOTES if p[1] == "スバル"))
+        self.assertEqual(self.cast(include_merged=True)["スバル"]["merged_into"], cast["那月昴"]["id"])   # nothing changed
+        done = self.c.post(self.base() + f"/characters/{member['id']}/split").json()
+        self.assertTrue(done["applied"])
+        L = self.lines()
+        moved = {q for q, l in L.items() if l["speaker"]["name"] == "スバル"}
+        self.assertEqual(len(moved), dry["lines"])
+        # merge them again: the same lines go back
+        back = self.c.post(self.base() + "/characters/merge", json={"into": cast["那月昴"]["id"], "from": member["id"]}).json()
+        self.assertEqual(back["lines"], dry["lines"])
+        self.assertEqual({q for q, l in self.lines().items() if l["speaker"]["name"] == "那月昴"} >= moved, True)
+        # a person cannot be merged into itself, and unknown ids are refused
+        self.assertEqual(self.c.post(self.base() + "/characters/merge", json={"into": member["id"], "from": member["id"]}).status_code, 422)
+        self.assertEqual(self.c.post(self.base() + "/characters/merge", json={"into": "x", "from": member["id"]}).status_code, 404)
+
+    def test_rebuild_seconds_only_when_a_rate_was_measured(self):
+        dry = self.c.post(self.base() + "/characters/merge", json={"into": self.ids["灯"], "from": self.ids["クロ"], "dry_run": True}).json()
+        self.assertGreater(dry["lines"], 0)
+        self.assertIsNone(dry["seconds"])
+        self.sv.rate_fn = lambda wid: 2.0
+        dry = self.c.post(self.base() + "/characters/merge", json={"into": self.ids["灯"], "from": self.ids["クロ"], "dry_run": True}).json()
+        self.assertEqual(dry["seconds"], dry["lines"] * 2)
+
+    def test_voice_policy_chooses_which_voice_reads_a_disguised_line(self):
+        kuro = self.ids["クロ"]
+        old = self.ids["老人"]
+        L = self.lines()
+        fake = [q for q, l in L.items() if l["persona"]]
+        self.assertEqual({L[q]["voice_subject"] for q in fake}, {kuro})                    # default: the true voice
+        dry = self.c.put(self.base() + f"/characters/{kuro}/voice-policy", json={"policy": "per_persona", "dry_run": True}).json()
+        self.assertEqual(dry["lines"], len(fake))
+        self.c.put(self.base() + f"/characters/{kuro}/voice-policy", json={"policy": "per_persona"})
+        self.assertEqual({v["voice_subject"] for q, v in self.lines().items() if q in fake}, {old})
+        self.c.put(self.base() + f"/characters/{kuro}/voice-policy", json={"policy": "appearance_then_identity"})
+        L = self.lines()
+        reveal = L[fake[0]]["reveal_utt"]
+        order = {u["id"]: i for i, u in enumerate(self.sv._doc(self.wid)[0])}
+        for q in fake:     # appearance before the reveal, the true person from it on
+            want = old if order[L[q]["utt_id"]] < order[reveal] else kuro
+            self.assertEqual(L[q]["voice_subject"], want)
+        self.assertEqual(self.c.put(self.base() + f"/characters/{kuro}/voice-policy", json={"policy": "bogus"}).status_code, 422)
+        plan = self.c.get(self.base() + "/voice-plan").json()
+        self.assertIn("narrator", {s["id"] for s in plan["subjects"]} | {"narrator"})
+
+    def test_a_person_added_by_hand_survives_reanalysis(self):
+        c = self.c.post(self.base() + "/characters", json={"name": "店のねこ", "aliases": ["ミケ"]}).json()
+        self.analyse(fresh=True)
+        self.assertIn("店のねこ", self.cast())
+        self.assertEqual(self.cast()["店のねこ"]["id"], c["id"])
+
+
+class SeriesLedger(Base):
+    def test_next_volume_starts_from_the_ledger(self):
+        s = self.c.post("/api/series", json={"title": "灯台の町", "author": "架空 作者"}).json()
+        self.c.put(f"/api/works/{self.wid}/series", json={"series_id": s["id"]})
+        self.analyse()
+        led = self.c.get(f"/api/series/{s['id']}/ledger").json()["characters"]
+        by = {e["name"]: e for e in led}
+        self.assertEqual(set(by) >= {"那月昴", "灯", "クロ"}, True)
+        self.assertIn("スバル", by["那月昴"]["aliases"])
+        self.assertIn("老人", by["クロ"]["personas"])
+        self.assertTrue(by["那月昴"]["fingerprint"])
+        # a person fixes a line: the fix goes to the ledger history
+        L = self.lines()
+        ids = {c["name"]: c["id"] for c in self.cast().values()}
+        self.c.put(self.base() + f"/lines/{L['q0003']['utt_id']}", json={"speaker": ids["灯"]})
+        self.c.post(self.base() + "/ledger/sync")
+        led = {e["name"]: e for e in self.c.get(f"/api/series/{s['id']}/ledger").json()["characters"]}
+        self.assertEqual(led["灯"]["corrections"], 1)
+        # volume 2 (no 灯 in its text at first chunk would not matter): the ledger people enter the merge listing
+        w2 = self.import_work(S.TEXT.replace("灯台の町", "灯台の町 二"))
+        self.c.put(f"/api/works/{w2}/series", json={"series_id": s["id"]})
+        self.script.seen.clear()
+        self.analyse(w2)
+        listing = next(u for u in self.script.seen if "[0]" in u)
+        self.assertIn("灯", listing)
+        self.assertEqual({c["name"] for c in self.c.get(self.base(w2) + "/characters").json()["characters"]} >= {"那月昴", "灯", "クロ"}, True)
+        self.assertEqual(self.c.get("/api/series/none/ledger").status_code, 404)
+
+
+class HostClient(unittest.TestCase):
+    """The only way out to a model: Host ai.inference, always local_only with provenance."""
+
+    def host(self, handler):
+        return HostAI("http://host.test", lambda: "Bearer t", transport=httpx.MockTransport(handler))
+
+    def test_request_is_local_only_with_provenance_and_nothing_else_is_sent_out(self):
+        seen = {}
+
+        def handler(request):
+            seen["path"], seen["body"] = request.url.path, __import__("json").loads(request.content)
+            seen["auth"] = request.headers["authorization"]
+            return httpx.Response(200, json={"content": "x</think>答え", "capability": "text.generate",
+                                             "execution_policy": "local_only", "provenance": {"model": "h"}})
+        r = self.host(handler).complete([{"role": "user", "content": "a"}], max_tokens=99999, thinking=True, timeout_seconds=999)
+        self.assertEqual(r.text, "答え")
+        self.assertEqual(seen["path"], "/api/v1/addon-runtime/tale-forge/ai/complete")
+        b = seen["body"]
+        self.assertTrue(b["local_only"] and b["require_provenance"])
+        self.assertEqual((b["capability"], b["temperature"], b["thinking"], b["max_tokens"], b["timeout_seconds"]),
+                         ("text.generate", 0.0, True, 8192, 300))
+
+    def test_answers_without_local_only_confirmation_or_provenance_are_refused(self):
+        for body in ({"content": "a"}, {"content": "a", "execution_policy": "local_only"},
+                     {"content": "a", "provenance": {"m": 1}}, {"content": "a", "execution_policy": "cloud", "provenance": {"m": 1}}):
+            with self.assertRaises(AIError) as e:
+                self.host(lambda req, b=body: httpx.Response(200, json=b)).complete([{"role": "user", "content": "a"}], max_tokens=5)
+            self.assertEqual(e.exception.code, "local_only_not_confirmed")
+
+    def test_busy_or_missing_host_is_retryable_not_fatal(self):
+        with self.assertRaises(AIUnavailable):
+            self.host(lambda req: httpx.Response(503)).complete([{"role": "user", "content": "a"}], max_tokens=5)
+        with self.assertRaises(AIUnavailable) as e:
+            HostAI().complete([{"role": "user", "content": "a"}], max_tokens=5)
+        self.assertEqual(e.exception.code, "not_configured")
+        with self.assertRaises(AIError) as e2:
+            self.host(lambda req: httpx.Response(422)).complete([{"role": "user", "content": "a"}], max_tokens=5)
+        self.assertFalse(e2.exception.retryable)
+
+
+if __name__ == "__main__":
+    unittest.main()

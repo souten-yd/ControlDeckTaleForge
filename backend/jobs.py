@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 from .store import Store, jobs
 
-KINDS = ("book", "chapter", "batch")
+KINDS = ("book", "chapter", "batch", "analysis")
 TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 ALLOWED = {
     "queued": {"running", "cancelled"},

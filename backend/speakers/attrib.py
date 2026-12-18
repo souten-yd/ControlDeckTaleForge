@@ -1,0 +1,135 @@
+"""Line-by-line speaker attribution: QL2 (one call per ~4000-character chunk with the cast) and C5 (the lines the model
+left unknown, was unsure of, or gave to a new person are judged again with +-4000 characters; up to 2 rounds).
+Result rows: qid -> {speaker (cast name | MULTI | NONE | UNKNOWN), conf, reason, surface}."""
+import collections
+import re
+from concurrent.futures import ThreadPoolExecutor
+
+from . import cast as C
+from . import doc as D
+from . import prompts as P
+
+SPECIAL = ("MULTI", "NONE", "UNKNOWN")
+LOW_CONF = 0.7           # judged again below this (not the "needs attention" threshold)
+
+
+def parse_lines(txt: str) -> dict:
+    got = {}
+    for ln in txt.splitlines():
+        m = re.match(r"\s*⟦?(q\d{4,})⟧?\s*[\t,|:：]\s*([^\t|]+?)\s*[\t,|]\s*([0-9.]+)\s*$", ln) or \
+            re.match(r"\s*⟦?(q\d{4,})⟧?\s*[\t,|:：]\s*(.+?)\s*()$", ln)
+        if m:
+            try:
+                c = float(m.group(3)) if m.group(3) else 0.5
+            except ValueError:
+                c = 0.5
+            got[m.group(1)] = (m.group(2).strip(), min(c, 1.0))
+    return got
+
+
+def ql2(call, chunks: list, cast: list | None, par: int, *, system: str, stage: str) -> dict:
+    def one(ch):
+        n = len(ch["ids"])
+        txt = call(stage, system, D.chunk_task(ch, cast) + f"\n\n上の対象の台詞 {n} 件について、1 行ずつ答えよ。",
+                   max_tokens=40 * n + 100, label=f"chunk {ch['n']}")
+        got = parse_lines(txt)
+        return {q: {"speaker": got.get(q, ("UNKNOWN", 0.0))[0], "conf": got.get(q, ("UNKNOWN", 0.0))[1],
+                    "reason": stage, "surface": got.get(q, ("UNKNOWN", 0.0))[0]} for q in ch["ids"]}
+    out = {}
+    with ThreadPoolExecutor(par) as ex:
+        for r in ex.map(one, chunks):
+            out.update(r)
+    return out
+
+
+def _wide_judge(call, doc, cast, qid, cur, stage):
+    body, near = D.wide(doc, qid, cur)
+    txt = call(stage, P.C5_WIDE,
+               f"## 人物一覧\n{C.listing(cast)}\n\n## 近くの台詞の現在の割り当て\n{near}\n\n## 本文\n{body}\n\n対象の台詞 ⟦TARGET⟧ の話者を出力せよ。",
+               max_tokens=60, label=qid)
+    first = txt.strip().splitlines()[0] if txt.strip() else ""
+    m = re.match(r"\s*(.+?)\s*[\t|]\s*([0-9.]+)", first)
+    if m:
+        try:
+            return qid, m.group(1).strip(), min(float(m.group(2)), 1.0)
+        except ValueError:
+            pass
+    return qid, (first.strip() if first.strip() else "UNKNOWN"), 0.5
+
+
+def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rounds: int, stage: str = "C5") -> tuple[dict, list, list]:
+    """Returns (rows, cast, history). `cast` entries may be added to / given aliases (a copy is changed).
+    `fixed`: qid -> cast name a person decided; kept as is and used as context, never asked about."""
+    cast = [dict(c, aliases=list(c.get("aliases", []))) for c in cast]
+    hist, res = [], {}
+    for rd in range(rounds):
+        res = ql2(call, chunks, cast, par, system=P.QL2_NEW, stage=f"{stage}_r{rd}")
+        for q, name in fixed.items():
+            if q in res:
+                res[q] = {"speaker": name, "conf": 1.0, "reason": "human", "surface": name}
+        for q, r in res.items():
+            if r["speaker"] not in SPECIAL and not r["speaker"].startswith("NEW:") and q not in fixed:
+                n = C.resolve(cast, r["speaker"])
+                r["speaker"] = n or "NEW:" + r["speaker"]
+        cnt = collections.Counter(r["speaker"] for r in res.values())
+        targets = [q for q, r in res.items() if q not in fixed and (
+            r["speaker"] == "UNKNOWN" or r["conf"] < LOW_CONF or r["speaker"].startswith("NEW:")
+            or (cnt[r["speaker"]] <= 2 and r["speaker"] not in ("MULTI", "NONE")))]
+        cur = {q: r["speaker"] for q, r in res.items()}
+        with ThreadPoolExecutor(par) as ex:
+            outs = list(ex.map(lambda q: _wide_judge(call, doc, cast, q, cur, f"{stage}_wide{rd}"), targets))
+        changed = 0
+        for q, sp, cf in outs:
+            r = res[q]
+            if sp == "UNKNOWN":
+                continue
+            n = C.resolve(cast, sp) if not sp.startswith("NEW:") and sp not in ("MULTI", "NONE") else None
+            nsp = (n or sp) if sp in ("MULTI", "NONE") else (n or (sp if sp.startswith("NEW:") else "NEW:" + sp))
+            if nsp != r["speaker"]:
+                changed += 1
+            r.update(speaker=nsp, conf=cf, reason=f"{stage}_r{rd}", surface=sp.removeprefix("NEW:"))
+        # new people: alias of someone / a really new person / not a person
+        cands = collections.defaultdict(list)
+        for q, r in res.items():
+            if r["speaker"].startswith("NEW:"):
+                cands[r["speaker"][4:]].append(q)
+        cast_changed = 0
+        if cands:
+            parts = []
+            for n, ids in cands.items():
+                body, _ = D.wide(doc, ids[0], {})
+                k = body.find("⟦TARGET⟧")
+                parts.append(f"### 候補: {n}（台詞 {len(ids)} 件）\n{body[max(0, k - 400):k + 300]}")
+            txt = call(f"{stage}_new", P.C5_NEW, f"## 現在の人物一覧\n{C.listing(cast)}\n\n" + "\n\n".join(parts) + "\n\n各候補を判定せよ。",
+                       max_tokens=60 * len(cands) + 100, label=f"round {rd}")
+            for ln in txt.splitlines():
+                c = [x.strip() for x in ln.split("\t")]
+                if len(c) < 2 or c[0] not in cands:
+                    continue
+                if c[1] == "ALIAS" and len(c) > 2:
+                    for x in cast:
+                        if x["name"] == c[2] or c[2] in x.get("aliases", []):
+                            if c[0] not in x["aliases"]:
+                                x["aliases"].append(c[0])
+                                cast_changed += 1
+                            break
+                elif c[1] == "ADD" and not C.resolve(cast, c[0]):
+                    cast.append({"name": c[0], "aliases": [], "note": (c[2] if len(c) > 2 else "")[:40], "style": "",
+                                 "speaks": True, "members": []})
+                    cast_changed += 1
+                elif c[1] == "DROP":
+                    for q in cands[c[0]]:
+                        res[q].update(speaker="UNKNOWN", conf=0.0, reason=f"{stage}_drop")
+        for r in res.values():
+            if r["speaker"].startswith("NEW:"):
+                n = C.resolve(cast, r["speaker"][4:])
+                r["speaker"] = n or "UNKNOWN"
+                if not n:
+                    r["conf"] = 0.0
+        hist.append({"round": rd, "targets": len(targets), "changed": changed, "cast_changed": cast_changed,
+                     "unknown": sum(r["speaker"] == "UNKNOWN" for r in res.values())})
+        if cast_changed == 0 and rd > 0:
+            break
+        if rd == 0 and cast_changed == 0 and changed == 0:
+            break
+    return res, cast, hist

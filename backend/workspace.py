@@ -370,7 +370,7 @@ class Workspace:
         target_u = sum(len(per[i]) for i in target)
         target_done = sum(done[i] if states[i] != "done" else len(per[i]) for i in target)
         all_left = sum(len(per[i]) - done[i] for i in real if states[i] != "done")
-        waiting = next((j for j in jobs.for_work(self.store, self.owner, work_id) if j["state"] == "waiting"), None)
+        waiting = next((j for j in jobs.for_work(self.store, self.owner, work_id) if j["state"] == "waiting" and j["kind"] != "analysis"), None)
         items = attention_items(book)
         chapters_done = sum(states[i] == "done" for i in real)
         summary_state = ("generating" if alive else "done" if all_done else "paused" if state == "paused"
@@ -461,7 +461,7 @@ class Workspace:
         except Exception as e:  # keep the tree resumable whatever happened; never log book text
             log.error("narration run failed: %s", type(e).__name__)
             for j in jobs.for_work(self.store, self.owner, work_id):
-                if j["state"] in ("running", "waiting"):
+                if j["state"] in ("running", "waiting") and j["kind"] != "analysis":
                     try:
                         jobs.transition(self.store, self.owner, j["id"], "interrupted")
                     except jobs.JobError:

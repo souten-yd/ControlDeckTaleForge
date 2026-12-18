@@ -1,0 +1,218 @@
+"""Cast of the whole book: per-chunk extraction (K1), name merging across the book (K3, up to 3 rounds),
+disguise records, speaking-style fingerprints (C8). A cast entry is
+{name, aliases, note, style, speaks, members:[{name, aliases}], id?, fingerprint?}; `members` are the names that
+were merged into it (kept so a merge can be undone)."""
+import collections
+import re
+from concurrent.futures import ThreadPoolExecutor
+
+from . import doc as D
+from . import prompts as P
+
+FIRST_PERSON = re.compile(r"(おれ|俺|僕|ぼく|わたくし|わたし|私|あたし|わし|あたくし|ワタシ|ボク|オレ)")
+FP_MIN_LINES, FP_MIN_CONF = 3, 0.9
+NOTE_MAX = 140
+
+
+def cast_note(c: dict) -> str:
+    return ((c.get("note") or "") + (c.get("style") or ""))[:NOTE_MAX]
+
+
+def listing(cast: list) -> str:
+    return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])) or 'なし'}）{cast_note(c)}" for c in cast)
+
+
+def resolve(cast: list, sp: str) -> str | None:
+    for c in cast:
+        if sp == c["name"] or sp in c.get("aliases", []):
+            return c["name"]
+    return None
+
+
+def resolve_loose(cast: list, n: str) -> str | None:
+    """Exact name/alias, else a name/alias of two or more characters contained in (or containing) `n`.
+    A bracketed part ("木下虎吉（コック）") is tried when the whole does not match."""
+    def one(x):
+        x = re.split(r"[（(]", x)[0].strip()
+        r = resolve(cast, x)
+        if r:
+            return r
+        for c in cast:
+            if any(len(y) >= 2 and (y in x or x in y) for y in [c["name"], *c.get("aliases", [])]):
+                return c["name"]
+        return None
+    r = one(n)
+    if r:
+        return r
+    m = re.search(r"[（(]([^）)]+)[）)]", n)
+    return one(m.group(1)) if m else None
+
+
+# ---------------------------------------------------------------- K1: people of each chunk
+def parse_people(txt: str) -> list[dict]:
+    out = []
+    for line in txt.splitlines():
+        c = [x.strip() for x in line.split("\t")]
+        if c[0] == "P" and len(c) >= 3 and c[1]:
+            out.append({"name": c[1], "aliases": [a for a in re.split(r"[／/、]", c[2]) if a and a != "-"],
+                        "desc": c[3] if len(c) > 3 else "", "spoke": (c[4] == "1") if len(c) > 4 else True})
+    return out
+
+
+def k1(call, doc: D.Doc, chunks: list, par: int) -> list[dict]:
+    def one(ch):
+        txt = call("K1", P.K1, D.chunk_task(ch, None) + "\n\n上の本文の人物（P 行）と変装（D 行）を出力せよ。",
+                   max_tokens=1500, label=f"chunk {ch['n']}")
+        return {"n": ch["n"], "P": parse_people(txt), "ids": ch["ids"]}
+    with ThreadPoolExecutor(par) as ex:
+        return list(ex.map(one, chunks))
+
+
+def parse_disguise(txt: str) -> list[dict]:
+    out = []
+    for line in txt.splitlines():
+        c = [x.strip() for x in line.split("\t")]
+        if c[0] == "D" and len(c) >= 3:
+            out.append({"apparent": c[1], "true": c[2], "start": c[3] if len(c) > 3 else "-",
+                        "reveal": c[4] if len(c) > 4 else "-"})
+    return out
+
+
+def disguise_candidates(call, chunks: list, par: int) -> list[tuple[int, dict]]:
+    """K3's per-chunk disguise look (thinking). The `D` lines of K1 are not used: this stage answers them."""
+    def one(ch):
+        txt = call("K3_disguise", P.K3_DISGUISE, D.chunk_task(ch, None) + "\n\n上の本文の変装・なりすましを出力せよ。",
+                   max_tokens=5000, thinking=True, label=f"chunk {ch['n']}")
+        return [(ch["n"], d) for d in parse_disguise(txt)]
+    with ThreadPoolExecutor(par) as ex:
+        return [x for r in ex.map(one, chunks) for x in r]
+
+
+def consolidate_disguise(call, cands: list) -> list[dict]:
+    cand = [(n, d) for n, d in cands if d["apparent"] and d["true"] and d["apparent"] != d["true"]]
+    out = []
+    if cand:
+        lines = "\n".join(f"{n} | {d['apparent']} | {d['true']} | {d['start']} | {d['reveal']}" for n, d in cand)
+        txt = call("K3_disguise_merge", P.K3_DIS_MERGE, lines + "\n\n整理せよ。", max_tokens=800)
+        for line in txt.splitlines():
+            c = [x.strip() for x in line.split("\t")]
+            if len(c) >= 4 and c[0] != "なし":
+                out.append({"apparent": c[0], "true": c[1], "start": c[2], "reveal": c[3]})
+    return out
+
+
+# ---------------------------------------------------------------- K3: one cast for the book
+def merge(call, rows: list, seeds: list | None = None, rounds: int = 3) -> list[dict]:
+    """Pool the people of all chunks, then ask the model to group names of one person (thinking), up to 3 rounds
+    while it still finds groups. `seeds` are people known before (series ledger / a person's earlier edits): they
+    enter the listing as ordinary entries and keep their name and id when a group contains them."""
+    pool = collections.OrderedDict()
+    for r in rows:
+        for p in r["P"]:
+            e = pool.setdefault(p["name"], {"name": p["name"], "aliases": set(), "desc": [], "chunks": [], "spoke": False,
+                                            "members": [{"name": p["name"], "aliases": []}], "seed": None})
+            e["aliases"] |= set(p["aliases"])
+            e["chunks"].append(r["n"])
+            e["spoke"] |= p["spoke"]
+            e["members"][0]["aliases"] = sorted(e["aliases"])
+            if p["desc"] and p["desc"] not in e["desc"] and len(e["desc"]) < 3:
+                e["desc"].append(p["desc"])
+    ents = [e for e in pool.values() if e["spoke"]]
+    for s in seeds or []:
+        hit = next((e for e in ents if e["name"] == s["name"]), None)
+        if hit:
+            hit["seed"] = s
+            hit["aliases"] |= set(s.get("aliases", []))
+        else:
+            ents.append({"name": s["name"], "aliases": set(s.get("aliases", [])), "desc": [s.get("note", "")[:30]] if s.get("note") else [],
+                         "chunks": [], "spoke": True, "members": [], "seed": s})
+    for _ in range(rounds):
+        def line(i, e):
+            return f"[{i}] {e['name']} | {'、'.join(sorted(e['aliases'])[:6]) or '-'} | {' / '.join(e['desc'])} | {','.join(map(str, sorted(set(e['chunks']))[:8])) or '-'}"
+        txt = call("K3_merge", P.K3_MERGE, "\n".join(line(i, e) for i, e in enumerate(ents)) + "\n\n上の一覧を名寄せせよ。",
+                   max_tokens=12000, thinking=True)
+        parent = list(range(len(ents)))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        rep, merged = {}, 0
+        for ln in txt.splitlines():
+            c = ln.split("\t")
+            if len(c) < 2:
+                continue
+            idx = [int(x) for x in re.findall(r"\d+", c[1]) if int(x) < len(ents)]
+            if len(idx) < 2:
+                continue
+            for j in idx[1:]:
+                if find(j) != find(idx[0]):
+                    merged += 1
+                parent[find(j)] = find(idx[0])
+            rep[find(idx[0])] = c[0].strip()
+        groups = collections.defaultdict(list)
+        for i in range(len(ents)):
+            groups[find(i)].append(i)
+        new = []
+        for g, mem in groups.items():
+            names = [ents[i]["name"] for i in mem]
+            seeds_in = [ents[i]["seed"] for i in mem if ents[i]["seed"]]
+            name = (seeds_in[0]["name"] if seeds_in else
+                    rep.get(g) or max(names, key=lambda n: sum(len(ents[i]["chunks"]) for i in mem if ents[i]["name"] == n)))
+            al = set(names)
+            for i in mem:
+                al |= ents[i]["aliases"]
+            al.discard(name)
+            new.append({"name": name, "aliases": al, "desc": sum((ents[i]["desc"] for i in mem), [])[:3],
+                        "chunks": sum((ents[i]["chunks"] for i in mem), []), "spoke": True,
+                        "members": [m for i in mem for m in ents[i]["members"]],
+                        "seed": seeds_in[0] if seeds_in else None})
+        ents = new
+        if merged == 0:
+            break
+    out = []
+    for e in ents:
+        item = {"name": e["name"], "aliases": sorted(e["aliases"]), "note": " / ".join(e["desc"])[:60], "style": "",
+                "speaks": True, "members": [m for m in e["members"] if m["name"] != e["name"]]}
+        if e["seed"]:
+            for k in ("id", "fingerprint", "voice_policy", "ledger"):
+                if e["seed"].get(k):
+                    item[k] = e["seed"][k]
+        out.append(item)
+    return out
+
+
+# ---------------------------------------------------------------- C8: speaking-style fingerprints
+def fingerprint(quotes: list[str], human: list[str] | None = None) -> dict | None:
+    """First person and sentence endings of one person from lines known to be theirs; None when too few lines.
+    Lines a person fixed by hand count as certain and are the preferred example."""
+    human = human or []
+    qs = list(quotes) + list(human)
+    if len(qs) < FP_MIN_LINES:
+        return None
+    fp = collections.Counter(m for q in qs for m in FIRST_PERSON.findall(q)).most_common(2)
+    end = collections.Counter(re.sub(r"[。！？!?…、 　]+$", "", q)[-2:] for q in qs).most_common(3)
+    ex = (human[-1] if human else sorted(qs, key=len)[len(qs) // 2])[:25]
+    return {"first_person": [x for x, _ in fp], "endings": [x for x, _ in end if x], "example": ex, "lines": len(qs)}
+
+
+def style_text(fp: dict | None) -> str:
+    if not fp:
+        return ""
+    return f" 〔口調: 一人称={'/'.join(fp['first_person']) or '-'}、語尾={'/'.join(fp['endings'])}、例「{fp['example']}」〕"
+
+
+def add_fingerprints(cast: list, rows: dict, quote_text: dict, human_lines: dict | None = None) -> int:
+    """`rows`: qid -> {speaker (a cast name), conf}. Sets cast[i]['style'] and ['fingerprint']; returns how many people got one."""
+    mine = collections.defaultdict(list)
+    for qid, r in rows.items():
+        if r["conf"] >= FP_MIN_CONF and qid in quote_text:
+            mine[r["speaker"]].append(quote_text[qid])
+    n = 0
+    for c in cast:
+        fp = fingerprint(mine.get(c["name"], []), (human_lines or {}).get(c["name"]))
+        if fp:
+            c["fingerprint"], c["style"] = fp, style_text(fp)
+            n += 1
+    return n
