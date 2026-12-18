@@ -46,8 +46,9 @@ class AudioPackage(unittest.TestCase):
             ["ffprobe", "-v", "error", "-show_format", "-show_chapters", "-of", "json", str(target)]))
         self.assertEqual(report["format"]["tags"]["title"], "作品 #1")
         for chapter, (start, end, label) in zip(report["chapters"], [(0, .5, "章 #1;="), (.5, 1, "章 2")], strict=True):
-            self.assertAlmostEqual(float(chapter["start_time"]), start)
-            self.assertAlmostEqual(float(chapter["end_time"]), end)
+            # AAC is encoded per chapter: lengths are the measured AAC lengths (a frame is ~21 ms)
+            self.assertAlmostEqual(float(chapter["start_time"]), start, delta=.08)
+            self.assertAlmostEqual(float(chapter["end_time"]), end, delta=.08)
             self.assertEqual(chapter["tags"]["title"], label)
         self.assertAlmostEqual(float(report["format"]["duration"]), 1, delta=.1)
         subprocess.run(["ffmpeg", "-v", "error", "-i", str(target), "-f", "null", "-"], check=True, timeout=10)

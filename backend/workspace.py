@@ -17,7 +17,8 @@ from pathlib import Path
 
 from . import generate, jobs, utterances
 from .config import Settings
-from .delegation import DelegationError, FakeSonicForge
+from .delegation import DelegationError, FakeSonicForge, HostDelegation
+from .host import HostError, HostRuntime
 from .novel_import import MAX_BYTES, ImportError_, import_bytes
 from .store import Store
 
@@ -414,7 +415,9 @@ class Workspace:
     # ------------------------------------------------------------ narration runner
 
     def start(self, work_id: str, scope: str, *, voice_id: str | None = None, batch_size: int | None = None,
-              pause_ms: int | None = None) -> dict:
+              pause_ms: int | None = None, host_auth: str | None = None) -> dict:
+        """`host_auth`: the Authorization value the Host put on this request (short-lived). It is used once,
+        to open the Host Job; the run then holds only that job's own credential (memory only)."""
         if scope not in ("first", "all"):
             raise WorkspaceError("invalid_request")
         self._book(work_id)
@@ -434,11 +437,28 @@ class Workspace:
             if gs is None:
                 raise WorkspaceError("voice_required")
             stop = threading.Event()
-            thread = threading.Thread(target=self._run, args=(work_id, scope, gs, stop), daemon=True,
+            host_job = None if self.fake else self._open_host_job(work_id, host_auth)
+            thread = threading.Thread(target=self._run, args=(work_id, scope, gs, stop, host_job), daemon=True,
                                       name=f"taleforge-narrate-{work_id[:8]}")
             self._runs[work_id] = {"thread": thread, "stop": stop, "scope": scope}
             thread.start()
         return self.detail(work_id)
+
+    def _open_host_job(self, work_id: str, host_auth: str | None):
+        """One Host Job per run (always local_only). None when the Host route is not configured: the run
+        then fails at the first batch with the existing named reason (not_configured)."""
+        if not host_auth or not self.settings.host_url:
+            return None
+        work = self.store.get_work(self.owner, work_id)
+        title = "TaleForge: " + clean_title(work["title"] if work else "")
+        try:
+            return HostRuntime(self.settings.host_url, transport=self._host_transport).open_job(host_auth, title)
+        except DelegationError as e:
+            raise WorkspaceError(e.code, "the Host is not reachable", status=502) from e
+        except HostError as e:
+            raise WorkspaceError("host_job_refused", e.code, status=502 if (e.status or 0) >= 500 else 403) from e
+
+    _host_transport = None  # tests inject an httpx.MockTransport
 
     def stop(self, work_id: str) -> dict:
         run = self._runs.get(work_id)
@@ -451,21 +471,39 @@ class Workspace:
         if run:
             run["thread"].join(timeout)
 
-    def _run(self, work_id: str, scope: str, gs, stop: threading.Event) -> None:
-        delegation = _Paced(self.delegation, self.settings.fake_delay_ms / 1000, stop) if self.fake else self.delegation
+    def _run(self, work_id: str, scope: str, gs, stop: threading.Event, host_job=None) -> None:
+        delegation, fetch_audio, job_id = self.delegation, self.fetch_audio, "fake-host-job"
+        should_stop, progress = stop.is_set, None
+        if self.fake:
+            delegation = _Paced(self.delegation, self.settings.fake_delay_ms / 1000, stop)
+        elif host_job is not None:
+            delegation = HostDelegation(self.settings.host_url, host_job.authorization, transport=self._host_transport)
+            fetch_audio, job_id = host_job.fetch_audio, host_job.id
+            should_stop = lambda: stop.is_set() or host_job.cancel_requested()  # noqa: E731
+            progress = host_job.progress
+        else:
+            job_id = ""
+        status, error, result = "failed", "narration failed", None
         try:
-            generate.run(self.store, self.owner, work_id, delegation, self.fetch_audio, gs, self.root,
-                         "fake-host-job" if self.fake else "",
-                         chapters=first_target(self._plan(work_id)["per"]) if scope == "first" else "all",
-                         should_stop=stop.is_set)
+            r = generate.run(self.store, self.owner, work_id, delegation, fetch_audio, gs, self.root, job_id,
+                             chapters=first_target(self._plan(work_id)["per"]) if scope == "first" else "all",
+                             should_stop=should_stop, progress=progress)
+            ok = all(c["ok"] for c in r["chapters"]) and not r["aborted"]
+            status = "canceled" if r["stopped"] else "succeeded" if ok else "failed"
+            error = (r["aborted"] or "a chapter failed")[:300]
+            result = {"chapters": len(r["chapters"]), "ok": sum(1 for c in r["chapters"] if c["ok"])}
         except Exception as e:  # keep the tree resumable whatever happened; never log book text
             log.error("narration run failed: %s", type(e).__name__)
+            error = type(e).__name__
             for j in jobs.for_work(self.store, self.owner, work_id):
                 if j["state"] in ("running", "waiting") and j["kind"] != "analysis":
                     try:
                         jobs.transition(self.store, self.owner, j["id"], "interrupted")
                     except jobs.JobError:
                         pass
+        finally:
+            if host_job is not None:
+                host_job.finish(status, result=result, error=error)
 
     # ------------------------------------------------------------ results
 
@@ -497,8 +535,7 @@ class Workspace:
             try:
                 generate.export_m4b(self.store, self.owner, work_id, out, clean_title(work["title"]), gs, self.root)
             except ValueError as e:
-                # audio_package is still the prototype (128 MiB / 64 chapters); a long book needs TF1-6.
-                raise WorkspaceError("export_too_large" if "128" in str(e) or "64" in str(e) else "export_failed") from e
+                raise WorkspaceError("export_too_large" if "too large" in str(e) else "export_failed") from e
             except (OSError, RuntimeError, wave.Error, EOFError, subprocess.SubprocessError) as e:
                 raise WorkspaceError("export_failed", status=500) from e
         return out, clean_title(work["title"])

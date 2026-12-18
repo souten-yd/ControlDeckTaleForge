@@ -1,7 +1,6 @@
 """Explicit local packaging of same-format PCM WAV chapters.
 
-Prototype carried over from the audio-package branch; limits and the single-WAV join are
-replaced in TF1-6 (per-chapter AAC, stream-copy concat, no 128 MiB cap)."""
+M4B: per-chapter AAC, stream-copy concat (TF1 host wiring). A single `.wav` output keeps the 128 MiB cap."""
 import argparse
 import json
 import os
@@ -13,8 +12,12 @@ import tempfile
 import wave
 
 MAX_BYTES = 128 * 1024 * 1024
-MAX_CHAPTERS = 64
+MAX_CHAPTERS = 999
+MAX_CHAPTER_BYTES = 2 * 1024 ** 3     # one chapter of source WAV (about 11 h at 24 kHz mono)
+MAX_BOOK_BYTES = 24 * 1024 ** 3       # all source WAV of one book (about 5 days of speech)
+CHAPTER_ENCODE_TIMEOUT = 900
 FFMPEG = "/usr/bin/ffmpeg"
+FFPROBE = "/usr/bin/ffprobe"
 
 
 def metadata(s):
@@ -23,68 +26,128 @@ def metadata(s):
     return "".join("\\" + c if c in "\\=;#" else c for c in s)
 
 
+def _check_wav_stream(source, path_size, max_bytes):
+    with wave.open(source, "rb") as wav:
+        channels, width, rate = wav.getnchannels(), wav.getsampwidth(), wav.getframerate()
+        if channels not in (1, 2) or width != 2 or not 8000 <= rate <= 48000:
+            raise ValueError("expected mono/stereo PCM16, 8–48 kHz")
+        frames = wav.getnframes()
+        if frames < rate // 50 or frames * channels * width > path_size:
+            raise ValueError("sub-20ms or truncated chapter")
+        return (channels, width, rate), frames
+
+
+def _open_regular(path: Path):
+    if not path.is_absolute():
+        raise ValueError("chapter path must be absolute")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    f = os.fdopen(fd, "rb")
+    st = os.fstat(f.fileno())
+    os.set_blocking(fd, True)   # O_NONBLOCK only guards against opening a FIFO; the child reads this fd
+    if not stat.S_ISREG(st.st_mode):
+        f.close()
+        raise ValueError("expected regular WAV files")
+    return f, st.st_size
+
+
+def _ffmpeg(args, *, stdin=None, cwd: Path, timeout: int):
+    subprocess.run([FFMPEG, "-nostdin" if stdin is None else "-y", "-v", "error", *args], timeout=timeout,
+                   check=True, cwd=cwd, stdin=stdin, env={"PATH": "/usr/bin", "LC_ALL": "C", "HOME": str(cwd)},
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _duration_ms(path: Path, cwd: Path) -> int:
+    out = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                         timeout=60, check=True, cwd=cwd, capture_output=True,
+                         env={"PATH": "/usr/bin", "LC_ALL": "C", "HOME": str(cwd)}).stdout.decode().strip()
+    ms = round(float(out) * 1000)
+    if ms <= 0:
+        raise ValueError("encoded chapter has no length")
+    return ms
+
+
 def package(output, title, chapters):
+    """`.wav`: the chapters joined as one PCM WAV (small books; at most 128 MiB).
+    `.m4b`: every chapter is encoded to AAC on its own (bounded memory and time per chapter), the AAC
+    files are joined by stream copy, and the chapter marks come from the measured AAC lengths. No total
+    size cap beyond MAX_BOOK_BYTES of source audio."""
     if not output.is_absolute() or output.suffix not in (".wav", ".m4b"):
         raise ValueError("output must be an absolute .wav or .m4b path")
-    if not 1 <= len(chapters) <= MAX_CHAPTERS:
-        raise ValueError("expected 1–64 chapters")
+    limit = MAX_CHAPTERS if output.suffix == ".m4b" else 64
+    if not 1 <= len(chapters) <= limit:
+        raise ValueError(f"expected 1–{limit} chapters")
     title = metadata(title)
-    total = 0
-    position = 0
-    fmt = None
-    tags = [";FFMETADATA1", f"title={title}"]
     with tempfile.TemporaryDirectory(prefix=".tf-audio-", dir=output.parent) as work:
         folder = Path(work)
-        joined = folder / "input.wav"
-        with wave.open(str(joined), "wb") as out:
-            for label, path in chapters:
-                label = metadata(label)
-                path = Path(path)
-                if not path.is_absolute():
-                    raise ValueError("chapter path must be absolute")
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, "rb") as source:
-                    st = os.fstat(source.fileno())
-                    total += st.st_size
-                    if not stat.S_ISREG(st.st_mode) or total > MAX_BYTES:
-                        raise ValueError("expected regular WAV files totaling at most 128 MiB")
-                    with wave.open(source, "rb") as wav:
-                        params = (wav.getnchannels(), wav.getsampwidth(), wav.getframerate())
-                        channels, width, rate = params
-                        if channels not in (1, 2) or width != 2 or not 8000 <= rate <= 48000:
-                            raise ValueError("expected mono/stereo PCM16, 8–48 kHz")
-                        if fmt is None:
-                            fmt = params
-                            out.setparams((*fmt, 0, "NONE", "not compressed"))
-                        if fmt != params:
-                            raise ValueError("chapter PCM formats differ")
-                        frames = wav.getnframes()
-                        if frames < rate // 50 or frames * channels * width > st.st_size:
-                            raise ValueError("sub-20ms or truncated chapter")
-                        remaining = frames
-                        while remaining:
-                            n = min(remaining, 8192)
-                            chunk = wav.readframes(n)
-                            if len(chunk) != n * channels * width:
-                                raise ValueError("truncated chapter")
-                            out.writeframesraw(chunk)
-                            remaining -= n
-                        tags.extend(("[CHAPTER]", f"TIMEBASE=1/{rate}", f"START={position}",
-                                     f"END={position + frames}", f"title={label}"))
-                        position += frames
-        result = joined
-        if output.suffix == ".m4b":
-            tags_path = folder / "chapters.ffmeta"
-            tags_path.write_text("\n".join(tags) + "\n", encoding="utf-8")
-            result = folder / "book.m4b"
-            subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-protocol_whitelist", "file",
-                            "-f", "wav", "-i", str(joined), "-protocol_whitelist", "file",
-                            "-f", "ffmetadata", "-i", str(tags_path), "-map", "0:a:0",
-                            "-map_metadata", "1", "-map_chapters", "1", "-c:a", "aac",
-                            "-b:a", "96k", "-f", "mp4", str(result)], timeout=180, check=True, cwd=folder,
-                           env={"PATH": "/usr/bin", "LC_ALL": "C", "HOME": str(folder)},
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if output.suffix == ".wav":
+            result = _join_wav(folder, chapters)
+        else:
+            result = _encode_and_join(folder, title, chapters)
         os.link(result, output, follow_symlinks=False)
+
+
+def _join_wav(folder: Path, chapters) -> Path:
+    total, fmt = 0, None
+    joined = folder / "input.wav"
+    with wave.open(str(joined), "wb") as out:
+        for _label, path in chapters:
+            source, size = _open_regular(Path(path))
+            with source:
+                total += size
+                if total > MAX_BYTES:
+                    raise ValueError("expected regular WAV files totaling at most 128 MiB")
+                params, frames = _check_wav_stream(source, size, MAX_BYTES)
+                if fmt is None:
+                    fmt = params
+                    out.setparams((*fmt, 0, "NONE", "not compressed"))
+                if fmt != params:
+                    raise ValueError("chapter PCM formats differ")
+                source.seek(0)
+                with wave.open(source, "rb") as wav:
+                    remaining = frames
+                    while remaining:
+                        chunk = wav.readframes(min(remaining, 8192))
+                        if not chunk:
+                            raise ValueError("truncated chapter")
+                        out.writeframesraw(chunk)
+                        remaining -= len(chunk) // (fmt[0] * fmt[1])
+    return joined
+
+
+def _encode_and_join(folder: Path, title: str, chapters) -> Path:
+    fmt, total, parts = None, 0, []
+    for i, (label, path) in enumerate(chapters):
+        label = metadata(label)
+        source, size = _open_regular(Path(path))
+        with source:
+            total += size
+            if size > MAX_CHAPTER_BYTES or total > MAX_BOOK_BYTES:
+                raise ValueError("chapter audio is too large")
+            params, _frames = _check_wav_stream(source, size, MAX_CHAPTER_BYTES)
+            if fmt is None:
+                fmt = params
+            if fmt != params:
+                raise ValueError("chapter PCM formats differ")
+            source.seek(0)
+            os.lseek(source.fileno(), 0, os.SEEK_SET)   # the child reads the descriptor, not Python's buffer
+            aac = folder / f"c{i:04d}.m4a"
+            _ffmpeg(["-f", "wav", "-i", "pipe:0", "-map", "0:a:0", "-map_metadata", "-1", "-c:a", "aac",
+                     "-b:a", "96k", "-f", "mp4", str(aac)], stdin=source, cwd=folder, timeout=CHAPTER_ENCODE_TIMEOUT)
+        parts.append((label, aac, _duration_ms(aac, folder)))
+    listing = folder / "chapters.txt"
+    listing.write_text("".join(f"file '{p.name}'\n" for _l, p, _d in parts), encoding="utf-8")
+    tags, position = [";FFMETADATA1", f"title={title}"], 0
+    for label, _p, ms in parts:
+        tags.extend(("[CHAPTER]", "TIMEBASE=1/1000", f"START={position}", f"END={position + ms}", f"title={label}"))
+        position += ms
+    tags_path = folder / "chapters.ffmeta"
+    tags_path.write_text("\n".join(tags) + "\n", encoding="utf-8")
+    result = folder / "book.m4b"
+    _ffmpeg(["-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-i", str(listing),
+             "-protocol_whitelist", "file", "-f", "ffmetadata", "-i", str(tags_path), "-map", "0:a:0",
+             "-map_metadata", "1", "-map_chapters", "1", "-c", "copy", "-f", "mp4", str(result)],
+            cwd=folder, timeout=600)
+    return result
 
 
 def main():
