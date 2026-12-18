@@ -1,0 +1,622 @@
+"""What the API does with speaker analysis: start / stop / resume a run, read lines and the cast, fix a line, merge and
+split people (reversible), choose a voice policy, keep a series ledger.
+
+Rules this file keeps:
+- A person's decision (human=1) is never replaced by analysis; re-analysis uses it as context.
+- Fixing one line changes that line (all pieces of its quote) only. Lines around it become "needs attention" candidates;
+  they are never changed by themselves.
+- Merging / splitting people only moves a pointer (`merged_into`); every change reports how many lines would be read by a
+  different voice, and the time if a rate has been measured.
+"""
+import hashlib
+import logging
+import threading
+import uuid
+
+from .. import jobs, utterances as utt
+from ..store import Store
+from . import cast as C, doc as D, pipeline, repo as R, voice
+from .ai import AI, AIError
+from .llm import Caller, Stopped
+
+log = logging.getLogger("taleforge.speakers")
+SPECIAL = ("_unknown", "_multi", "_none")
+NEIGHBOURS = 3
+# Seconds per quote measured in the 2026-12-18 evaluation (Qwen4-35B-A3B, GPU): used only until this installation has its
+# own measurements. Stages not listed have no number: the estimate says so instead of guessing.
+EVAL_SEC_PER_QUOTE = {"disguise": 2.2, "tracking": 5.3}
+
+
+class SpeakerError(Exception):
+    def __init__(self, code: str, message: str = "", status: int = 422):
+        super().__init__(message or code)
+        self.code, self.message, self.status = code, message, status
+
+
+class SpeakerService:
+    def __init__(self, store: Store, owner: str, ai: AI, *, rate_fn=None, backoff: float = 3.0):
+        self.store, self.owner, self.ai = store, owner, ai
+        self.repo = R.Repo(store, owner)
+        self.rate_fn = rate_fn or (lambda work_id: None)   # seconds per utterance when narration has been measured
+        self.backoff = backoff
+        self._runs: dict[str, dict] = {}
+        self._lock = threading.Lock()
+        self._docs: dict[str, tuple] = {}
+
+    # ------------------------------------------------------------ book / doc
+    def _work(self, work_id):
+        if self.store.get_work(self.owner, work_id) is None:
+            raise SpeakerError("not_found", status=404)
+
+    def _doc(self, work_id) -> tuple[list, D.Doc]:
+        self._work(work_id)
+        book = self.store.get_book(self.owner, work_id)
+        if book is None:
+            raise SpeakerError("not_found", status=404)
+        key = (len(book["text"]), len(book.get("ruby") or []), tuple(c["start"] for c in book["chapters"]))
+        hit = self._docs.get(work_id)
+        if hit and hit[0] == key:
+            return hit[1], hit[2]
+        utts = utt.split_book(book)
+        doc = D.build(book, utts)
+        self._docs[work_id] = (key, utts, doc)
+        return utts, doc
+
+    @staticmethod
+    def _rev(utts, doc) -> str:
+        return utt.digest([u for u in utts if u["id"] in doc.by_utt])
+
+    # ------------------------------------------------------------ running
+    def alive(self, work_id) -> bool:
+        r = self._runs.get(work_id)
+        return bool(r and r["thread"].is_alive())
+
+    def start(self, work_id: str, config: dict | None = None, fresh: bool = False) -> dict:
+        utts, doc = self._doc(work_id)
+        with self._lock:
+            if self.alive(work_id):
+                return self.status(work_id)
+            rev = self._rev(utts, doc)
+            runs = self.repo.runs_of(work_id)
+            run = None
+            if runs and not fresh and runs[0]["input_rev"] == rev:
+                job = jobs.get(self.store, self.owner, runs[0]["job_id"])
+                if job and job["state"] == "succeeded":
+                    return self.status(work_id)          # already analysed: only `fresh` runs it again
+                if job and job["state"] in ("interrupted", "failed"):
+                    run = runs[0]
+                    jobs.transition(self.store, self.owner, job["id"], "queued")
+            if run is None:
+                cfg = pipeline.Config.from_dict(config)
+                job = jobs.create(self.store, self.owner, work_id, "analysis", f"analysis:{work_id}:{uuid.uuid4().hex}",
+                                  rev, total=len(pipeline.STAGES))
+                run = self.repo.create_run(work_id, job["id"], cfg.__dict__, rev)
+            jobs.transition(self.store, self.owner, run["job_id"], "running")
+            stop = threading.Event()
+            t = threading.Thread(target=self._run, args=(work_id, run, stop), daemon=True, name=f"speakers-{work_id[:6]}")
+            self._runs[work_id] = {"thread": t, "stop": stop}
+            t.start()
+        return self.status(work_id)
+
+    def stop(self, work_id: str) -> dict:
+        self._work(work_id)
+        r = self._runs.get(work_id)
+        if r:
+            r["stop"].set()
+        return self.status(work_id)
+
+    def wait(self, work_id: str, timeout: float = 60.0):
+        r = self._runs.get(work_id)
+        if r:
+            r["thread"].join(timeout)
+
+    def _run(self, work_id, run, stop):
+        job_id = run["job_id"]
+        call = Caller(self.repo, self.ai, self.owner, work_id, run["id"], stop=stop, backoff=self.backoff)
+
+        def progress(stage):
+            call.stage = stage
+            self.repo.update_run(run["id"], stage=stage)
+        try:
+            utts, doc = self._doc(work_id)
+            cfg = pipeline.Config.from_dict(run["config"])
+            seeds, fixed, human_lines = self._seeds(work_id, doc)
+            result = pipeline.analyze(call, doc, cfg, seeds, fixed, progress, human_lines)
+            self._persist(work_id, run, doc, cfg, result)
+            jobs.transition(self.store, self.owner, job_id, "succeeded", done=len(pipeline.STAGES))
+            self._sync_ledger(work_id)
+        except Stopped:
+            jobs.transition(self.store, self.owner, job_id, "interrupted")
+        except AIError as e:
+            jobs.transition(self.store, self.owner, job_id, "failed", error=f"{e.code}: {str(e)[:120]}")
+        except Exception as e:   # the run stays resumable; never log book text
+            log.error("speaker analysis failed: %s", type(e).__name__)
+            try:
+                jobs.transition(self.store, self.owner, job_id, "failed", error=f"internal_error: {type(e).__name__}")
+            except jobs.JobError:
+                pass
+
+    # ------------------------------------------------------------ seeds / persistence
+    def _canon(self, chars: dict, cid):
+        return voice.resolve_id(chars, cid)
+
+    def _seeds(self, work_id, doc):
+        """People known before the run: what a person made or edited, what they decided, and the series ledger."""
+        chars = {c["id"]: c for c in self.repo.characters(work_id)}
+        labels = self.repo.labels(work_id)
+        used = set()
+        for lb in labels:
+            if lb["human"]:
+                used |= {self._canon(chars, lb["speaker"]), self._canon(chars, lb.get("persona"))}
+        seeds, names = [], {}
+        for c in chars.values():
+            if c.get("merged_into") or (c["origin"] == "auto" and c["id"] not in used):
+                continue
+            s = {"id": c["id"], "name": c["name"], "aliases": list(c["aliases"]), "note": c["note"], "speaks": True,
+                 "members": [], "fingerprint": c["fingerprint"], "voice_policy": c["voice_policy"]}
+            seeds.append(s)
+            names[c["id"]] = c["name"]
+        sid = self.repo.series_of(work_id)
+        have = {s["name"] for s in seeds} | {a for s in seeds for a in s["aliases"]}
+        for e in (self.repo.ledger(sid) if sid else []):
+            if e["name"] not in have:
+                seeds.append({"name": e["name"], "aliases": e["aliases"], "note": e["note"], "speaks": True, "members": [],
+                              "fingerprint": e["fingerprint"], "voice_policy": e["voice_policy"], "ledger": True})
+        fixed, human_lines = {}, {}
+        for lb in labels:
+            q = doc.by_utt.get(lb["utt_id"])
+            nm = names.get(self._canon(chars, lb["speaker"])) if lb["human"] and q else None
+            if nm:
+                fixed[q.qid] = nm
+                if q.text not in human_lines.setdefault(nm, []):
+                    human_lines[nm].append(q.text)
+        return seeds, fixed, human_lines
+
+    def _persist(self, work_id, run, doc, cfg, result):
+        old = self.repo.characters(work_id)
+        labels_old = self.repo.labels(work_id)
+        by_id = {c["id"]: c for c in old}
+        keep = set()
+        for lb in labels_old:
+            if lb["human"]:
+                for cid in (lb["speaker"], lb.get("persona")):
+                    while cid in by_id and cid not in keep:
+                        keep.add(cid)
+                        cid = by_id[cid].get("merged_into")
+        keep |= {c["id"] for c in old if c["origin"] != "auto"}
+        keep |= {c["id"] for c in old if c.get("merged_into") in keep}
+        self.repo.delete_characters(work_id, [c["id"] for c in old if c["id"] not in keep])
+        n = max([int(c["id"][1:]) for c in old if c["id"][1:].isdigit()] + [0])
+        rows, ids, taken = [], {}, {c["name"] for c in old if c["id"] in keep}
+        for c in result["cast"]:
+            if c.get("id"):
+                cid, origin = c["id"], by_id[c["id"]]["origin"]
+            else:
+                n += 1
+                cid, origin = f"c{n:03d}", "ledger" if c.get("ledger") else "auto"
+            ids[c["name"]] = cid
+            rows.append({"id": cid, "name": c["name"], "aliases": c.get("aliases", []), "note": c.get("note", ""),
+                         "fingerprint": c.get("fingerprint"), "voice_policy": c.get("voice_policy", "identity"),
+                         "origin": origin, "merged_into": None})
+            taken.add(c["name"])
+        for c in result["cast"]:
+            for m in c.get("members", []):
+                if m["name"] in taken:
+                    continue
+                n += 1
+                taken.add(m["name"])
+                rows.append({"id": f"c{n:03d}", "name": m["name"], "aliases": m.get("aliases", []), "note": "", "origin": "auto",
+                             "merged_into": ids[c["name"]]})
+        self.repo.save_characters(work_id, rows)
+        out = []
+        for q in doc.quotes:
+            r = result["rows"].get(q.qid)
+            if r is None:
+                continue
+            sp = r["speaker"]
+            speaker = pipeline.SPECIAL_IDS.get(sp) or ids.get(sp) or ids.get(C.resolve(result["cast"], sp) or "")
+            if not speaker:
+                speaker, r = "_unknown", dict(r, conf=0.0)
+            persona = ids.get(r["persona"]) if r.get("persona") else None
+            rq = doc.by_qid.get(r.get("reveal_qid") or "")
+            attention = "unknown" if speaker == "_unknown" else ("low_confidence" if r["conf"] < cfg.attention_threshold else None)
+            for uid in q.utt_ids:
+                out.append({"utt_id": uid, "qid": q.qid, "idx": q.idx, "speaker": speaker, "surface": r.get("surface", ""),
+                            "persona": persona if persona != speaker else None,
+                            "reveal_utt": rq.utt_ids[0] if rq and persona else None, "conf": r["conf"],
+                            "source": r.get("reason", ""), "evidence": result["evidence"].get(q.qid, []),
+                            "attention": attention, "run_id": run["id"]})
+        self.repo.clear_auto_labels(work_id)
+        self.repo.save_labels(work_id, out)
+        stats = self.repo.call_stats(run["id"])
+        self.repo.update_run(run["id"], summary={**result["stats"], "attention": sum(1 for x in out if x["attention"]) ,
+                                                 "lines": len(out), "calls": stats["calls"], "sec": stats["sec"],
+                                                 "provenance": self.repo.provenance_sample(run["id"])})
+
+    # ------------------------------------------------------------ status / estimate
+    def status(self, work_id: str) -> dict:
+        utts, doc = self._doc(work_id)
+        runs = self.repo.runs_of(work_id)
+        if not runs:
+            return {"work_id": work_id, "state": "none", "estimate_available": True}
+        run = runs[0]
+        job = jobs.get(self.store, self.owner, run["job_id"])
+        state = job["state"]
+        if state == "running" and not self.alive(work_id):
+            state = "interrupted"
+        stats = self.repo.call_stats(run["id"])
+        idx = pipeline.STAGES.index(run["stage"]) if run["stage"] in pipeline.STAGES else -1
+        return {"work_id": work_id, "run_id": run["id"], "state": state, "stage": run["stage"], "stage_index": idx,
+                "stages": list(pipeline.STAGES), "calls": stats["calls"], "seconds": stats["sec"], "per_stage": stats["stages"],
+                "error": job.get("error"), "can_resume": state in ("interrupted", "failed"),
+                "stale": run["input_rev"] != self._rev(utts, doc), "config": run["config"], "summary": run["summary"],
+                "provenance": self.repo.provenance_sample(run["id"])}
+
+    def estimate(self, work_id: str, config: dict | None = None) -> dict:
+        """Calls and time per stage before starting. Seconds come from this installation's own measured calls; until
+        there are any, only the stages measured in the 2026-12-18 evaluation get a number (marked as such)."""
+        _utts, doc = self._doc(work_id)
+        cfg = pipeline.Config.from_dict(config)
+        n, k = len(doc.quotes), len(D.chunks(doc))
+        w = len(doc.marked) // D.CHUNK_SIZE + 1
+        runs = len(D.find_runs(doc, 3))
+        att = k + int(0.12 * n) + 1
+        plan = {
+            "cast": ("K1,K3", k + k + 4), "attribution": ("C5_", att * cfg.rounds),
+            "style": ("C8_C5", att * cfg.rounds), "disguise": ("D_", 3 * w + 2 + n // 10 + 1),
+            "tracking": ("T_", 2 * runs + int(0.3 * n)) if cfg.tracking else ("T_", 0),
+        }
+        out, total, unknown = [], 0.0, False
+        for stage, (prefix, calls) in plan.items():
+            per = None
+            for pf in prefix.split(","):
+                per = per or self.repo.mean_call_seconds(pf)
+            basis = "measured" if per else None
+            sec = per * calls if per else None
+            if sec is None and stage in EVAL_SEC_PER_QUOTE and calls:
+                sec, basis = EVAL_SEC_PER_QUOTE[stage] * n, "evaluation_2026-12-18"
+            if sec is None and calls:
+                unknown = True
+            total += sec or 0
+            out.append({"stage": stage, "calls": calls, "seconds": None if sec is None else round(sec), "basis": basis})
+        return {"quotes": n, "chunks": k, "tracking": cfg.tracking, "stages": out,
+                "calls": sum(s["calls"] for s in out), "seconds": None if unknown else round(total),
+                "note": "calls are an upper bound; seconds are shown only where a measurement exists"}
+
+    # ------------------------------------------------------------ reading
+    def _state(self, work_id):
+        utts, doc = self._doc(work_id)
+        chars = {c["id"]: c for c in self.repo.characters(work_id)}
+        labels = self.repo.labels(work_id)
+        order = {u["id"]: i for i, u in enumerate(utts)}
+        return utts, doc, chars, labels, order
+
+    @staticmethod
+    def _ref(chars, cid):
+        if cid in SPECIAL:
+            return {"id": cid, "name": {"_unknown": "不明", "_multi": "大勢", "_none": "台詞でない"}[cid]}
+        c = chars.get(voice.resolve_id(chars, cid)) if cid else None
+        return {"id": c["id"], "name": c["name"]} if c else None
+
+    def _line(self, u, lb, chars, order):
+        return {"utt_id": u["id"], "qid": lb["qid"], "idx": lb["idx"], "chapter": u["chapter"], "text": u["text"],
+                "speaker": self._ref(chars, lb["speaker"]), "persona": self._ref(chars, lb.get("persona")),
+                "reveal_utt": lb.get("reveal_utt"), "confidence": lb["conf"], "source": lb["source"], "human": lb["human"],
+                "needs_attention": lb["attention"], "suspect_from": lb.get("suspect_from"), "evidence": lb["evidence"],
+                "voice_subject": voice.subject(lb, chars, order)}
+
+    def lines(self, work_id, *, chapter=None, attention=None, speaker=None, human=None, offset=0, limit=200) -> dict:
+        utts, doc, chars, labels, order = self._state(work_id)
+        by = {u["id"]: u for u in utts}
+        out = []
+        for lb in labels:
+            u = by.get(lb["utt_id"])
+            if u is None:
+                continue
+            if chapter is not None and u["chapter"] != chapter:
+                continue
+            if attention is not None and bool(lb["attention"]) != attention:
+                continue
+            if human is not None and lb["human"] != human:
+                continue
+            if speaker and voice.resolve_id(chars, lb["speaker"]) != speaker:
+                continue
+            out.append((lb, u))
+        total = len(out)
+        page = out[max(0, offset):max(0, offset) + max(1, min(limit, 1000))]
+        return {"total": total, "offset": offset, "lines": [self._line(u, lb, chars, order) for lb, u in page]}
+
+    def attention(self, work_id, limit=200) -> dict:
+        """Lines that need a person, lowest confidence first (unknown first of all)."""
+        utts, doc, chars, labels, order = self._state(work_id)
+        by = {u["id"]: u for u in utts}
+        rows = [lb for lb in labels if lb["attention"] and not lb["human"] and lb["utt_id"] in by]
+        rows.sort(key=lambda lb: (lb["speaker"] != "_unknown", lb["conf"], lb["idx"]))
+        return {"total": len(rows), "lines": [self._line(by[lb["utt_id"]], lb, chars, order) for lb in rows[:max(1, min(limit, 1000))]]}
+
+    def characters(self, work_id, include_merged=False) -> dict:
+        utts, doc, chars, labels, order = self._state(work_id)
+        count, human, attn, personas = {}, {}, {}, {}
+        for lb in labels:
+            cid = voice.resolve_id(chars, lb["speaker"])
+            count[cid] = count.get(cid, 0) + 1
+            human[cid] = human.get(cid, 0) + (1 if lb["human"] else 0)
+            attn[cid] = attn.get(cid, 0) + (1 if lb["attention"] else 0)
+            if lb.get("persona"):
+                personas.setdefault(cid, set()).add(voice.resolve_id(chars, lb["persona"]))
+        out = []
+        for c in chars.values():
+            if c.get("merged_into") and not include_merged:
+                continue
+            kids = [k for k in chars.values() if k.get("merged_into") == c["id"]]
+            out.append({"id": c["id"], "name": c["name"], "aliases": c["aliases"], "note": c["note"], "origin": c["origin"],
+                        "merged_into": c.get("merged_into"), "voice_policy": c["voice_policy"], "fingerprint": c["fingerprint"],
+                        "merged": [{"id": k["id"], "name": k["name"]} for k in kids], "lines": count.get(c["id"], 0),
+                        "human_lines": human.get(c["id"], 0), "attention_lines": attn.get(c["id"], 0),
+                        "personas": [self._ref(chars, p) for p in sorted(personas.get(c["id"], ()))]})
+        return {"characters": out, "voice_policies": list(voice.POLICIES)}
+
+    # ------------------------------------------------------------ what a change costs
+    def _impact(self, work_id, before, after_chars, labels_after=None):
+        """Utterances whose reading voice would differ: before/after = {utt_id: subject}."""
+        utts = {u["id"]: u for u in self._doc(work_id)[0]}
+        changed = [i for i in after_chars if before.get(i) != after_chars[i]]
+        chars = sum(len(utts[i]["speak"]) for i in changed if i in utts)
+        rate = self.rate_fn(work_id)
+        return {"lines": len(changed), "chars": chars, "seconds": round(len(changed) * rate) if rate else None,
+                "seconds_basis": "measured per utterance" if rate else None, "utt_ids": changed[:200]}
+
+    def _subjects(self, labels, chars, order):
+        return {lb["utt_id"]: voice.subject(lb, chars, order) for lb in labels}
+
+    # ------------------------------------------------------------ people: edit, merge, split, policy
+    def create_character(self, work_id, name, aliases=(), note="") -> dict:
+        self._work(work_id)
+        chars = self.repo.characters(work_id)
+        n = max([int(c["id"][1:]) for c in chars if c["id"][1:].isdigit()] + [0]) + 1
+        row = {"id": f"c{n:03d}", "name": name, "aliases": list(aliases), "note": note, "origin": "human"}
+        self.repo.save_characters(work_id, [row])
+        return self.repo.character(work_id, row["id"])
+
+    def update_character(self, work_id, cid, *, name=None, aliases=None, note=None) -> dict:
+        c = self._char(work_id, cid)
+        if name is not None:
+            c["name"] = name
+        if aliases is not None:
+            c["aliases"] = list(aliases)
+        if note is not None:
+            c["note"] = note
+        c["origin"] = "human"            # edited by a person: re-analysis keeps it
+        self.repo.save_characters(work_id, [c])
+        return c
+
+    def _char(self, work_id, cid):
+        c = self.repo.character(work_id, cid)
+        if c is None:
+            raise SpeakerError("unknown_character", status=404)
+        return c
+
+    def merge(self, work_id, into, frm, *, dry_run=False) -> dict:
+        utts, doc, chars, labels, order = self._state(work_id)
+        if into not in chars or frm not in chars:
+            raise SpeakerError("unknown_character", status=404)
+        if voice.resolve_id(chars, into) == voice.resolve_id(chars, frm) or frm == into:
+            raise SpeakerError("already_same", "they are already one person")
+        into = voice.resolve_id(chars, into)
+        before = self._subjects(labels, chars, order)
+        after_chars = {k: dict(v) for k, v in chars.items()}
+        after_chars[frm]["merged_into"] = into
+        after = self._subjects(labels, after_chars, order)
+        impact = self._impact(work_id, before, after)
+        if not dry_run:
+            c = dict(chars[frm], merged_into=into)
+            self.repo.save_characters(work_id, [c])
+            self._refresh_fingerprints(work_id)
+        return {**impact, "applied": not dry_run}
+
+    def split(self, work_id, cid, *, dry_run=False) -> dict:
+        """Undo a merge. Lines of the person it was merged into move back when the name the model wrote is this person's."""
+        utts, doc, chars, labels, order = self._state(work_id)
+        c = chars.get(cid)
+        if c is None:
+            raise SpeakerError("unknown_character", status=404)
+        if not c.get("merged_into"):
+            raise SpeakerError("not_merged", "this person is not merged into another")
+        parent = c["merged_into"]
+        names = {c["name"], *c["aliases"]}
+        moved = [lb for lb in labels if not lb["human"] and lb["speaker"] == parent and lb["surface"] in names]
+        before = self._subjects(labels, chars, order)
+        chars2 = {k: dict(v) for k, v in chars.items()}
+        chars2[cid]["merged_into"] = None
+        labels2 = [dict(lb, speaker=cid) if lb in moved else lb for lb in labels]
+        after = self._subjects(labels2, chars2, order)
+        impact = self._impact(work_id, before, after)
+        if not dry_run:
+            self.repo.save_characters(work_id, [dict(c, merged_into=None)])
+            for lb in moved:
+                self.repo.patch_labels(work_id, [lb["utt_id"]], speaker=cid)
+            self._refresh_fingerprints(work_id)
+        return {**impact, "applied": not dry_run}
+
+    def set_voice_policy(self, work_id, cid, policy, *, dry_run=False) -> dict:
+        if policy not in voice.POLICIES:
+            raise SpeakerError("invalid_policy")
+        utts, doc, chars, labels, order = self._state(work_id)
+        if cid not in chars:
+            raise SpeakerError("unknown_character", status=404)
+        before = self._subjects(labels, chars, order)
+        chars2 = {k: dict(v) for k, v in chars.items()}
+        chars2[cid]["voice_policy"] = policy
+        impact = self._impact(work_id, before, self._subjects(labels, chars2, order))
+        if not dry_run:
+            self.repo.save_characters(work_id, [dict(chars[cid], voice_policy=policy)])
+        return {**impact, "applied": not dry_run}
+
+    def voice_plan(self, work_id) -> dict:
+        """Utterances per voice subject (what the casting step will need voices for)."""
+        utts, doc, chars, labels, order = self._state(work_id)
+        subjects = {}
+        for lb in labels:
+            s = voice.subject(lb, chars, order)
+            subjects[s] = subjects.get(s, 0) + 1
+        return {"subjects": [{"id": s, "name": (chars[s]["name"] if s in chars else s), "lines": n} for s, n in
+                             sorted(subjects.items(), key=lambda kv: -kv[1])]}
+
+    # ------------------------------------------------------------ fixing one line
+    def correct(self, work_id, utt_id, *, speaker, persona="__keep__") -> dict:
+        """A person decides who speaks the quote that holds `utt_id` (all its pieces). `speaker`: a character id or
+        _unknown/_multi/_none. `persona`: the appearance (a character id), None for none, omitted to keep."""
+        utts, doc, chars, labels, order = self._state(work_id)
+        q = doc.by_utt.get(utt_id)
+        if q is None:
+            raise SpeakerError("not_a_line", "this utterance is narration", status=404)
+        if speaker not in SPECIAL and speaker not in chars:
+            raise SpeakerError("unknown_character", status=404)
+        if persona not in (None, "__keep__") and persona not in chars:
+            raise SpeakerError("unknown_character", status=404)
+        speaker = speaker if speaker in SPECIAL else voice.resolve_id(chars, speaker)
+        if persona not in (None, "__keep__"):
+            persona = voice.resolve_id(chars, persona)
+        mine = {lb["utt_id"]: lb for lb in labels if lb["qid"] == q.qid}
+        before = self._subjects(labels, chars, order)
+        old = next(iter(mine.values()), None)
+        new_persona = (old.get("persona") if old else None) if persona == "__keep__" else persona
+        if new_persona == speaker:
+            new_persona = None
+        rows = []
+        for uid in q.utt_ids:
+            cur = mine.get(uid)
+            auto_sp = cur["auto_speaker"] if cur and cur["human"] else (cur["speaker"] if cur else None)
+            auto_pe = cur["auto_persona"] if cur and cur["human"] else (cur.get("persona") if cur else None)
+            rows.append({"utt_id": uid, "qid": q.qid, "idx": q.idx, "speaker": speaker, "surface": "", "persona": new_persona,
+                         "reveal_utt": cur.get("reveal_utt") if cur and new_persona else None, "conf": 1.0, "source": "human",
+                         "evidence": [], "attention": None, "suspect_from": None, "human": True,
+                         "auto_speaker": auto_sp, "auto_persona": auto_pe, "run_id": cur["run_id"] if cur else None})
+        self.repo.save_labels(work_id, rows)
+        self.repo.add_correction(work_id, q.utt_ids[0], old["speaker"] if old else None, speaker,
+                                 old.get("persona") if old else None, new_persona, q.text)
+        labels2 = self.repo.labels(work_id)
+        after = self._subjects(labels2, chars, order)
+        impact = self._impact(work_id, before, {i: after[i] for i in q.utt_ids if i in after})
+        suspects = self._mark_suspects(work_id, doc, chars, labels2, q, {old["speaker"] if old else None, speaker}, utt_id)
+        self._refresh_fingerprints(work_id)
+        line = next(lb for lb in self.repo.labels(work_id) if lb["utt_id"] == utt_id)
+        by = {u["id"]: u for u in utts}
+        return {"line": self._line(by[utt_id], line, chars, order), "rebuild": impact, "suspects": suspects}
+
+    def _mark_suspects(self, work_id, doc, chars, labels, q, speakers, utt_id) -> list:
+        """Neighbours (the same exchange, or +-3 quotes) that an analysis gave to one of the two people involved become
+        candidates for attention. Nothing about them is changed except the mark."""
+        eff = {voice.resolve_id(chars, s) for s in speakers if s}
+        runs = {x.qid for r in D.find_runs(doc, 2) if q.qid in {m.qid for m in r} for x in r}
+        near = {x.qid for x in doc.quotes if abs(x.idx - q.idx) <= NEIGHBOURS} | runs
+        near.discard(q.qid)
+        picked = [lb for lb in labels if lb["qid"] in near and not lb["human"] and voice.resolve_id(chars, lb["speaker"]) in eff]
+        self.repo.patch_labels(work_id, [lb["utt_id"] for lb in picked], suspect_from=utt_id)
+        for lb in picked:
+            if not lb["attention"]:
+                self.repo.patch_labels(work_id, [lb["utt_id"]], attention="neighbor_of_correction")
+        return [lb["utt_id"] for lb in picked]
+
+    def revert(self, work_id, utt_id) -> dict:
+        """Give the line back to the analysis (what it said before a person changed it)."""
+        utts, doc, chars, labels, order = self._state(work_id)
+        q = doc.by_utt.get(utt_id)
+        mine = [lb for lb in labels if q and lb["qid"] == q.qid]
+        if not mine or not mine[0]["human"]:
+            raise SpeakerError("not_corrected", "this line was not fixed by a person", status=409)
+        before = self._subjects(labels, chars, order)
+        for lb in mine:
+            sp = lb["auto_speaker"] or "_unknown"
+            self.repo.patch_labels(work_id, [lb["utt_id"]], speaker=sp, persona=lb["auto_persona"], human=0, source="analysis",
+                                   conf=0.0 if sp == "_unknown" else min(lb["conf"], 0.5),
+                                   attention="unknown" if sp == "_unknown" else "low_confidence")
+        self.repo.add_correction(work_id, q.utt_ids[0], mine[0]["speaker"], mine[0]["auto_speaker"], mine[0].get("persona"),
+                                 mine[0]["auto_persona"], q.text)
+        after = self._subjects(self.repo.labels(work_id), chars, order)
+        self._refresh_fingerprints(work_id)
+        return {"rebuild": self._impact(work_id, before, {i: after[i] for i in q.utt_ids if i in after})}
+
+    # ------------------------------------------------------------ fingerprints follow the labels
+    def _refresh_fingerprints(self, work_id):
+        utts, doc, chars, labels, order = self._state(work_id)
+        auto, hum = {}, {}
+        for lb in labels:
+            q = doc.by_qid.get(lb["qid"])
+            if q is None or lb["utt_id"] != q.utt_ids[0] or lb["speaker"] in SPECIAL:
+                continue
+            cid = voice.resolve_id(chars, lb["speaker"])
+            if lb["human"]:
+                hum.setdefault(cid, []).append(q.text)
+            elif lb["conf"] >= C.FP_MIN_CONF:
+                auto.setdefault(cid, []).append(q.text)
+        changed = []
+        for cid, c in chars.items():
+            if c.get("merged_into"):
+                continue
+            fp = C.fingerprint(auto.get(cid, []), hum.get(cid, []))
+            if fp != c.get("fingerprint") and (fp or hum.get(cid)):
+                changed.append(dict(c, fingerprint=fp))
+        if changed:
+            self.repo.save_characters(work_id, changed)
+
+    # ------------------------------------------------------------ series ledger
+    def create_series(self, title, author="") -> dict:
+        return self.repo.create_series(title, author)
+
+    def list_series(self) -> list:
+        return self.repo.list_series()
+
+    def set_series(self, work_id, series_id) -> dict:
+        self._work(work_id)
+        if series_id and self.repo.get_series(series_id) is None:
+            raise SpeakerError("unknown_series", status=404)
+        self.repo.set_work_series(work_id, series_id)
+        return {"work_id": work_id, "series_id": series_id}
+
+    def ledger(self, series_id) -> dict:
+        if self.repo.get_series(series_id) is None:
+            raise SpeakerError("unknown_series", status=404)
+        return {"series": self.repo.get_series(series_id), "characters": self.repo.ledger(series_id)}
+
+    def _sync_ledger(self, work_id):
+        """After a finished run: people, aliases, disguises, speaking style and what people fixed go to the series
+        ledger, so the next volume starts from them."""
+        sid = self.repo.series_of(work_id)
+        if not sid:
+            return
+        self.sync_ledger(work_id, sid)
+
+    def sync_ledger(self, work_id, sid=None) -> dict:
+        sid = sid or self.repo.series_of(work_id)
+        if not sid:
+            raise SpeakerError("no_series", "this work is not in a series")
+        utts, doc, chars, labels, order = self._state(work_id)
+        have = {e["name"]: e for e in self.repo.ledger(sid)}
+        n_lines = {}
+        personas = {}
+        for lb in labels:
+            cid = voice.resolve_id(chars, lb["speaker"])
+            n_lines[cid] = n_lines.get(cid, 0) + 1
+            if lb.get("persona"):
+                personas.setdefault(cid, set()).add(chars[voice.resolve_id(chars, lb["persona"])]["name"])
+        fixes = {}
+        for cr in self.repo.corrections(work_id):
+            cid = voice.resolve_id(chars, cr["new_speaker"])
+            fixes.setdefault(cid, []).append({"work_id": work_id, "utt_id": cr["utt_id"], "text": cr["text"],
+                                              "from": (chars.get(voice.resolve_id(chars, cr["old_speaker"]), {}) or {}).get("name"),
+                                              "to": (chars.get(cid) or {}).get("name"), "at": cr["at"]})
+        out = []
+        for cid, c in chars.items():
+            if c.get("merged_into") or (not n_lines.get(cid) and c["origin"] == "auto"):
+                continue
+            e = have.get(c["name"], {"name": c["name"], "aliases": [], "personas": [], "history": [], "corrections": 0})
+            members = [k for k in chars.values() if k.get("merged_into") == cid]
+            al = sorted(set(e["aliases"]) | set(c["aliases"]) | {m["name"] for m in members} | {a for m in members for a in m["aliases"]})
+            hist = [h for h in e["history"] if h.get("work_id") != work_id] + fixes.get(cid, [])
+            out.append({"name": c["name"], "aliases": [a for a in al if a != c["name"]], "note": c["note"] or e.get("note", ""),
+                        "fingerprint": c["fingerprint"] or e.get("fingerprint"), "voice_policy": c["voice_policy"],
+                        "personas": sorted(set(e["personas"]) | personas.get(cid, set())), "history": hist,
+                        "corrections": len(hist)})
+        self.repo.save_ledger(sid, out)
+        return {"series_id": sid, "characters": len(out)}

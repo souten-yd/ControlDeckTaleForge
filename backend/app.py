@@ -11,6 +11,9 @@ from . import ui
 from .config import Settings
 from .delegation import Delegation, FakeSonicForge, HostDelegation
 from .novel_import import MAX_BYTES
+from .speakers import routes as speaker_routes
+from .speakers.ai import AI, HostAI
+from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
@@ -46,7 +49,7 @@ class PrefsIn(BaseModel):
 
 
 def create_app(settings: Settings, store: Store | None = None,
-               delegation: Delegation | None = None) -> FastAPI:
+               delegation: Delegation | None = None, ai: AI | None = None) -> FastAPI:
     store = store or Store(settings.db_path)
     delegation = delegation or (FakeSonicForge() if settings.fake_sonic else HostDelegation())
     jobs_mod.recover_after_restart(store)
@@ -54,10 +57,17 @@ def create_app(settings: Settings, store: Store | None = None,
     owner = settings.owner
     ws = Workspace(settings, store, delegation)
     app.state.workspace = ws
+    speakers = SpeakerService(store, owner, ai or HostAI(), rate_fn=ws._rate)
+    app.state.speakers = speakers
+    speaker_routes.add(app, speakers)
     page = ui.build_page()
 
     @app.exception_handler(WorkspaceError)
     async def workspace_error(_request, e: WorkspaceError):
+        return JSONResponse({"detail": {"code": e.code, "message": e.message}}, status_code=e.status)
+
+    @app.exception_handler(SpeakerError)
+    async def speaker_error(_request, e: SpeakerError):
         return JSONResponse({"detail": {"code": e.code, "message": e.message}}, status_code=e.status)
 
     def html(view: str) -> HTMLResponse:

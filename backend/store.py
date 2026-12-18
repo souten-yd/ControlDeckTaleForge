@@ -62,6 +62,7 @@ class Store:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.engine = sa.create_engine(f"sqlite:///{path}", future=True)
+        from .speakers import tables as _speaker_tables  # noqa: F401  (registers the speaker tables on `meta`)
         meta.create_all(self.engine)
 
     def create_work(self, owner: str, title: str) -> dict:
@@ -106,11 +107,14 @@ class Store:
         """Remove a work with its book, jobs and prefs (files are removed by the caller)."""
         if self.get_work(owner, work_id) is None:
             return False
+        from .speakers import tables as t
         with self.engine.begin() as c:
+            for table in (t.calls, t.characters, t.labels, t.corrections, t.runs, t.series_works):
+                c.execute(sa.delete(table).where(table.c.owner == owner, table.c.work_id == work_id))
             c.execute(sa.delete(prefs).where(prefs.c.owner == owner, prefs.c.scope == f"work:{work_id}"))
             c.execute(sa.delete(books).where(books.c.owner == owner, books.c.work_id == work_id))
             # children before parents (batch -> chapter -> book)
-            for kind in ("batch", "chapter", "book"):
+            for kind in ("analysis", "batch", "chapter", "book"):
                 c.execute(sa.delete(jobs).where(jobs.c.owner == owner, jobs.c.work_id == work_id,
                                                 jobs.c.kind == kind))
             c.execute(sa.delete(works).where(works.c.owner == owner, works.c.id == work_id))
