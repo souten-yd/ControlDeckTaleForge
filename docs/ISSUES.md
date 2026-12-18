@@ -2,7 +2,7 @@
 
 | ID | 優先 | 内容 | 解決条件 |
 |---|---|---|---|
-| TF-I01 | Blocker（実機結合のみ） | Add-on間の委譲: 旧#9で「口が無い」と確認。ControlDeck側で `delegations` + `POST /addon/v1/delegate/...` を別PRで作成中。PDF抽出公開経路はM2/M3で再確認 | Host委譲PRのマージ後、installed Hostで正負の実HTTP（PR番号をここに記載）。それまでは偽のSonicForgeで試験 |
+| TF-I01 | Blocker（実機結合のみ。Host 側: 委譲 #1116 マージ済み・成果物の受け取り口と catalog は別 PR） | Add-on間の委譲: 旧#9で「口が無い」と確認。ControlDeck側で `delegations` + `POST /addon/v1/delegate/...` を別PRで作成中。PDF抽出公開経路はM2/M3で再確認 | Host委譲PRのマージ後、installed Hostで正負の実HTTP（PR番号をここに記載）。それまでは偽のSonicForgeで試験 |
 | TF-I02 | High | Irodori GPU/CPU・voice.cast・長文品質 | capability、試聴/ASR、実測、無断fallbackなし |
 | TF-I03 | High | NovelExpander/Converterの再利用 | golden比較、権利と依存監査 |
 | TF-I04 | High | Forge UI Kit/testharness/署名の版 | 正本とHost照合、隔離E2E |
@@ -10,3 +10,4 @@
 | TF-I06 | High | 人物名寄せの過剰統合・話者誤確定 | alias/同名異人/時点fixture、可逆修正と根拠。**TF3 で裏側を実装**（名寄せは `merged_into` のつなぎ替えで可逆・統合分離ごとに作り直し数・根拠は原文と照合。同名異人と時点は別の変装ものでの実測が残る） |
 | TF-I07 | Later | 漫画/動画モデルとFrameDeck/NAS | TF1後にライセンス・性能・公開契約を評価 |
 | TF-I08 | 決定・実装済み（残: 実 Host での確認、M1/M2 の移行） | 画面の未決 4 点を 2026-12-18 に Opus が決定。(a) ファイルの受け渡し: M0 は今のまま、ブラウザから Add-on 自身の API へ直接送る（本は常に local_only で外へ出ない）。Host の `files.pick`/`files.export` の grant への移行は M2 で、そのとき改めて評価する。(b) `sonic.voice.list` の委譲: M1（人物の声）で足す。M0 はナレーター 1 声で、声は設定の既定を使う。(c) 読みが割れた表記で選んだ読み: 本の「読みの辞書」`reading_dict`（表記・読み・出典 `source`・決めた人 `decided_by`。後でシリーズの台帳へ持ち越せる形）に入れ、ルビの無い同じ表記にも本全体で効かせる。ルビのある所はルビが優先。同じ文字種に挟まれた表記は対象外（「台風」の中の「風」は読み替えない）。実装は backend/utterances.py（試験 tests/test_generate.py ReadingDictionary・tests/test_workspace.py）。(d) Python と TypeScript の取り込み規則の写し: 同じ入力（TXT・EPUB の fixture）を両方に通して一致を確かめる試験を足した（tests/test_parity.py と tests/parity_runner.mjs。TXT は node、EPUB は headless Chrome で動かし、Chrome が無いと EPUB は skip と表示）。食い違いは Python を正として TypeScript を直した: 読みの辞書の並びが BMP 外の字（𠮷）で UTF-16 順になっていたのをコードポイント順へ。残る既知の差: TypeScript の本文の位置は UTF-16 単位、Python はコードポイント単位（BMP 外の字の後ろだけずれる。試し版の発話 ID の `-p<位置>` と警告 ID の `@位置` に出る。サーバーの動作には影響しない。試験は位置を換算して比べる） | 実 Host の中での確認（M1 の声・M2 のファイル grant）。位置の単位をそろえるかどうかは Opus の判断 |
+| TF-I09 | Medium | 作品・所有者が Host の利用者に結ばれていない（M0 は単一の `local`）。Host 経由なら誰でも同じ本棚。 | Host の `/token/introspect` の `actor_subject`（`user:N`）を owner にし、所有者違いの 404 を試験。複数人で使う前に必須 |

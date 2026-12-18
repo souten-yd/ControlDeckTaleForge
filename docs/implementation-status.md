@@ -54,3 +54,10 @@ TF0-0 初期設計PR。第一弾（M0）を文字の小説（TXT・EPUB・ルビ
 - 実ブラウザ（playwright-core・/usr/bin/google-chrome・試し版の 1 枚）: 1280px と 320px（明・暗）で、入口 → 見積り → 調べる → 止める → 続きから → 済み → まとめる（量の確認）→ 元に戻すの表示 → 分ける → 声の方針 → 1 件ずつ直す（決める・ほかの人・取り消す）→ 台詞の絞り込み → シリーズの台帳 → 本の見出しの印。横のはみ出し 0・console エラー 0。
 - NOT TESTED: 本番の REST（実サーバー＋偽の AI での画面の通し）・実 Host の iframe・iPhone 実機・英語表示の実画面・数千台詞の本での一覧の速さ・解析の失敗の表示（試し版に失敗を起こす道が無い）。
 - API への要望は 04「API に無く、画面が代わりにしていること」の 7 点。
+
+## TF1 Host 結線（ブランチ tf1/host-wiring）
+- 結線（`backend/host.py`・`workspace.py`・`generate.py`）: Host が画面の要求に付ける短命なトークンで **Host Job を 1 本**（`local_only: true`）開き、その Job 用の資格（メモリだけ・残り 5 分で正式な refresh）で `sonic.generate.batch` を委譲する。進捗は束ごとに Job へ（2Hz 以内）、Host 側の取り消しは 5 秒ごとに見て束の境目で止まる（終わりは succeeded / failed / canceled）。音声の受け取り `fetch_audio` は Host の委譲の成果物の口（ControlDeck の別 PR）を使う。PCM16 以外の WAV は ffmpeg で 1 度だけ PCM16 mono へ直す。M1 の HostAI と同じく `(base_url, credentials)` の渡し方。
+- 長い本: `audio_package` の M4B は章ごとに AAC → ストリームコピーで結合（128 MiB・64 章の上限を外した。章 999・元音声 24 GiB・1 章 2 GiB）。単一 WAV の出力だけ 128 MiB のまま。
+- 配布: `scripts/build_release_bundle.py`・`sign_release.py`・`verify_release.py`・`bundle_entrypoint.py`（SonicForge と同じ流儀）、`addon.json` 0.1.0、`doctor`/`provision`。手順は docs/07-release-and-install.md。
+- PASS: `sh tf.sh tests`（M1 の分を含め 126 件。うち Host 結線 13 件: Job の local_only・資格の更新と fail closed・受け取りの経路・取り消し・Host 拒否・長編）。実ビルド（PyInstaller・smoke の起動）・署名・署名検証・Host の `_verify_downloaded_artifact`/`_safe_extract`/`_load_package` を通した。
+- NOT TESTED: 実 Host への導入・実 SonicForge の音・Host の `/addon-runtime/.../delegate/.../assets` の実機（ControlDeck 側は偽の相手で試験済み）。

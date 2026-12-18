@@ -14,6 +14,7 @@ class Settings:
     fake_sonic: bool = False        # TALEFORGE_FAKE_SONIC=1: FakeSonicForge instead of the Host route (says so on screen)
     fake_delay_ms: int = 0          # pause per fake batch, so progress / stop / resume can be watched
     narrator_voice_id: str = ""     # default narrator voice when the user has not chosen one
+    host_url: str = ""              # ControlDeck origin (CONTROL_DECK_BASE_URL, set by the Host for a feature service)
 
     @property
     def db_path(self) -> Path:
@@ -25,7 +26,7 @@ class Settings:
 
 
 def default_data_dir() -> Path:
-    base = os.environ.get("TALEFORGE_DATA_DIR")
+    base = os.environ.get("TALEFORGE_DATA_DIR") or os.environ.get("CONTROL_DECK_FEATURE_DATA_DIR")
     if base:
         return Path(base)
     return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "taleforge"
@@ -36,7 +37,8 @@ def load() -> Settings:
     return Settings(data_dir=default_data_dir(),
                     fake_sonic=env.get("TALEFORGE_FAKE_SONIC") == "1",
                     fake_delay_ms=max(0, min(int(env.get("TALEFORGE_FAKE_DELAY_MS") or 0), 10000)),
-                    narrator_voice_id=env.get("TALEFORGE_NARRATOR_VOICE", ""))
+                    narrator_voice_id=env.get("TALEFORGE_NARRATOR_VOICE", ""),
+                    host_url=env.get("TALEFORGE_HOST_URL") or env.get("CONTROL_DECK_BASE_URL", ""))
 
 
 def port() -> int:

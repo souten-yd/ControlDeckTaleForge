@@ -9,6 +9,7 @@ and returns WAV bytes. The real receiver is wired at the live integration (see d
 import hashlib
 import io
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import wave
@@ -71,6 +72,24 @@ def _check_wav(data: bytes):
                 raise ValueError("empty or non-PCM16 audio")
     except (wave.Error, EOFError) as e:
         raise ValueError("not a WAV") from e
+
+
+def _pcm16(data: bytes) -> bytes:
+    """PCM16 WAV as is; anything else the engine may return (float WAV, other codecs) is converted once
+    to PCM16 mono at its own rate (ffmpeg, fixed argv, no files). A conversion that fails is an item failure."""
+    try:
+        _check_wav(data)
+        return data
+    except ValueError:
+        pass
+    try:
+        out = subprocess.run(["/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-map", "0:a:0",
+                              "-c:a", "pcm_s16le", "-ac", "1", "-f", "wav", "pipe:1"], input=data, timeout=120,
+                             capture_output=True, check=True, env={"PATH": "/usr/bin", "LC_ALL": "C"}).stdout
+    except (subprocess.SubprocessError, OSError) as e:
+        raise ValueError("audio could not be converted") from e
+    _check_wav(out)
+    return out
 
 
 def assemble_chapter(parts: list[Path], out: Path, pause_ms: int):
@@ -140,8 +159,7 @@ def _run_batch(store, owner, work_id, delegation, fetch_audio, s, root, host_job
             errors.append(str((item.get("error") or {}).get("code") or item.get("status") or "no_result"))
             continue
         try:
-            data = fetch_audio(item, u)
-            _check_wav(data)
+            data = _pcm16(fetch_audio(item, u))
             _write_atomic(audio_path(root, work_id, u, s), data)
         except (ValueError, OSError, DelegationError) as e:
             errors.append(f"audio_{type(e).__name__}")
@@ -165,12 +183,14 @@ def select_chapters(book, chapters) -> list[int]:
 
 
 def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callable, settings: GenerateSettings,
-        root: Path, host_job_id: str, chapters="first", should_stop: Callable[[], bool] | None = None) -> dict:
+        root: Path, host_job_id: str, chapters="first", should_stop: Callable[[], bool] | None = None,
+        progress: Callable[[int, int], None] | None = None) -> dict:
     """Generate narration for the selected chapters (default: the first one only). Safe to call again.
 
     `should_stop` is asked before every batch. When it answers true the run pauses: the batch in
     flight has already finished and is kept, the chapter and the book become `interrupted`, and
-    calling `run` again with the same selection continues from the next batch."""
+    calling `run` again with the same selection continues from the next batch.
+    `progress(done, total)` (utterances of the selected chapters) is called after every batch."""
     book = store.get_book(owner, work_id)
     if book is None:
         raise jobs.JobError("book not imported")
@@ -180,6 +200,8 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
     bjob = jobs.create(store, owner, work_id, "book", f"book:{work_id}:{book_key}:{sel}", book_key, total=len(sel))
     started_book = _begin(store, owner, bjob)
     report, aborted, stopped = [], None, False
+    total_utts = sum(1 for u in us if u["chapter"] in sel)
+    done_utts = 0
     for ci in sel:
         if should_stop and should_stop():
             stopped = True
@@ -207,6 +229,10 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
             except DelegationUnavailable as e:
                 ok, aborted = False, f"{e.code}: {e}"
             failed += 0 if ok else 1
+            if ok:
+                done_utts += len(chunk)
+            if progress:
+                progress(done_utts, total_utts)
         if stopped:
             if c_started:
                 jobs.transition(store, owner, cjob["id"], "interrupted")
