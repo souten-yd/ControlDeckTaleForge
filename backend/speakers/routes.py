@@ -1,5 +1,5 @@
 """HTTP API of speaker analysis (the screen is built separately). All under /api/works/{id}/speakers, owner-scoped."""
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -45,7 +45,8 @@ class WorkSeriesIn(BaseModel):
     series_id: str | None = Field(default=None, max_length=64)
 
 
-def add(app: FastAPI, sv):
+def add(app: FastAPI, sv, host_ai=None):
+    """`host_ai(work_id, authorization)` returns an `ai_factory` for SpeakerService.start (None: the service's own AI)."""
     base = "/api/works/{work_id}/speakers"
 
     @app.get(base + "/analysis")
@@ -57,9 +58,12 @@ def add(app: FastAPI, sv):
         return sv.estimate(work_id, {"tracking": tracking})
 
     @app.post(base + "/analysis")
-    async def start(work_id: str, body: AnalysisIn):
+    async def start(work_id: str, body: AnalysisIn, request: Request):
         cfg = body.model_dump(exclude_none=True, exclude={"fresh"})
-        return await run_in_threadpool(sv.start, work_id, cfg, body.fresh)
+        # The Host proxy's short-lived token opens the Host Job of this run (as for narration); never stored or logged.
+        auth = request.headers.get("authorization") if request.headers.get("x-control-deck-addon-id") == "tale-forge" else None
+        factory = host_ai(work_id, auth) if host_ai else None
+        return await run_in_threadpool(lambda: sv.start(work_id, cfg, body.fresh, ai_factory=factory))
 
     @app.post(base + "/analysis/stop")
     def stop(work_id: str):
