@@ -25,6 +25,7 @@ API = "/api/v1/addon-runtime"
 REFRESH_BEFORE_SEC = 300      # Host tokens live ~10 min; refresh when less than this is left
 ASSET_MAX_BYTES = 64 * 1024 * 1024   # the Host refuses more than this per asset as well
 RESULT_MAX_BYTES = 12 * 1024         # the Host keeps a terminal result to 16 KiB
+CONTROL_POLL_SEC = 5.0               # how often a Host-side cancel is looked for
 MIN_PROGRESS_GAP_SEC = 0.6           # the Host accepts job updates at 2 Hz at most
 
 
@@ -138,12 +139,12 @@ class HostJob:
         except (HostError, DelegationError, httpx.HTTPError):
             pass
 
-    def cancel_requested(self, *, every: float = 5.0) -> bool:
+    def cancel_requested(self) -> bool:
         """True once the user cancelled this Host Job from the Host's job list (polled, not pushed)."""
         if self._cancel:
             return True
         now = time.monotonic()
-        if now - self._last_control < every:
+        if now - self._last_control < CONTROL_POLL_SEC:
             return False
         self._last_control = now
         h = self.host

@@ -9,6 +9,7 @@ and returns WAV bytes. The real receiver is wired at the live integration (see d
 import hashlib
 import io
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import wave
@@ -71,6 +72,24 @@ def _check_wav(data: bytes):
                 raise ValueError("empty or non-PCM16 audio")
     except (wave.Error, EOFError) as e:
         raise ValueError("not a WAV") from e
+
+
+def _pcm16(data: bytes) -> bytes:
+    """PCM16 WAV as is; anything else the engine may return (float WAV, other codecs) is converted once
+    to PCM16 mono at its own rate (ffmpeg, fixed argv, no files). A conversion that fails is an item failure."""
+    try:
+        _check_wav(data)
+        return data
+    except ValueError:
+        pass
+    try:
+        out = subprocess.run(["/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-map", "0:a:0",
+                              "-c:a", "pcm_s16le", "-ac", "1", "-f", "wav", "pipe:1"], input=data, timeout=120,
+                             capture_output=True, check=True, env={"PATH": "/usr/bin", "LC_ALL": "C"}).stdout
+    except (subprocess.SubprocessError, OSError) as e:
+        raise ValueError("audio could not be converted") from e
+    _check_wav(out)
+    return out
 
 
 def assemble_chapter(parts: list[Path], out: Path, pause_ms: int):
@@ -140,8 +159,7 @@ def _run_batch(store, owner, work_id, delegation, fetch_audio, s, root, host_job
             errors.append(str((item.get("error") or {}).get("code") or item.get("status") or "no_result"))
             continue
         try:
-            data = fetch_audio(item, u)
-            _check_wav(data)
+            data = _pcm16(fetch_audio(item, u))
             _write_atomic(audio_path(root, work_id, u, s), data)
         except (ValueError, OSError, DelegationError) as e:
             errors.append(f"audio_{type(e).__name__}")

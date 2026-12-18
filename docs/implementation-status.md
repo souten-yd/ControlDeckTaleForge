@@ -46,3 +46,10 @@ TF0-0 初期設計PR。第一弾（M0）を文字の小説（TXT・EPUB・ルビ
 - PASS（`TF_PYTHON=… ./tf.sh tests`）: 試験の目的・根拠は各ファイルの先頭。`test_speaker_doc`（単位・印・位置・根拠の照合・解析）、`test_speaker_pipeline`（自作の短い話で: 名前の揺れ・変装・根拠外れ・K3 の記録・要対応の順・追跡の切替・見積り・停止と再開で呼び出しの重複なし・直しが再解析で消えない・周りは候補だけ・指紋・統合/分離の可逆と作り直し数・声の方針・手で足した人物・シリーズ台帳・Host 窓口は local_only と来歴を必ず付け無ければ拒否）、`test_speaker_replay`（精度の回帰: 怪人二十面相 冒頭 84 台詞。再生した答えで実走の正解率を下回らない）。
 - NOT TESTED: 実 Host の `ai.inference`・実 Qwen4（プロンプトの質・時間・来歴の中身）・3 作 967 台詞での再測定・別の変装ものでの変装の段・並列数（Host の受け入れ待ち）・長編（10 万字超）の呼び出し数と時間・画面。
 - 実機の手順: (1) ControlDeck で Add-on の `ai.inference` を許可し、実行設定の text.generate が alias `qwen4-35b-a3b`（llama.cpp 等の手元ランタイム。来歴に対応するもの）を指すようにする。(2) TaleForge に Host の URL と Job の資格を結ぶ（`create_app(..., ai=HostAI(base_url, credentials))`。委譲と同じく未結線だと「口が結ばれていません」で止まる）。(3) 青空文庫の作品を取り込み、`GET …/analysis/estimate` で見積り→`POST …/analysis`。(4) 評価の正解（~/ControlDeck-評価/話者判定/gold）と `…/lines` を突き合わせ、正解率・unknown 率・呼び出し回数と秒（`GET …/analysis` の per_stage）を記録。(5) 止めて再開して呼び出しが重複しないこと。
+
+## TF1 Host 結線（ブランチ tf1/host-wiring）
+- 結線（`backend/host.py`・`workspace.py`・`generate.py`）: Host が画面の要求に付ける短命なトークンで **Host Job を 1 本**（`local_only: true`）開き、その Job 用の資格（メモリだけ・残り 5 分で正式な refresh）で `sonic.generate.batch` を委譲する。進捗は束ごとに Job へ（2Hz 以内）、Host 側の取り消しは 5 秒ごとに見て束の境目で止まる（終わりは succeeded / failed / canceled）。音声の受け取り `fetch_audio` は Host の委譲の成果物の口（ControlDeck の別 PR）を使う。PCM16 以外の WAV は ffmpeg で 1 度だけ PCM16 mono へ直す。M1 の HostAI と同じく `(base_url, credentials)` の渡し方。
+- 長い本: `audio_package` の M4B は章ごとに AAC → ストリームコピーで結合（128 MiB・64 章の上限を外した。章 999・元音声 24 GiB・1 章 2 GiB）。単一 WAV の出力だけ 128 MiB のまま。
+- 配布: `scripts/build_release_bundle.py`・`sign_release.py`・`verify_release.py`・`bundle_entrypoint.py`（SonicForge と同じ流儀）、`addon.json` 0.1.0、`doctor`/`provision`。手順は docs/07-release-and-install.md。
+- PASS: `sh tf.sh tests`（M1 の分を含め 126 件。うち Host 結線 13 件: Job の local_only・資格の更新と fail closed・受け取りの経路・取り消し・Host 拒否・長編）。実ビルド（PyInstaller・smoke の起動）・署名・署名検証・Host の `_verify_downloaded_artifact`/`_safe_extract`/`_load_package` を通した。
+- NOT TESTED: 実 Host への導入・実 SonicForge の音・Host の `/addon-runtime/.../delegate/.../assets` の実機（ControlDeck 側は偽の相手で試験済み）。

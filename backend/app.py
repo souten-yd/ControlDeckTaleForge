@@ -17,7 +17,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.0.1"
+VERSION = "0.1.0"
 
 
 class WorkIn(BaseModel):
@@ -147,9 +147,14 @@ def create_app(settings: Settings, store: Store | None = None,
         return ws.merge_chapter(work_id, index)
 
     @app.post("/api/works/{work_id}/generate")
-    def generate_work(work_id: str, body: GenerateIn):
+    def generate_work(work_id: str, body: GenerateIn, request: Request):
+        # The Host proxy puts a short-lived service token on every request it forwards. It is used only to
+        # open the Host Job for this run (never stored, never logged).
+        auth = request.headers.get("authorization")
+        if request.headers.get("x-control-deck-addon-id") != "tale-forge":
+            auth = None
         return ws.start(work_id, body.scope, voice_id=body.voice_id, batch_size=body.batch_size,
-                        pause_ms=body.pause_ms)
+                        pause_ms=body.pause_ms, host_auth=auth)
 
     @app.post("/api/works/{work_id}/stop")
     def stop_work(work_id: str):
