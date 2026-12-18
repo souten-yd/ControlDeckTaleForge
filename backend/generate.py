@@ -165,8 +165,12 @@ def select_chapters(book, chapters) -> list[int]:
 
 
 def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callable, settings: GenerateSettings,
-        root: Path, host_job_id: str, chapters="first") -> dict:
-    """Generate narration for the selected chapters (default: the first one only). Safe to call again."""
+        root: Path, host_job_id: str, chapters="first", should_stop: Callable[[], bool] | None = None) -> dict:
+    """Generate narration for the selected chapters (default: the first one only). Safe to call again.
+
+    `should_stop` is asked before every batch. When it answers true the run pauses: the batch in
+    flight has already finished and is kept, the chapter and the book become `interrupted`, and
+    calling `run` again with the same selection continues from the next batch."""
     book = store.get_book(owner, work_id)
     if book is None:
         raise jobs.JobError("book not imported")
@@ -175,8 +179,11 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
     book_key = utterances.digest(us, f"{settings.narrator_voice_id}{settings.quality}{settings.batch_size}")
     bjob = jobs.create(store, owner, work_id, "book", f"book:{work_id}:{book_key}:{sel}", book_key, total=len(sel))
     started_book = _begin(store, owner, bjob)
-    report, aborted = [], None
+    report, aborted, stopped = [], None, False
     for ci in sel:
+        if should_stop and should_stop():
+            stopped = True
+            break
         cus = [u for u in us if u["chapter"] == ci]
         ckey = utterances.digest(cus, f"{settings.narrator_voice_id}{settings.quality}{settings.batch_size}")
         chunks = [cus[i:i + settings.batch_size] for i in range(0, len(cus), settings.batch_size)]
@@ -188,6 +195,9 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
             if aborted:
                 failed += 1
                 continue
+            if should_stop and should_stop():
+                stopped = True
+                break
             bk = utterances.digest(chunk, f"{settings.narrator_voice_id}{settings.quality}")
             batch = jobs.create(store, owner, work_id, "batch", f"batch:{work_id}:{ci}:{bi}:{bk}", bk,
                                 parent_id=cjob["id"], total=len(chunk))
@@ -197,6 +207,10 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
             except DelegationUnavailable as e:
                 ok, aborted = False, f"{e.code}: {e}"
             failed += 0 if ok else 1
+        if stopped:
+            if c_started:
+                jobs.transition(store, owner, cjob["id"], "interrupted")
+            break
         out = None
         if not failed and chunks:
             out = chapter_path(root, work_id, ci, cus, settings)
@@ -212,9 +226,11 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
                        "batches": len(chunks), "failed_batches": failed, "utterances": len(cus),
                        "audio": str(out) if out else None})
     good = sum(r["ok"] for r in report)
-    if started_book:
+    if started_book and stopped:
+        jobs.transition(store, owner, bjob["id"], "interrupted", done=good)
+    elif started_book:
         _finish(store, owner, bjob["id"], good == len(sel), error=None if good == len(sel) else (aborted or "chapter failed"), done=good)
-    return {"book_job": bjob["id"], "chapters": report, "aborted": aborted}
+    return {"book_job": bjob["id"], "chapters": report, "aborted": aborted, "stopped": stopped}
 
 
 def export_m4b(store: Store, owner: str, work_id: str, output: Path, title: str, settings: GenerateSettings,

@@ -1,0 +1,74 @@
+import type { ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { expertStore, MiniProgress, setExpert, setLocale, Shell, t, useLocale, type NavItem } from "@forge/kit";
+import { backend } from "./api";
+import { CreateView } from "./create";
+import { ActivityView, LibraryView, PageError, SettingsView } from "./library";
+import "./messages";
+import { AttentionSheet, RenameSheet } from "./sheets";
+import { app, isRunning, navigate, reloadAll, stop, type View } from "./state";
+
+/** 試し版では「状況」に開発の状況を出す。 */
+let statusView: (() => ReactNode) | null = null;
+
+function App() {
+  useLocale();
+  const view = app.use((state) => state.view);
+  const work = app.use((state) => state.work);
+  const works = app.use((state) => state.works);
+  const active = works.filter(isRunning).length || (isRunning(work) ? 1 : 0);
+  const nav: NavItem<Exclude<View, "settings">>[] = [
+    { id: "create", label: t("fk.create"), icon: "create" },
+    { id: "library", label: t("fk.library"), icon: "library" },
+    { id: "activity", label: t("fk.activity"), icon: "activity", count: statusView ? undefined : active || undefined },
+  ];
+  // 「作る」には進み具合が出ている。ほかの画面にいる間だけ、下の帯で見せる。
+  const mini = work && isRunning(work) && view !== "create" ? (
+    <MiniProgress count={1} onOpen={() => navigate("create")} onCancel={() => void stop()}
+      job={{ id: work.id, title: work.title, state: "running", cancelRequested: work.progress.state === "stopping",
+        progress: work.progress.utterances_target ? work.progress.utterances_done / work.progress.utterances_target : null }} />
+  ) : undefined;
+  return (
+    <Shell title="TaleForge" nav={nav} current={view === "settings" ? null : view} onNavigate={navigate}
+      settingsActive={view === "settings"} onSettings={() => navigate(view === "settings" ? "create" : "settings")} mini={mini}>
+      {view !== "create" && <PageError />}
+      {view === "create" && <CreateView />}
+      {view === "library" && <LibraryView />}
+      {view === "activity" && (statusView ? statusView() : <ActivityView />)}
+      {view === "settings" && <SettingsView />}
+      <AttentionSheet />
+      <RenameSheet />
+    </Shell>
+  );
+}
+
+export function boot(options: { status?: () => ReactNode } = {}): void {
+  if (typeof document === "undefined") return;
+  const container = document.getElementById("app");
+  if (!container) return;
+  statusView = options.status ?? null;
+  const { host, prefs } = backend();
+  if (container.dataset.startView === "settings") app.set({ view: "settings" });
+
+  // エキスパートと言語はサーバー側の好みに覚える（不透明 origin の枠ではブラウザに何も残せない）。
+  const applyPrefs = () => {
+    const saved = prefs.get();
+    setExpert(saved.expert);
+    if (saved.locale === "ja" || saved.locale === "en") setLocale(saved.locale);
+  };
+  void prefs.ready.then(() => {
+    applyPrefs();
+    expertStore.subscribe(() => { if (prefs.get().expert !== expertStore.get().on) prefs.set({ expert: expertStore.get().on }); });
+  });
+  // ControlDeck が言語を変えても、自分で選んだ言語は保つ。
+  host.on("locale.changed", applyPrefs);
+  host.on("connected", () => { void prefs.reload().then(applyPrefs); void reloadAll(); });
+  host.on("visibility.changed", (data: { visible?: boolean }) => { if (data?.visible !== false) void reloadAll(); });
+
+  createRoot(document.getElementById("root") ?? container).render(<App />);
+  void host.ready.then(() => {
+    container.setAttribute("aria-busy", "false");
+    document.getElementById("skeleton")?.remove();
+    void reloadAll();
+  });
+}

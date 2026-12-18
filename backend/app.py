@@ -1,12 +1,18 @@
-"""Resident entry point. HTTP surface is minimal until the import and job pieces land."""
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+"""Resident entry point: the workspace page and its API (import, marks, narration, listening, M4B)."""
+from urllib.parse import quote
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from . import jobs as jobs_mod
+from . import ui
 from .config import Settings
-from .delegation import Delegation, HostDelegation
+from .delegation import Delegation, FakeSonicForge, HostDelegation
+from .novel_import import MAX_BYTES
 from .store import Store
+from .workspace import Workspace, WorkspaceError
 
 VERSION = "0.0.1"
 
@@ -16,13 +22,46 @@ class WorkIn(BaseModel):
     rights_confirmed: bool  # the one-time "I may use this book" check
 
 
+class TitleIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+
+class AttentionIn(BaseModel):
+    id: str = Field(min_length=1, max_length=300)
+    reading: str | None = Field(default=None, max_length=100)
+    same_kind: bool = False
+
+
+class GenerateIn(BaseModel):
+    scope: str = "first"                       # "first" (default: one chapter) | "all"
+    voice_id: str | None = Field(default=None, max_length=200)
+    batch_size: int | None = Field(default=None, ge=1, le=50)
+    pause_ms: int | None = Field(default=None, ge=0, le=3000)
+
+
+class PrefsIn(BaseModel):
+    expert: bool | None = None
+    locale: str | None = Field(default=None, max_length=5)
+    narrator_voice_id: str | None = Field(default=None, max_length=200)
+
+
 def create_app(settings: Settings, store: Store | None = None,
                delegation: Delegation | None = None) -> FastAPI:
     store = store or Store(settings.db_path)
-    delegation = delegation or HostDelegation()
+    delegation = delegation or (FakeSonicForge() if settings.fake_sonic else HostDelegation())
     jobs_mod.recover_after_restart(store)
     app = FastAPI(title="TaleForge", version=VERSION, docs_url=None, redoc_url=None)
     owner = settings.owner
+    ws = Workspace(settings, store, delegation)
+    app.state.workspace = ws
+    page = ui.build_page()
+
+    @app.exception_handler(WorkspaceError)
+    async def workspace_error(_request, e: WorkspaceError):
+        return JSONResponse({"detail": {"code": e.code, "message": e.message}}, status_code=e.status)
+
+    def html(view: str) -> HTMLResponse:
+        return HTMLResponse(ui.page_for(page, view), headers={"Cache-Control": "no-store"})
 
     @app.get("/health")
     def health():
@@ -30,17 +69,93 @@ def create_app(settings: Settings, store: Store | None = None,
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        return "<!doctype html><meta charset=utf-8><title>TaleForge</title><p>TaleForge</p>"
+        return html("create")
+
+    @app.get("/settings", response_class=HTMLResponse)
+    @app.get("/settings/", response_class=HTMLResponse)
+    def settings_page():
+        return html("settings")
+
+    @app.get("/api/ui/preferences")
+    def get_prefs():
+        return ws.ui_prefs()
+
+    @app.put("/api/ui/preferences")
+    def put_prefs(body: PrefsIn):
+        return ws.set_ui_prefs(body.model_dump(exclude_none=True))
+
+    @app.get("/api/voices")
+    def voices():
+        return ws.voices()
 
     @app.get("/api/works")
     def list_works():
-        return store.list_works(owner)
+        return ws.list()
 
     @app.post("/api/works", status_code=201)
     def create_work(body: WorkIn):
         if not body.rights_confirmed:
             raise HTTPException(422, "rights_confirmed must be true")
         return store.create_work(owner, body.title)
+
+    @app.put("/api/works/import", status_code=201)
+    async def import_work(request: Request, name: str, rights_confirmed: bool = False):
+        """The file is the raw request body (no multipart parser needed); `name` carries the suffix."""
+        if not rights_confirmed:
+            raise WorkspaceError("rights_required")
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_BYTES:
+                raise WorkspaceError("too_large", status=413)
+            chunks.append(chunk)
+        return await run_in_threadpool(ws.import_upload, name[:300], b"".join(chunks), True)
+
+    @app.get("/api/works/{work_id}")
+    def get_work(work_id: str):
+        return ws.detail(work_id)
+
+    @app.put("/api/works/{work_id}/title")
+    def rename_work(work_id: str, body: TitleIn):
+        return ws.rename_work(work_id, body.title)
+
+    @app.delete("/api/works/{work_id}")
+    def delete_work(work_id: str):
+        ws.delete_work(work_id)
+        return {"deleted": work_id}
+
+    @app.post("/api/works/{work_id}/attention")
+    def resolve_attention(work_id: str, body: AttentionIn):
+        return ws.resolve_attention(work_id, body.id, reading=body.reading, same_kind=body.same_kind)
+
+    @app.put("/api/works/{work_id}/chapters/{index}")
+    def rename_chapter(work_id: str, index: int, body: TitleIn):
+        return ws.rename_chapter(work_id, index, body.title)
+
+    @app.post("/api/works/{work_id}/chapters/{index}/merge")
+    def merge_chapter(work_id: str, index: int):
+        return ws.merge_chapter(work_id, index)
+
+    @app.post("/api/works/{work_id}/generate")
+    def generate_work(work_id: str, body: GenerateIn):
+        return ws.start(work_id, body.scope, voice_id=body.voice_id, batch_size=body.batch_size,
+                        pause_ms=body.pause_ms)
+
+    @app.post("/api/works/{work_id}/stop")
+    def stop_work(work_id: str):
+        return ws.stop(work_id)
+
+    @app.get("/api/works/{work_id}/chapters/{index}/audio")
+    def chapter_audio(work_id: str, index: int):
+        return FileResponse(ws.chapter_audio(work_id, index), media_type="audio/wav",
+                            headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/works/{work_id}/m4b")
+    def m4b(work_id: str):
+        path, title = ws.m4b(work_id)
+        return FileResponse(path, media_type="audio/mp4", headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f"attachment; filename=\"audiobook.m4b\"; filename*=UTF-8''{quote(title)}.m4b"})
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str):

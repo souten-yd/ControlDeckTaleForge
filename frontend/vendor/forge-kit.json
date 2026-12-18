@@ -1,0 +1,9 @@
+{
+  "name": "forge-kit",
+  "version": "1.0.0",
+  "source": "ControlDeckSonicForge/frontend/kit",
+  "files": {
+    "forge-kit.js": "367639f444f1ffd74e2aaff5e6e2de17859a5d29fe089c911e65041806c2f327",
+    "forge-kit.css": "1034c7b4d48defb09ba9acc503b9f75013615ba7324fcd0b4e20fe489e9b2ad8"
+  }
+}

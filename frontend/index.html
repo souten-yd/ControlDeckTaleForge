@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ja" data-bridge="waiting">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <title>TaleForge</title>
+    <!-- ビルド済みの 4 枚でできている。サーバー（backend/ui.py）が 1 枚の HTML に差し込んで返す
+         （埋め込みの枠は不透明 origin で、最初の文書は自己完結していなければならない）。
+         vendor/forge-kit.* は SonicForge 正本の Forge UI Kit の写し（編集しない）。 -->
+    <link rel="stylesheet" href="vendor/forge-kit.css">
+    <link rel="stylesheet" href="app.css">
+  </head>
+  <body>
+    <div id="app" data-start-view="create" aria-busy="true">
+      <div id="skeleton" class="fk-skeleton" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div id="root"></div>
+    </div>
+    <script src="vendor/forge-kit.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
