@@ -11,7 +11,7 @@ import re
 from .. import utterances as utt
 
 MARK = re.compile(r"⟦(q\d{4,})⟧")
-CHUNK_SIZE, CHUNK_CTX = 4000, 1000
+CHUNK_SIZE, CHUNK_CTX = 8000, 2000   # 2026-12-19 実測: 967 台詞で 4000 は 87.5%・8000 は 93.2%・16000 は 89.6%、呼び出しは 8000 で 33% 減（~/ControlDeck-評価/2026-12-19-TaleForge製品版の話者判定の実測.md）
 WIDE = 4000                      # +-chars of context when a line is judged again
 MAX_RUN_GAP_LINES = 2
 
@@ -90,7 +90,7 @@ def build(book: dict, utterances: list | None = None) -> Doc:
 
 
 def chunks(doc: Doc) -> list[dict]:
-    """About 4000 characters each, cut at a line end; the previous 1000 characters are read-only context.
+    """About 8000 characters each (CHUNK_SIZE), cut at a line end; the previous 2000 characters (CHUNK_CTX) are read-only context.
     Targets are the quotes whose marker starts inside the chunk body. Chunks without a quote are skipped."""
     t, out, pos, n = doc.marked, [], 0, 0
     while pos < len(t):

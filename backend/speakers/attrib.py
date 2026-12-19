@@ -1,4 +1,4 @@
-"""Line-by-line speaker attribution: QL2 (one call per ~4000-character chunk with the cast) and C5 (the lines the model
+"""Line-by-line speaker attribution: QL2 (one call per ~8000-character chunk with the cast) and C5 (the lines the model
 left unknown, was unsure of, or gave to a new person are judged again with +-4000 characters; up to 2 rounds).
 Result rows: qid -> {speaker (cast name | MULTI | NONE | UNKNOWN), conf, reason, surface}."""
 import collections
