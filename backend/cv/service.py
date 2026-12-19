@@ -4,9 +4,10 @@ A voice is made in SonicForge (through the Host delegation, always local_only) i
 
   description  `sonic.voice.cast` stage `design` makes candidates from a caption and scores them; the one the user
                keeps is registered with stage `preset` when the CV is saved
-  reference    `sonic.voice.create` method `clone` from a recording the user confirmed the rights of. It needs the
-               recording as a Host grant; no Host route gives an Add-on one for bytes it holds yet, so on a real
-               Host this way reports `reference_route_missing` (see docs/06 §4.2). The fake has the whole path.
+  reference    `sonic.voice.create` method `clone` from a recording the user confirmed the rights of. The recording
+               is left with the Host for the draft's Job (`PUT …/jobs/{id}/staged` -> a short-lived grant), the grant
+               travels in the delegation (`grant_ids` + `input.reference_grant`; the Host swaps in the copy SonicForge
+               may read) and is removed afterwards. A Host without the staging route reports `reference_route_missing`.
   existing     a voice already in SonicForge (`sonic.voice.list`), heard once through `sonic.generate.batch`
 
 TaleForge keeps: the CV ledger (name, shelf, how it was made, SonicForge voice id, rev, rights), a small sample, and
@@ -46,6 +47,7 @@ MAX_CANDIDATES = 6
 REFERENCE_MAX_BYTES = 20 * 1024 * 1024
 REFERENCE_SEC = (2.0, 60.0)
 DRAFT_TTL_SEC = 24 * 3600
+STAGING_RECHECK_SEC = 600
 JA = re.compile(r"[぀-ヿ㐀-鿿]")
 NAME_MAX, NOTE_MAX, TEXT_MAX = 120, 400, 200
 
@@ -101,8 +103,9 @@ class CvService:
         self.root = settings.data_dir / "cv"
         self._threads: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
-        # Turning a recording TaleForge holds into a Host grant SonicForge may read. Not available on a real Host.
-        self.stage_reference = (lambda session, path: f"grant:fake-{path.stem}") if self.fake else None
+        # Turning a recording TaleForge holds into a Host grant SonicForge may read: the Host's job staging route.
+        self.stage_reference = (lambda session, path: f"grant:fake-{path.stem}") if self.fake else self._stage_with_host
+        self._staging: tuple[bool, float] | None = None   # (the Host has the route, when that was learnt)
         with self.engine.begin() as c:   # a draft that was being made when the server stopped has lost its worker
             c.execute(sa.update(t.drafts).where(t.drafts.c.state == "running")
                       .values(state="failed", error="interrupted", updated=time.time()))
@@ -111,14 +114,41 @@ class CvService:
 
     # ------------------------------------------------------------ what can be used here
 
-    def capabilities(self) -> dict:
+    def _stage_with_host(self, session: "_Session", path: Path) -> str:
+        if session.host_job is None:
+            raise DelegationUnavailable("no Host job", code="not_configured")
+        try:
+            grant = session.host_job.stage(path.read_bytes(), "audio/wav")    # uploads are always PCM16 WAV here
+        except DelegationUnavailable as e:
+            if e.code == "reference_route_missing":
+                self._staging = (False, time.time())
+            raise
+        self._staging = (True, time.time())
+        return grant
+
+    def _has_staging(self, host_auth: str | None) -> bool:
+        """An older ControlDeck has no staging route. Asked once in a while (with the request's own credential, kept
+        nowhere); when it cannot be asked the last answer stands, and with no answer yet the way is offered."""
+        if self.fake:
+            return True
+        known = self._staging
+        if known and time.time() - known[1] < STAGING_RECHECK_SEC:
+            return known[0]
+        if host_auth and self.settings.host_url:
+            got = HostRuntime(self.settings.host_url, transport=self._host_transport).staging_available(host_auth)
+            if got is not None:
+                self._staging = (got, time.time())
+                return got
+        return known[0] if known else True
+
+    def capabilities(self, host_auth: str | None = None) -> dict:
         ready = self.fake or bool(self.settings.host_url)
 
         def way(ok, reason):
             return {"available": bool(ok), "reason": None if ok else reason}
         return {"fake": self.fake,
                 "methods": {"description": way(ready, "not_configured"),
-                            "reference": way(ready and self.stage_reference is not None,
+                            "reference": way(ready and self._has_staging(host_auth),
                                              "reference_route_missing" if ready else "not_configured"),
                             "existing": way(ready, "not_configured")},
                 "rights": list(RIGHTS), "default_sample_text": DEFAULT_SAMPLE,
@@ -253,9 +283,6 @@ class CvService:
         method = body.get("method")
         if method not in METHODS:
             raise CvError("invalid_request")
-        way = self.capabilities()["methods"][method]
-        if not way["available"]:
-            raise CvError(way["reason"], status=503 if way["reason"] == "not_configured" else 409)
         sample = _clean(body.get("sample_text"), 400) or DEFAULT_SAMPLE
         if not JA.search(sample):
             raise CvError("japanese_required")
@@ -286,6 +313,10 @@ class CvService:
             if not re.fullmatch(r"voice:[A-Za-z0-9._:-]{1,80}", base):
                 raise CvError("invalid_request")
             inp.update(base_voice_id=base, rights_basis="sonicforge_voice")
+        # asked only after the request itself is in order (the rights check comes before anything goes to the Host)
+        way = self.capabilities(host_auth)["methods"][method]
+        if not way["available"]:
+            raise CvError(way["reason"], status=503 if way["reason"] == "not_configured" else 409)
         self._purge()
         session = self._session(host_auth, "声づくり")
         now = time.time()
@@ -371,14 +402,16 @@ class CvService:
     def _make_clone(self, draft_id, inp, session) -> list:
         path, _info = self._upload(inp["upload_id"])
         self._patch_draft(draft_id, phase="cloning", done=0, total=2)
-        if self.stage_reference is None:
-            raise DelegationUnavailable("no route for the recording", code="reference_route_missing")
         grant = self.stage_reference(session, path)
         body = {"name": inp["name"] or "TaleForge CV", "method": "clone", "languages": ["ja"],
                 "reference_grant": grant, "rights_confirmed": True}
         if inp.get("reference_text"):
             body["reference_text"] = inp["reference_text"]
-        answer = session.call("agent_tools", "sonic.voice.create", body, grant_ids=(grant,))
+        try:
+            answer = session.call("agent_tools", "sonic.voice.create", body, grant_ids=(grant,))
+        finally:   # SonicForge has copied what it needs; the Host does not keep the recording for the rest of the Job
+            if session.host_job is not None:
+                session.host_job.unstage(grant)
         voice_id = str(answer.get("voice_id") or "")
         if not voice_id.startswith("voice:"):
             raise DelegationError("no voice id", code="invalid_sonic_response")

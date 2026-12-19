@@ -103,7 +103,7 @@ Qwen4-35B-A3B（Q4_K_M）で、人物一覧も自動の条件。967 台詞（青
   | 作り方 | 委譲 | 状態 |
   |---|---|---|
   | 説明文 | `sonic.voice.cast` の `design`（候補 1〜6・採点とおすすめは SonicForge）→ 保存のとき `preset`（選んだ候補の asset を声に登録） | 偽の Host／SonicForge で通し済み。実機は未確認 |
-  | 参照音声 | `sonic.voice.create` の `clone`（`reference_grant`・`rights_confirmed`） | **実 Host では使えない**（§4.2）。偽物では通し済み |
+  | 参照音声 | Host の Job に預ける（`PUT …/jobs/{id}/staged` → grant）→ `sonic.voice.create` の `clone`（`grant_ids` と `input.reference_grant` に同じ grant・`rights_confirmed`）→ 預かり物を消す → `sonic.generate.batch` 1 件で見本 | 偽の Host／SonicForge で通し済み（0.2.2）。実機は未確認。預ける口の無い ControlDeck では理由つきで押せない（§4.2） |
   | SonicForge の声 | `sonic.voice.list` → `sonic.generate.batch` 1 件で見本を読ませる | 偽物で通し済み。委譲の許可が要る |
 - **権利**: 参照音声は `PUT /api/cv/reference?rights_basis=&rights_confirmed=true` でだけ受け取る（確認が無ければ本体を読む前に 422 `voice_rights_required`）。2〜60 秒・20 MB まで・PCM16 へ直して保存。保存した声か捨てた下書きの参照音声は消す（24 時間たった下書きと参照音声も消す）。CV の台帳に権利の根拠を残す。
 - **配役の引き方**: 人物の名前 → 別名・まとめた名前 → シリーズ台帳の別名、の順。シリーズの配役が先、その本だけの配役が後。次の巻は、同じシリーズに入れて同じ人物がいれば、何もしなくても同じ声が付く。
@@ -121,12 +121,16 @@ Qwen4-35B-A3B（Q4_K_M）で、人物一覧も自動の条件。967 台詞（青
   | 配役を読む・決める・外す・履歴 | `GET /api/works/{id}/speakers/cast-voices`・`PUT …/characters/{cid}/voice` `{cv_id\|null, dry_run, expected_cv_id}`（`dry_run` は別の声で読み直しになる発話と字数。食い違いは 409 `cast_conflict`）・`GET …/cast-voices/history` |
 - CV を消しても SonicForge の声は消さない（`sonic.voice.delete` は宣言していない）。
 
-### 4.2 SonicForge・Host に要る変更（参照音声）
-- いまの `sonic.voice.cast` は**説明文だけ**（design／preset／cast／synth）。参照音声は受け取らない。参照音声から作れるのは `sonic.voice.create` の `method: clone` で、入力は `reference_grant`（Host の grant）か `upload_id`（SonicForge 自身の `/addon/v1/uploads`。委譲では届かない）。
-- TaleForge が持つ録音（ブラウザから受け取ったバイト列）を Host の grant にする口が無い（grant は Host の `files.pick` からしか生まれない）。そのため実 Host では `reference_route_missing` を返し、画面は理由を出して押せなくしている。
-- 案 A（Host）: Job の中で Add-on が自分のデータを預けて短命の grant を受け取る口（例 `POST /api/v1/addon-runtime/{addon}/jobs/{id}/inputs`）。TaleForge は `CvService.stage_reference` にこれを結ぶだけで通る。委譲のとき、入力の中の `reference_grant` を委譲先向けの写しの id に置き換えるかも Host 側で要確認。
-- 案 B（SonicForge）: `sonic.voice.cast` に `stage: clone`（`reference_grant`・`rights_confirmed`・`rights_basis`・ASR の関門つき）を足す。grant の口は案 A がやはり要る。
-- 声の改名・版の口は無い（CV の名前と rev は TaleForge が持つ）。
+### 4.2 参照音声を SonicForge へ渡す道（0.2.2・feat/cv-reference）
+- いまの `sonic.voice.cast` は**説明文だけ**（design／preset／cast／synth）。参照音声から作れるのは `sonic.voice.create` の `method: clone`（`reference_grant`＝Host の grant・`rights_confirmed` 必須。schemas/voice-create-request.json blob 24c8fb3、SonicForge main 5be0bb4 で確認）。
+- **道**（ControlDeck の「Job に閉じた預かり物」。ブランチ feat/addon-job-staging・`backend/app/addon_runtime/files.py`・`grants.py`・`delegate.py`）:
+  1. 権利の確認つきで受け取った録音（TaleForge が PCM16 の WAV に直して持つ）を、下書きの Host Job の資格で `PUT /api/v1/addon-runtime/tale-forge/jobs/{job_id}/staged`（本文はバイト列・`Content-Type: audio/wav`）→ `{grant_id, …}`。読めるのはその Job と、その Job の委譲で名指しした相手だけ。30 分か Job の終わりで消える（50 MB・1 Job に 4 件まで）。
+  2. `sonic.voice.create` を委譲: 本文の `grant_ids: [grant_id]` と `input.reference_grant: grant_id`。Host が相手向けの写しの id に置き換えて SonicForge へ渡す（TaleForge は写しの id を知らない）。
+  3. 声ができたら（失敗しても）`DELETE …/staged/{grant_id}`。失敗しても Host が Job の終わりに消す。
+  実装は `backend/host.py`（`HostJob.stage`／`unstage`・`HostRuntime.staging_available`）と `backend/cv/service.py`（`_stage_with_host`・`_make_clone`）。
+- **口の無い ControlDeck**: `GET /api/cv/capabilities` が、要求の鍵で 1 度だけ口の有無を確かめる（Job の無い `…/jobs/probe/staged` へ空の PUT。口があれば 401/403、無ければ 404。10 分覚える）。無ければ `reference: {available: false, reason: "reference_route_missing"}` で、画面は理由 1 文を出して押せなくする。Job の中で 404 に当たったときも同じ理由で下書きを失敗にし、以後は押せなくする。
+- 権利の確認が無い要求は、Host へ何も送る前に断る（`voice_rights_required`）。Host が録音を受け取らない（413/415/422）ときは `reference_stage_refused`。
+- 残り: 案 B（`sonic.voice.cast` に `stage: clone` と ASR の関門）は採っていない。声の改名・版・削除の委譲の口は無い（参照音声の下書きを捨てても SonicForge の声は残る）。
 
 - 演技（一行ごとの感情）・録音・マイク・吹き替えは後続の文書（M1では送らない）。`generate.batch` の `input.emotion` と `voice.list` の対応が合う声だけ後で扱う。
 
