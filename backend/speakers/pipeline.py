@@ -22,7 +22,9 @@ T_CONF_CAP = 0.85        # a line the vote changed is never "sure"
 class Config:
     tracking: bool = True               # exchange tracking: on by default; the estimate is shown before starting
     attention_threshold: float = 0.9    # below this confidence a line needs attention (unknown always does)
-    parallel: int = 2
+    # 1 unless the user chose: a model on the other machine, and Strata on this one, do not add up with more calls at once
+    # (measured 2026-12 in ControlDeck: parallel slots do not raise the total for Strata). The Host's model list tells no slots.
+    parallel: int = 1
     rounds: int = 2                     # attribution passes with wide re-judging (evaluated: 2)
     merge_rounds: int = 3
 

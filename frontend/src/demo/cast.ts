@@ -327,7 +327,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
       if (same && work.run!.state === "succeeded") return status(id);
       if (same && work.run!.state === "interrupted") work.run!.state = "running";   // 続きから（済んだ呼び出しは送り直さない）
       else work.run = { state: "running", stage: 0, ticks: 0, calls: STAGES.map(() => 0), timer: 0, stopping: false, rev, summary: null,
-        config: { tracking: body.tracking ?? true, attention_threshold: body.attention_threshold ?? 0.9, parallel: body.parallel ?? 2 } };
+        config: { tracking: body.tracking ?? true, attention_threshold: body.attention_threshold ?? 0.9, parallel: body.parallel ?? 1 } };
       work.run!.timer = setTimeout(() => tick(id), TICK_MS) as unknown as number;
       return status(id);
     },

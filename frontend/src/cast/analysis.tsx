@@ -40,14 +40,14 @@ function StartForm({ estimate, again }: { estimate: Estimate | null; again?: boo
   const tracking = cast.use((state) => state.tracking);
   const series = cast.use((state) => state.series);
   const [threshold, setThreshold] = useState("0.9");
-  const [parallel, setParallel] = useState("2");
+  const [parallel, setParallel] = useState("1");
   const trackingCost = estimate?.stages.find((stage) => stage.stage === "tracking")?.seconds;
   const start = () => {
     const limit = Number(threshold), slots = Number(parallel);
     void startAnalysis({
       fresh: again,
       ...(limit > 0 && limit <= 1 && limit !== 0.9 ? { threshold: limit } : {}),
-      ...(Number.isInteger(slots) && slots >= 1 && slots <= 8 && slots !== 2 ? { parallel: slots } : {}),
+      ...(Number.isInteger(slots) && slots >= 1 && slots <= 8 && slots !== 1 ? { parallel: slots } : {}),
     });
   };
   return (
@@ -99,9 +99,10 @@ function Running({ status }: { status: AnalysisStatus }) {
         <span className="fk-job-title">{t("cast.run.title", { i: progress.step, n: progress.steps, stage: t(`cast.stage.${status.stage || "cast"}`) })}</span>
         <Button size="sm" icon="stop" disabled={stopping} data-tf-cast-stop onClick={() => void stopAnalysis()}>{stopping ? t("run.stopping") : t("run.stop")}</Button>
       </div>
-      <Progress value={status.llm?.waking ? null : progress.value} />
+      <Progress value={status.llm?.waking || status.waiting ? null : progress.value} />
       {/* 止まっていた LLM は Host が起こす。待ちの理由を言う（失敗ではない）。 */}
       {status.llm?.waking && <Notice tone="info"><span data-tf-cast-waking>{t("cast.llm.waking", { name: status.llm.display_name || t("cast.llm.default") })}</span></Notice>}
+      {status.waiting && <Notice tone="info"><span data-tf-cast-node-wait>{t("cast.node.waiting", { n: status.waiting.retry_in_sec })}</span></Notice>}
       {status.llm?.removed && <Notice tone="warn">{t("cast.llm.removed", { name: status.llm.removed })}</Notice>}
       <Stages status={status} />
       <p className="fk-hint" role="status" data-tf-cast-progress>

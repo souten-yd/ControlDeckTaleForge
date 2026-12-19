@@ -95,3 +95,12 @@ TF0-0 初期設計PR。第一弾（M0）を文字の小説（TXT・EPUB・ルビ
 - 実ブラウザ（playwright-core・Chrome・1280px と 320px・実サーバー 19153・偽の SonicForge・隔離データ）: 声づくり中にスタジオを離れる →「状況」に実行中 → 再読み込み →「選ぶのを待っています」→ 開くと候補と説明文が戻る → 保存 → 棚。読み上げ中に「状況」→ ページを閉じて 5 秒 → 開き直すと進んでいて終わりまで追う → M4B を作る → 受け取れる。横のはみ出し 0・console エラー 0。写しは /data1tb/ControlDeck/output/taleforge-server-side/。
 - NOT TESTED: 実 Host（Host Job の鍵の寿命と長い待ち・iframe の作り直し）・iPhone 実機のスリープ・話者の判定の実ブラウザ（偽の SonicForge のサーバーには LLM が無い。サーバーの試験だけ）・長い EPUB の実測（どれだけで 202 になるか）・`/api/activity` の重さ（本ごとに状態を組み立てる。冊数が増えたら要測定）・英語表示。
 - 既知の制限: 試聴の状態はメモリだけ（再起動で「無し」に戻る。音のファイルは残る）。登録の途中で再起動すると SonicForge に声だけ残ることがある（削除の委譲が無い）。Host が要る作業の再開は利用者の 1 回の操作が要る（Host の鍵の制約）。
+
+## 別の機械が使えない間は待って続ける（ブランチ fix/wait-for-remote-node・0.2.6・2026-12-20）
+- 背景: ControlDeck v0.425 の「この PC では動かさない」で、話者の判定はゲーム PC（Strata・並列 1・文脈 32K）へ回る。ゲーム中・応答なし・枠が 120 秒以上埋まっているときは Host が 503 + Retry-After を返す（推論 PC へは落とさない）。ゲームの間は何十分も続く。以前は 502/503/504 を 2 回（合計約 9 秒）だけ再試行して run を失敗にしていた。
+- 実装: `backend/speakers/ai.py`（`retry_after_seconds`・`AIUnavailable.retry_after` / `transient`・502/503/504 の Retry-After を読む。接続切れ・応答の途中の切断は `host_unreachable`）、`backend/speakers/llm.py`（`Caller` が待って同じ塊をやり直す: Retry-After を尊重・1 回の待ちは 1〜300 秒・助言が無いときは 3 秒から倍々で最長 60 秒・1 つの呼び出しにつき合計 6 時間まで・止めたらすぐ `Stopped`＝中断・`waiting()`）、`backend/speakers/service.py`（状態の `waiting`、「状況」の phase `waiting_node`）、`pipeline.py`（`parallel` の既定を 2 → 1）、画面（`cast/analysis.tsx` の「別の機械が使えないため待っています（あと N 秒で再試行）」・状況の phase・並列の既定表示）。画面は状態を読むだけで、待ちも再試行もサーバーのスレッドが持つ（ページを移っても続く）。
+- 待たないもの: 4xx（400・401・403・422）と `model_rejected`・`local_only_not_confirmed`・`not_configured`（待っても直らない）は今までどおり即失敗。6 時間を超えたら run は `failed`（進捗は保持・1 回の操作で続きから）。
+- 途中で切れた塊（ゲームの開始で中断）: 切れた 1 塊の要求だけを最初から送り直す。済んだ塊は run のキャッシュから返り、Host へ送らない（`tests/test_node_wait.py`）。
+- 並列: Host の `GET …/ai/models` には枠（slots）も「別の機械だけ」の印も無い（v0.425 の `addon_selectable_models` の項目は alias・display_name・runtime・loaded・thinking・vision・context_tokens だけ）。よって利用者が変えない限り `parallel` = 1。根拠: ControlDeck の実測（各ランタイムの同時実行数）で Strata は同時に呼んでも合計が伸びず、ゲーム PC の Strata は並列 1 で登録されている。2 以上は設定の「同時に呼ぶ数」で選べる。Host が枠を返すようになったら、それに合わせる（未対応）。
+- PASS: `tests/test_node_wait.py` 15 件（Retry-After の 502/503/504 と日付形式・接続切れ・待って同じ塊をやり直す・助言の秒数を守る・待ちの表示・上限で元のエラー・止めたらすぐ止まる・4xx は待たない・設定なしは即失敗・切れた塊だけやり直す・run が待ちを越えて自動で終わる／止めると中断で再開可／上限超えは failed で再開可・並列の既定 1）。
+- NOT TESTED: 実 ControlDeck とゲーム PC（実際の 503・node_aborted の形は推測。どの状態コードでも接続切れでも同じ扱い）・数十分〜6 時間の実待ち・実ブラウザの待ち表示（文言と状態の読みだけ。`ui-build --check` は通した）・Host の枠の情報（未提供）。

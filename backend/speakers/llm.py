@@ -1,14 +1,24 @@
 """The one door to the model: every call is cached per run in the database (a stopped or crashed run resumes
-exactly where it was: the cached calls are free), counted, timed, and checked for the stop flag first."""
+exactly where it was: the cached calls are free), counted, timed, and checked for the stop flag first.
+
+When the model cannot answer for a while (the Host answers 502/503/504 with Retry-After because the other machine is
+busy playing a game, or the connection was cut in the middle of an answer), the call WAITS and asks again: the same
+chunk again from its start, never the chunks already cached. It waits as the Host advises (Retry-After, 1..300 s per
+wait; 3 s growing to 60 s when it gave no advice) up to `wait_limit` (6 hours) in total for that one call, and stops
+at once when the user stops the run. `waiting()` tells the state to show. 4xx and other non-retryable errors are not
+waited for."""
 import hashlib
 import json
 import threading
 import time
 
-from .ai import AI, AIError
+from .ai import AI, AIError, AIUnavailable
 
 MAX_TOKENS = 8192
 THINK_TIMEOUT, PLAIN_TIMEOUT = 300, 120
+WAIT_LIMIT = 6 * 3600       # seconds one call may wait for a machine that cannot answer
+MIN_WAIT = 1.0              # never ask again sooner than this, whatever the Host advised
+MAX_ONE_WAIT = 300          # a single wait is at most this long, so the machine is asked again often enough
 
 
 class Stopped(Exception):
@@ -17,13 +27,40 @@ class Stopped(Exception):
 
 class Caller:
     def __init__(self, repo, ai: AI, owner: str, work_id: str, run_id: str, *, stop: threading.Event | None = None,
-                 retries: int = 2, backoff: float = 3.0, on_call=None):
+                 backoff: float = 3.0, on_call=None, wait_limit: float = WAIT_LIMIT):
         self.repo, self.ai, self.owner, self.work_id, self.run_id = repo, ai, owner, work_id, run_id
-        self.stop, self.retries, self.backoff, self.on_call = stop or threading.Event(), retries, backoff, on_call
+        self.stop, self.backoff, self.on_call = stop or threading.Event(), backoff, on_call
+        self.wait_limit = wait_limit
+        self._waits: dict[int, dict] = {}     # thread id -> the wait in progress
         self.stage = ""
         self.new_calls = 0
         self.cached_calls = 0
         self._lock = threading.Lock()
+
+    def waiting(self) -> dict | None:
+        """The wait in progress (the soonest retry among the parallel calls), or None. For the status the screen reads."""
+        now = time.monotonic()
+        with self._lock:
+            ws = list(self._waits.values())
+        if not ws:
+            return None
+        w = min(ws, key=lambda x: x["until"])
+        return {"retry_in_sec": max(0, round(w["until"] - now)), "reason": w["code"], "attempt": w["attempt"],
+                "waited_sec": round(max(now - x["since"] for x in ws)), "limit_sec": round(self.wait_limit)}
+
+    def _wait(self, e: AIError, attempt: int, started: float) -> None:
+        """Sleep before asking again (raises `e` when waiting cannot help or the limit is spent; Stopped on stop)."""
+        advised = getattr(e, "retry_after", None)
+        delay = min(MAX_ONE_WAIT, max(MIN_WAIT, advised)) if advised is not None else min(60.0, self.backoff * 2 ** (attempt - 1))
+        now = time.monotonic()
+        if now - started + delay > self.wait_limit:
+            raise e
+        tid = threading.get_ident()
+        with self._lock:
+            self._waits[tid] = {"until": now + delay, "since": self._waits.get(tid, {}).get("since", now),
+                                "code": e.code, "attempt": attempt}
+        if self.stop.wait(delay):
+            raise Stopped()
 
     def __call__(self, stage: str, system: str, user: str, *, max_tokens: int = 900, thinking: bool = False,
                  label: str = "") -> str:
@@ -37,17 +74,23 @@ class Caller:
                 self.cached_calls += 1
             return hit
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-        t0, attempt = time.time(), 0
-        while True:
-            try:
-                res = self.ai.complete(messages, max_tokens=max_tokens, thinking=thinking,
-                                       timeout_seconds=THINK_TIMEOUT if thinking else PLAIN_TIMEOUT)
-                break
-            except AIError as e:
-                attempt += 1
-                if not e.retryable or attempt > self.retries or self.stop.is_set():
-                    raise
-                time.sleep(self.backoff * attempt)
+        t0, started, attempt = time.time(), time.monotonic(), 0
+        try:
+            while True:
+                try:
+                    res = self.ai.complete(messages, max_tokens=max_tokens, thinking=thinking,
+                                           timeout_seconds=THINK_TIMEOUT if thinking else PLAIN_TIMEOUT)
+                    break
+                except AIError as e:
+                    attempt += 1
+                    if self.stop.is_set():
+                        raise Stopped() from e
+                    if not e.retryable or (isinstance(e, AIUnavailable) and not e.transient):
+                        raise
+                    self._wait(e, attempt, started)
+        finally:
+            with self._lock:
+                self._waits.pop(threading.get_ident(), None)
         sec = time.time() - t0
         self.repo.put_call(self.owner, self.work_id, self.run_id, key, stage, label, res.text, sec,
                            len(system) + len(user), len(res.text), thinking, res.provenance)

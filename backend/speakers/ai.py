@@ -8,6 +8,8 @@ model is woken by the Host inside the call (admission + ensure_ready, about 90 s
 Limits of the Host: max_tokens <= 8192, timeout_seconds <= 300.
 """
 import re
+import time
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
@@ -26,10 +28,28 @@ class AIError(Exception):
 
 
 class AIUnavailable(AIError):
-    """No usable route right now (not configured, Host down, model busy). Retry later; progress is kept."""
+    """No usable route right now (Host down, model busy, the other machine is playing a game). Retry later; progress
+    is kept. `retry_after` is the Host's own advice in seconds (Retry-After), None when it gave none. `transient` is
+    False when waiting cannot help (nothing is configured): the caller must not wait hours for that."""
 
-    def __init__(self, message, *, code="ai_unavailable"):
+    def __init__(self, message, *, code="ai_unavailable", retry_after: float | None = None, transient: bool = True):
         super().__init__(message, code=code, retryable=True)
+        self.retry_after, self.transient = retry_after, transient
+
+
+def retry_after_seconds(value: str | None) -> float | None:
+    """`Retry-After` is delta-seconds or an HTTP date; anything else is no advice. Clamped to 0..3600."""
+    if not value or not value.strip():
+        return None
+    value = value.strip()
+    try:
+        sec = float(value)
+    except ValueError:
+        try:
+            sec = parsedate_to_datetime(value).timestamp() - time.time()
+        except (TypeError, ValueError):
+            return None
+    return max(0.0, min(sec, 3600.0)) if sec == sec else None
 
 
 @dataclass
@@ -59,7 +79,7 @@ class HostAI:
 
     def complete(self, messages, *, max_tokens, thinking=False, timeout_seconds=120):
         if not self.base_url or self.credentials is None:
-            raise AIUnavailable("Host AI is not configured", code="not_configured")
+            raise AIUnavailable("Host AI is not configured", code="not_configured", transient=False)
         # The first call may include waking the model (the Host waits up to 180 s for it): give it the full limit.
         timeout = MAX_TIMEOUT if not self.answered else min(int(timeout_seconds), MAX_TIMEOUT)
         body = {"capability": "text.generate", "messages": messages, "temperature": 0.0,
@@ -73,7 +93,8 @@ class HostAI:
         except httpx.HTTPError as e:
             raise AIUnavailable(f"Host unreachable: {type(e).__name__}", code="host_unreachable") from e
         if r.status_code in (502, 503, 504):
-            raise AIUnavailable("the Host model is not available now", code=f"http_{r.status_code}")
+            raise AIUnavailable("the Host model is not available now", code=f"http_{r.status_code}",
+                                retry_after=retry_after_seconds(r.headers.get("retry-after")))
         if self.model and r.status_code in (400, 403):
             # not (or no longer) a local LLM registered in ControlDeck; nothing else of this request can be wrong
             raise AIError("the chosen model was refused by the Host", code="model_rejected")
@@ -98,7 +119,7 @@ def host_models(base_url: str, authorization: str, *, caller: str = CALLER,
     """The local LLMs the user may choose (`GET …/ai/models`, ControlDeck v0.410). The credential is used for this one
     request and kept nowhere. Raises AIUnavailable when the list cannot be read (an older Host, no permission, down)."""
     if not base_url or not authorization:
-        raise AIUnavailable("Host AI is not configured", code="not_configured")
+        raise AIUnavailable("Host AI is not configured", code="not_configured", transient=False)
     try:
         with httpx.Client(timeout=timeout, follow_redirects=False, transport=transport) as client:
             r = client.get(f"{base_url.rstrip('/')}/api/v1/addon-runtime/{caller}/ai/models",

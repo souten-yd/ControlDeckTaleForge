@@ -87,6 +87,7 @@ class Base(unittest.TestCase):
                               ai=FakeAI(lambda messages, thinking: "{}"))
         self.ws, self.cv, self.sv = self.app.state.workspace, self.app.state.cv, self.app.state.speakers
         self.sv.backoff = 0
+        self.sv.wait_limit = 0.05      # an outage that never ends must fail fast in tests (the real limit is 6 hours)
         self.c = TestClient(self.app)
 
     def book(self):

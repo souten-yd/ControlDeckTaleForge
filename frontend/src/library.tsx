@@ -63,7 +63,7 @@ export function LibraryView() {
 }
 
 const ACTIVITY_TONE: Record<ActivityItem["state"], "ok" | "warn" | "danger" | "accent"> = { running: "accent", paused: "warn", failed: "danger", waiting_choice: "warn" };
-const PHASES = new Set(["waking", "saving", "designing", "receiving", "cloning", "previewing"]);
+const PHASES = new Set(["waking", "waiting_node", "saving", "designing", "receiving", "cloning", "previewing"]);
 
 function ActivityRow({ item }: { item: ActivityItem }) {
   const open = () => {

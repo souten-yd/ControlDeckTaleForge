@@ -29,6 +29,8 @@ export interface AnalysisStatus {
   config?: AnalysisConfig;
   /** この解析が使う LLM。`alias` が空なら ControlDeck の既定。`waking` は、止まっていたモデルを Host が起こしている間。
    *  `removed` は、選んでいたのに ControlDeck から無くなっていて既定に戻したモデル。 */
+  /** 別の機械が使えない（ゲーム中・枠が埋まっている）間、解析は自分で待って再試行する。`retry_in_sec` は次の再試行まで。 */
+  waiting?: { retry_in_sec: number; reason: string; attempt: number; waited_sec: number; limit_sec: number } | null;
   llm?: { alias: string; display_name: string; removed: string | null; thinking: boolean | null; waking: boolean };
   summary?: { lines?: number; attention?: number; attention_quotes?: number; calls?: number; sec?: number } | null;
 }
