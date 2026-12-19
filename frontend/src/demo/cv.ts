@@ -78,7 +78,7 @@ export function createDemoCv(cast: CastApi): CvApi {
     entry.draft = { ...entry.draft, state: "ready", candidates, progress: null };
   };
 
-  return {
+  const self: CvApi = {
     capabilities: async () => caps,
     list: async () => ({ voices: [...voices.values()].map(pub).reverse(), series: await cast.listSeries(), fake: true }),
     async update(cvId, body) {
@@ -95,7 +95,10 @@ export function createDemoCv(cast: CastApi): CvApi {
       return { characters: keys.length, applied: !dryRun };
     },
     sampleUrl: (item) => tone(voices.get(item.id)?.seedTone ?? 0),
-    preview: async (cvId) => tone(get(cvId).seedTone, 2),
+    preview: async (cvId) => { get(cvId); return { state: "ready", error: null }; },
+    previewState: async (cvId) => { get(cvId); return { state: "ready", error: null }; },
+    previewUrl: (cvId) => tone(voices.get(cvId)?.seedTone ?? 0, 2),
+    drafts: async () => [...drafts.values()].map((entry) => entry.draft).filter((draft) => draft.state !== "saved" && draft.state !== "canceled").reverse(),
     sonicVoices: async () => ({ voices: sonic.map((item) => ({ ...item, on_shelf: [...voices.values()].some((saved) => saved.voice_id === item.voice_id) })) }),
     async putReference(file, basis) {
       if (!caps.rights.includes(basis)) fail("voice_rights_required");
@@ -123,10 +126,11 @@ export function createDemoCv(cast: CastApi): CvApi {
         voiceId = base.voice_id; seeds = [Number(base.voice_id.slice(-1)) * 3];
       }
       const draft: Draft = {
-        id: id("d"), state: "running", method, candidates: [], error: null,
+        id: id("d"), state: "running", method, candidates: [], error: null, context: body.context ?? {},
         input: { name: body.name ?? null, description: body.description ?? null, sample_text: body.sample_text ?? SAMPLE, candidates: body.candidates ?? null, variation: body.variation ?? 0 },
         progress: { phase: method === "description" ? "designing" : method === "reference" ? "cloning" : "previewing", done: 0, total: seeds.length },
       };
+      if (body.discard) { clearTimeout(drafts.get(body.discard)?.timer); drafts.delete(body.discard); }
       const entry: DemoDraft = { draft, body, seeds, basis, voiceId, timer: 0 };
       entry.timer = setTimeout(() => { if (entry.draft.state === "running") finish(entry); }, 1400) as unknown as number;
       drafts.set(draft.id, entry);
@@ -159,9 +163,15 @@ export function createDemoCv(cast: CastApi): CvApi {
         seedTone: entry.seeds[index - 1] ?? 0,
       };
       voices.set(saved.id, saved);
-      drafts.delete(draftId);
       if (entry.body.upload_id) uploads.delete(entry.body.upload_id);
-      return pub(saved);
+      // 本番と同じく、保存に続く配役はサーバー役が行う（画面は 2 つの口を順に呼ばない）。
+      let assignError: string | null = null;
+      if (body.assign_to) {
+        try { await self.assign(body.assign_to.work_id, body.assign_to.character_id, saved.id, false); }
+        catch (error) { assignError = error instanceof ForgeError ? error.code : "unknown_character"; }
+      }
+      entry.draft = { ...entry.draft, state: "saved", cv_id: saved.id, assign_error: assignError, progress: null };
+      return entry.draft;
     },
     async castVoices(workId): Promise<CastVoices> {
       const sid = await cast.seriesOf(workId);
@@ -192,4 +202,5 @@ export function createDemoCv(cast: CastApi): CvApi {
       return impact;
     },
   };
+  return self;
 }

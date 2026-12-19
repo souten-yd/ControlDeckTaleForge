@@ -408,10 +408,11 @@ export async function createSeries(title: string, author: string): Promise<void>
   if (!title.trim()) return;
   patchSeries({ busy: true });
   try {
-    const made = await api().createSeries(title.trim(), author.trim());
-    patchSeries({ list: [...cast.get().series.list, made] });
-    await chooseSeries(made.id);
-  } catch (error) { toast(describeError(error), "danger"); patchSeries({ busy: false }); }
+    const made = await api().createSeries(title.trim(), author.trim(), cast.get().workId);
+    patchSeries({ list: [...cast.get().series.list, made], currentId: made.id });
+    await loadLedger();
+  } catch (error) { toast(describeError(error), "danger"); }
+  patchSeries({ busy: false });
 }
 export async function syncLedger(): Promise<void> {
   patchSeries({ busy: true });

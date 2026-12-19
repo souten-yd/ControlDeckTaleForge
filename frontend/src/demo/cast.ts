@@ -469,11 +469,12 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
     },
 
     listSeries: async () => [...seriesList],
-    async createSeries(title, author) {
+    async createSeries(title, author, workId) {
       seriesSeq += 1;
       const made = { id: `demo-series-${seriesSeq}`, title: title.trim().slice(0, 200), author: author.trim().slice(0, 200) };
       seriesList.push(made);
       ledgers.set(made.id, []);
+      if (workId) cast(workId).seriesId = made.id;
       return made;
     },
     async setSeries(id, seriesId) {

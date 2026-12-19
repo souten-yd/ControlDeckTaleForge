@@ -1,10 +1,12 @@
-import { Badge, Button, Card, Chips, EmptyState, ErrorNotice, ExpertHint, ExpertOnly, Facts, Field, List, ListItem, MenuButton, Notice, Progress, Row, Section, Select, Stack, Tabs, TextInput, setLocale, t, useExpert, useLocale } from "@forge/kit";
+import { Badge, Button, Card, Chips, EmptyState, ErrorNotice, ExpertHint, ExpertOnly, Facts, Field, List, ListItem, MenuButton, Notice, Progress, Row, Section, Select, Stack, Tabs, TextInput, describeError, setLocale, t, useExpert, useLocale } from "@forge/kit";
 import { useEffect, useState } from "react";
-import { backend, type WorkState, type WorkSummary } from "./api";
+import { backend, type ActivityItem, type WorkState, type WorkSummary } from "./api";
+import { openCast } from "./cast/state";
+import { openStudio } from "./cv/state";
 import { ShelfView } from "./cv/shelf";
 import { cv, loadShelves } from "./cv/state";
 import { count, formatRest } from "./format";
-import { app, chooseLlm, deleteWork, isRunning, navigate, newBook, openWork, reloadLlm } from "./state";
+import { app, chooseLlm, deleteWork, dismissImport, isRunning, navigate, newBook, openWork, reloadLlm } from "./state";
 
 const TONE: Record<WorkState, "ok" | "warn" | "danger" | "accent" | undefined> = {
   imported: undefined, generating: "accent", paused: "warn", partial: "accent", done: "ok", failed: "danger",
@@ -60,14 +62,42 @@ export function LibraryView() {
   );
 }
 
-/** 状況。動いている・止まっている・失敗した本だけを出す。 */
+const ACTIVITY_TONE: Record<ActivityItem["state"], "ok" | "warn" | "danger" | "accent"> = { running: "accent", paused: "warn", failed: "danger", waiting_choice: "warn" };
+const PHASES = new Set(["waking", "saving", "designing", "receiving", "cloning", "previewing"]);
+
+function ActivityRow({ item }: { item: ActivityItem }) {
+  const open = () => {
+    if (item.kind === "voice") void openStudio({ resume: item.draft_id });
+    else if (item.work_id) void openWork(item.work_id).then(() => { if (item.kind === "analysis") openCast(); });
+    else navigate("create");
+  };
+  const title = item.title || (item.kind === "voice" ? t("activity.untitledVoice") : "");
+  return (
+    <ListItem
+      title={<button type="button" className="tf-link" data-tf-activity={item.kind} data-state={item.state} onClick={open}>{t(`activity.kind.${item.kind}`)}{title ? `: ${title}` : ""}</button>}
+      sub={item.state === "failed" && item.error ? describeError(item.error) : item.phase && PHASES.has(item.phase) ? t(`activity.phase.${item.phase}`) : undefined}
+      side={<Row>
+        <Badge tone={ACTIVITY_TONE[item.state]}>{t(`activity.state.${item.state}`)}</Badge>
+        {item.kind === "import" && item.state === "failed"
+          ? <Button size="sm" onClick={() => void dismissImport(item.id)}>{t("activity.dismiss")}</Button>
+          : <Button size="sm" onClick={open}>{t("activity.open")}</Button>}
+      </Row>}>
+      {item.state === "running" && <Progress value={item.progress} />}
+    </ListItem>
+  );
+}
+
+/** 状況。サーバーで動いている・止まっている・利用者を待っている作業を、種類を問わず全部出す。 */
 export function ActivityView() {
   useLocale();
-  const works = app.use((state) => state.works).filter((work) => work.state === "generating" || work.state === "paused" || work.state === "failed");
+  const activity = app.use((state) => state.activity);
+  const items = activity?.items ?? [];
   return (
     <div className="tf-page tf-narrow" data-tf-view="activity">
-      <Section title={t("fk.activity")}>
-        {works.length === 0 ? <EmptyState>{t("activity.empty")}</EmptyState> : <List>{works.map((work) => <WorkRow key={work.id} work={work} />)}</List>}
+      <Section title={t("fk.activity")} hint={t("activity.about")}>
+        {!activity ? <p className="fk-hint">{t("fk.loading")}</p>
+          : items.length === 0 ? <EmptyState>{t("activity.empty")}</EmptyState>
+          : <List>{items.map((item) => <ActivityRow key={`${item.kind}-${item.id}`} item={item} />)}</List>}
       </Section>
     </div>
   );

@@ -39,6 +39,7 @@ class PolicyIn(BaseModel):
 class SeriesIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     author: str = Field(default="", max_length=200)
+    work_id: str | None = Field(default=None, max_length=64)   # put this book into the new series (one request, not two)
 
 
 class WorkSeriesIn(BaseModel):
@@ -137,7 +138,12 @@ def add(app: FastAPI, sv, host_ai=None):
 
     @app.post("/api/series", status_code=201)
     def create_series(body: SeriesIn):
-        return sv.create_series(body.title, body.author)
+        if body.work_id:
+            sv._work(body.work_id)
+        made = sv.create_series(body.title, body.author)
+        if body.work_id:
+            sv.set_series(body.work_id, made["id"])
+        return made
 
     @app.get("/api/series/{series_id}/ledger")
     def ledger(series_id: str):

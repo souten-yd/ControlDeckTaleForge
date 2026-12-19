@@ -1,7 +1,7 @@
 import { confirmDialog, createStore, describeError, t, toast } from "@forge/kit";
 import { castRunning, loadCast } from "./cast/state";
-import { setCastChanged } from "./cv/state";
-import { backend, type GenerateBody, type LlmChoice, type Scope, type VoiceList, type WorkDetail, type WorkSummary } from "./api";
+import { setActivityChanged, setCastChanged } from "./cv/state";
+import { backend, type Activity, type GenerateBody, type ImportStatus, type LlmChoice, type Scope, type VoiceList, type WorkDetail, type WorkSummary } from "./api";
 
 export type View = "create" | "library" | "activity" | "settings";
 export interface RenameTarget { kind: "work" | "chapter"; index: number; value: string }
@@ -16,6 +16,10 @@ interface AppState {
   voices: VoiceList | null;
   /** 話者の判定に使える LLM（ControlDeck の手元の LLM）と、いま選んでいる物。 */
   llm: LlmChoice | null;
+  /** サーバーで動いている・利用者を待っている作業（「状況」と、ナビの数）。 */
+  activity: Activity | null;
+  /** 読み取り中の取り込み（サーバーのジョブ）。 */
+  importId: string;
   /** 読み取り中のファイル名。 */
   importing: string;
   importError: unknown;
@@ -29,7 +33,7 @@ interface AppState {
 }
 
 export const app = createStore<AppState>({
-  view: "create", workId: "", work: null, works: [], loaded: false, voices: null, llm: null,
+  view: "create", workId: "", work: null, works: [], loaded: false, voices: null, llm: null, activity: null, importId: "",
   importing: "", importError: null, actionError: null, attentionOpen: false, rename: null, playing: null, voiceChoice: "",
 });
 
@@ -44,6 +48,7 @@ export function navigate(view: View): void {
   if (view === "settings") void reloadLlm();
   backend().host.syncRoute(view === "create" ? "/" : `/${view}`);
   if (view === "library" || view === "activity") void reloadWorks();
+  if (view === "activity") void reloadActivity();
 }
 
 function setWork(work: WorkDetail): void {
@@ -71,7 +76,7 @@ let timer = 0;
 function schedule(): void {
   clearTimeout(timer);
   const state = app.get();
-  const active = isRunning(state.work) || ((state.view === "library" || state.view === "activity") && state.works.some(isRunning));
+  const active = isRunning(state.work) || state.work?.m4b?.state === "building" || ((state.view === "library" || state.view === "activity") && state.works.some(isRunning));
   if (!active) return;
   timer = setTimeout(() => { void poll(); }, 1200) as unknown as number;
 }
@@ -79,7 +84,7 @@ function schedule(): void {
 async function poll(): Promise<void> {
   const state = app.get();
   try {
-    if (state.workId && isRunning(state.work)) setWork(await backend().detail(state.workId));
+    if (state.workId && (isRunning(state.work) || state.work?.m4b?.state === "building")) setWork(await backend().detail(state.workId));
     if ((state.view === "library" || state.view === "activity") && state.works.some(isRunning)) app.set({ works: await backend().list() });
   } catch { /* 次の回でもう一度読む（切れている間も画面は残す） */ }
   schedule();
@@ -116,6 +121,7 @@ export async function reloadWorks(): Promise<void> {
 export async function reloadAll(): Promise<void> {
   void backend().voices().then((voices) => app.set({ voices })).catch(() => app.set({ voices: { source: "default", voices: [], default: "" } }));
   void reloadLlm();
+  void reloadActivity();
   await reloadWorks();
   const state = app.get();
   const id = state.workId || state.works.find((work) => work.state !== "done")?.id || "";
@@ -142,9 +148,67 @@ export function newBook(): void {
 
 export async function importFile(file: File): Promise<void> {
   app.set({ importing: file.name, importError: null });
-  try { setWork(await backend().importFile(file)); void reloadWorks(); }
-  catch (error) { app.set({ importError: error }); }
+  try {
+    // 送るまでが画面の仕事。読み取り（文字コード・ルビ・章）はサーバーのジョブで、ページを離れても終わる。
+    const got = await backend().importFile(file);
+    if ("import" in got) { followImport(got.import); return; }
+    setWork(got); void reloadWorks();
+  } catch (error) { app.set({ importError: error }); }
   app.set({ importing: "" });
+}
+
+let importTimer = 0;
+/** 読み取り中の取り込みを、サーバーの状態で追う（開き直した画面もここから続きを出す）。 */
+function followImport(status: ImportStatus): void {
+  clearTimeout(importTimer);
+  if (status.state === "running") {
+    app.set({ importing: status.name, importId: status.id });
+    importTimer = setTimeout(async () => {
+      try { followImport(await backend().importStatus(status.id)); }
+      catch { followImport(status); }
+    }, 1000) as unknown as number;
+    return;
+  }
+  app.set({ importing: "", importId: "" });
+  if (status.state === "done" && status.work_id) {
+    void reloadWorks();
+    if (!app.get().workId) void openWork(status.work_id, false);
+    else toast(t("import.done", { name: status.name }));
+  } else if (status.state === "failed") {
+    app.set({ importError: status.error ?? { code: "import_failed" } });
+    void backend().dismissImport(status.id).catch(() => {});
+  }
+  void reloadActivity();
+}
+
+/** M4B を作り始める（作るのはサーバー）。 */
+export async function startM4b(): Promise<void> {
+  const { workId } = app.get();
+  const start = backend().startM4b;
+  if (!start || !workId) return;
+  await act(() => start(workId));
+  void reloadActivity();
+}
+
+/* ── 状況: サーバーで動いている作業 ─────────────────────────────────────── */
+let activityTimer = 0;
+export async function reloadActivity(): Promise<void> {
+  clearTimeout(activityTimer);
+  try {
+    const activity = await backend().activity();
+    app.set({ activity });
+    // 開き直した画面: 読み取り中の取り込みがあれば、続きを出す。
+    const running = activity.items.find((item) => item.kind === "import" && item.state === "running");
+    if (running && !app.get().importId) followImport({ id: running.id, name: running.title, state: "running", work_id: null, error: null });
+    // 動いている間と「状況」を開いている間は、読み続ける（読むだけ。作業はサーバーが進める）。
+    if (activity.running > 0 || app.get().view === "activity") activityTimer = setTimeout(() => { void reloadActivity(); }, activity.running > 0 ? 2500 : 6000) as unknown as number;
+  } catch { activityTimer = setTimeout(() => { void reloadActivity(); }, 6000) as unknown as number; }
+}
+setActivityChanged(() => { void reloadActivity(); });
+
+export async function dismissImport(id: string): Promise<void> {
+  try { await backend().dismissImport(id); } catch { /* もう無い */ }
+  void reloadActivity();
 }
 
 export async function importSample(): Promise<void> {
@@ -167,7 +231,7 @@ export function generate(scope: Scope, extra: Omit<GenerateBody, "scope"> = {}):
   backend().speaker?.stop();
   app.set({ playing: null });
   return act(() => backend().generate(workId, { scope, ...(voiceChoice ? { voice_id: voiceChoice } : {}), ...extra }))
-    .then((ok) => { if (ok && !backend().demo) app.set({ voiceChoice: "" }); return ok; });
+    .then((ok) => { if (ok && !backend().demo) app.set({ voiceChoice: "" }); void reloadActivity(); return ok; });
 }
 export const stop = (): Promise<boolean> => act(() => backend().stop(app.get().workId));
 

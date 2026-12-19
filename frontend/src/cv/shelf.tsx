@@ -34,7 +34,7 @@ export function ShelfView() {
   useEffect(() => { void loadShelves(); }, []);
   if (error && !list) return <ErrorNotice error={error} actions={<Button size="sm" onClick={() => void loadShelves()}>{t("fk.retry")}</Button>} />;
   if (!list) return <p className="fk-hint">{t("fk.loading")}</p>;
-  const make = <Button variant="primary" icon="plus" data-tf-cv-new onClick={() => openStudio()}>{t("cv.new")}</Button>;
+  const make = <Button variant="primary" icon="plus" data-tf-cv-new onClick={() => void openStudio()}>{t("cv.new")}</Button>;
   if (list.voices.length === 0) return <EmptyState action={make}>{t("cv.empty")}</EmptyState>;
   const library = list.voices.filter((item) => item.shelf === "library");
   const groups = list.series.map((series) => ({ series, voices: list.voices.filter((item) => item.shelf === "series" && item.series_id === series.id) })).filter((group) => group.voices.length > 0);
@@ -68,7 +68,16 @@ export function CvSheet() {
   const move = (shelf: Shelf, seriesId?: string) => void updateCv(item.id, { shelf, series_id: shelf === "series" ? seriesId ?? item.series_id ?? list.series[0]?.id ?? null : null });
   const speak = async () => {
     setBusy(true); setError("");
-    try { setHeard(await backend().cv.preview(item.id, line.trim())); } catch (failure) { setError(describeError(failure)); }
+    try {
+      // 読むのはサーバー。ここは状態を読んで待つだけ（シートを閉じても、音はできあがる）。
+      let state = await backend().cv.preview(item.id, line.trim());
+      while (state.state === "running") {
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        state = await backend().cv.previewState(item.id);
+      }
+      if (state.state === "ready") setHeard(backend().cv.previewUrl(item.id));
+      else setError(describeError(state.error ?? { code: "preview_failed" }));
+    } catch (failure) { setError(describeError(failure)); }
     setBusy(false);
   };
   return (
@@ -102,7 +111,7 @@ export function CvSheet() {
         </Field>
         <p className="fk-hint">{item.used_by > 0 ? t("cv.detail.used", { n: item.used_by }) : t("cv.detail.unused")}</p>
         <Row wrap>
-          <Button icon="refresh" data-tf-cv-remake onClick={() => openStudio({ replace: item, method: item.method === "description" ? "description" : item.method })}>{t("cv.detail.remake")}</Button>
+          <Button icon="refresh" data-tf-cv-remake onClick={() => void openStudio({ replace: item, method: item.method === "description" ? "description" : item.method })}>{t("cv.detail.remake")}</Button>
           <Button variant="danger" icon="trash" data-tf-cv-delete onClick={() => void deleteCv(item)}>{t("fk.delete")}</Button>
         </Row>
         <ExpertHint items={[t("cv.detail.facts")]} />
@@ -198,7 +207,7 @@ export function CvPicker() {
               </>
             )}
             <Row wrap>
-              <Button variant={voices.length === 0 ? "primary" : "default"} icon="plus" data-tf-cv-make-for onClick={() => openStudio({ forPerson: forPerson ?? undefined })}>{t("cv.pick.make")}</Button>
+              <Button variant={voices.length === 0 ? "primary" : "default"} icon="plus" data-tf-cv-make-for onClick={() => void openStudio({ forPerson: forPerson ?? undefined })}>{t("cv.pick.make")}</Button>
               {person.cv && <Button data-tf-cv-clear disabled={picker.busy} onClick={() => void previewAssign(null)}>{t("cv.pick.clear")}</Button>}
             </Row>
           </>

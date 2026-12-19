@@ -93,7 +93,8 @@ export interface CastApi {
   setPolicy(workId: string, id: string, policy: VoicePolicy, dryRun: boolean): Promise<Impact>;
   voicePlan(workId: string): Promise<VoicePlan>;
   listSeries(): Promise<Series[]>;
-  createSeries(title: string, author: string): Promise<Series>;
+  /** 作って、その本を入れる（1 回の要求。サーバーが続けて行う）。 */
+  createSeries(title: string, author: string, workId?: string): Promise<Series>;
   setSeries(workId: string, seriesId: string | null): Promise<unknown>;
   ledger(seriesId: string): Promise<{ series: Series; characters: LedgerEntry[] }>;
   syncLedger(workId: string): Promise<{ characters: number }>;
@@ -127,7 +128,7 @@ export function createRestCast(api: Transport): CastApi {
     setPolicy: (id, cid, policy, dryRun) => api.put(`${person(id, cid)}/voice-policy`, { policy, dry_run: dryRun }),
     voicePlan: (id) => api.get(`${base(id)}/voice-plan`),
     listSeries: () => api.get("/series"),
-    createSeries: (title, author) => api.post("/series", { title, author }),
+    createSeries: (title, author, workId) => api.post("/series", { title, author, ...(workId ? { work_id: workId } : {}) }),
     setSeries: (id, seriesId) => api.put(`/works/${encodeURIComponent(id)}/series`, { series_id: seriesId }),
     ledger: (seriesId) => api.get(`/series/${encodeURIComponent(seriesId)}/ledger`),
     syncLedger: (id) => api.post(`${base(id)}/ledger/sync`),

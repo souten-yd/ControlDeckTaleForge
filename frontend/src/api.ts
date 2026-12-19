@@ -40,7 +40,18 @@ export interface WorkDetail extends WorkSummary {
   voice_id: string;
   settings: { batch_size: number; pause_ms: number };
   m4b_ready: boolean;
+  /** M4B はサーバーのジョブが作る。ready になったら受け取れる。 */
+  m4b?: { state: "none" | "building" | "ready" | "failed" | "interrupted"; error: { code: string } | null };
 }
+/** 取り込みもサーバーのジョブ。長い本は running で返り、状態を読んで待つ。 */
+export interface ImportStatus { id: string; name: string; state: "running" | "done" | "failed"; work_id: string | null; error: { code: string } | null }
+/** いま動いている・利用者を待っている作業（どの画面からでも見える）。 */
+export interface ActivityItem {
+  kind: "import" | "narration" | "analysis" | "m4b" | "voice"; id: string; title: string;
+  state: "running" | "paused" | "failed" | "waiting_choice"; progress: number | null;
+  work_id?: string; draft_id?: string; phase?: string; stopping?: boolean; error?: { code: string; message?: string } | null;
+}
+export interface Activity { items: ActivityItem[]; running: number; attention: number }
 export interface VoiceList { source: "fake" | "default" | "browser"; voices: { id: string; name: string; cv_id?: string }[]; default: string }
 export interface GenerateBody { scope: Scope; voice_id?: string; batch_size?: number; pause_ms?: number }
 export interface UiPrefs { expert: boolean; locale: string; narrator_voice_id: string; /** 話者の判定に使う LLM の alias。空なら ControlDeck の既定。 */ llm_model: string }
@@ -68,7 +79,14 @@ export interface Backend {
   voices(): Promise<VoiceList>;
   llmModels(): Promise<LlmChoice>;
   list(): Promise<WorkSummary[]>;
-  importFile(file: File): Promise<WorkDetail>;
+  /** 読み取りが短ければ本が、長ければ取り込みの状態（`import`）が返る。どちらでも、サーバーは最後まで読む。 */
+  importFile(file: File): Promise<WorkDetail | { import: ImportStatus }>;
+  imports(): Promise<ImportStatus[]>;
+  importStatus(id: string): Promise<ImportStatus>;
+  dismissImport(id: string): Promise<unknown>;
+  activity(): Promise<Activity>;
+  /** M4B を作り始める（作るのはサーバー。できたら `m4b.state` が ready）。 */
+  startM4b?(id: string): Promise<WorkDetail>;
   importSample?(): Promise<WorkDetail>;
   detail(id: string): Promise<WorkDetail>;
   renameWork(id: string, title: string): Promise<WorkDetail>;
@@ -104,6 +122,11 @@ export function createRestBackend(): Backend {
     list: () => api.get("/works"),
     // 本体はそのまま送る（multipart にしない）。権利の確認は画面で済ませてから呼ぶ。
     importFile: (file) => api.request(`/works/import?name=${encodeURIComponent(file.name)}&rights_confirmed=true`, { method: "PUT", body: file }),
+    imports: async () => (await api.get<{ imports: ImportStatus[] }>("/imports")).imports,
+    importStatus: (id) => api.get(`/imports/${encodeURIComponent(id)}`),
+    dismissImport: (id) => api.del(`/imports/${encodeURIComponent(id)}`),
+    activity: () => api.get("/activity"),
+    startM4b: (id) => api.post(`${work(id)}/m4b`),
     detail: (id) => api.get(work(id)),
     renameWork: (id, title) => api.put(`${work(id)}/title`, { title }),
     deleteWork: async (id) => { await api.del(work(id)); },

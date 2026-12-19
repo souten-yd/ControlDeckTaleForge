@@ -31,19 +31,34 @@ export interface Candidate {
   /** SonicForge が採点して選んだ 1 本。 */
   recommended: boolean; checked: boolean; issues: string[];
 }
-export type DraftState = "running" | "ready" | "failed" | "canceled";
+/** ready ＝ 候補ができて利用者の選択を待っている。saving ＝ 選んだ後、サーバーが登録（と配役）を進めている。 */
+export type DraftState = "running" | "ready" | "saving" | "saved" | "failed" | "canceled";
+/** 作り始めたときの画面の文脈（割り当てる人物・作り直す声）。下書きと一緒にサーバーが持ち、開き直した画面が続きを出す。 */
+export interface DraftContext { for_person?: { work_id: string; id: string; name: string; series_id: string | null }; replace?: string }
 export interface Draft {
   id: string; state: DraftState; method: CvMethod;
   input: { name?: string | null; description?: string | null; sample_text?: string | null; candidates?: number | null; variation?: number | null };
   candidates: Candidate[];
   progress: { phase: string; done: number; total: number } | null;
   error: { code: string } | null;
+  context: DraftContext;
+  /** saved になると入る。 */
+  cv_id?: string | null;
+  assign_error?: string | null;
 }
 export interface DraftBody {
   method: CvMethod; name?: string; description?: string; sample_text?: string; candidates?: number; variation?: number;
   upload_id?: string; reference_text?: string; rights_confirmed?: boolean; base_voice_id?: string;
+  context?: DraftContext;
+  /** 置き換える前の下書き（サーバーが捨てる）。 */
+  discard?: string;
 }
-export interface SaveBody { name?: string; shelf?: Shelf; series_id?: string | null; candidate?: number; note?: string; replace?: string }
+export interface SaveBody {
+  name?: string; shelf?: Shelf; series_id?: string | null; candidate?: number; note?: string; replace?: string;
+  /** 保存に続けて、この人物に割り当てる（サーバーが続けて行う）。 */
+  assign_to?: { work_id: string; character_id: string };
+}
+export interface PreviewState { state: "none" | "running" | "ready" | "failed"; error: { code: string } | null }
 export interface Reference { upload_id: string; seconds: number; rights_basis: RightsBasis }
 /** SonicForge に既にある声。 */
 export interface SonicVoice { voice_id: string; name: string; method: string; description: string; available: boolean; on_shelf: boolean }
@@ -69,8 +84,12 @@ export interface CvApi {
   remove(id: string, dryRun: boolean): Promise<{ characters: number; applied: boolean }>;
   /** 保存した声の見本。押されるまで取りに行かない。 */
   sampleUrl(cv: Cv): string;
-  /** 打った文をその声で読む。 */
-  preview(id: string, text: string): Promise<string>;
+  /** 打った文をその声で読ませ始める（読むのはサーバー）。 */
+  preview(id: string, text: string): Promise<PreviewState>;
+  previewState(id: string): Promise<PreviewState>;
+  previewUrl(id: string): string;
+  /** 作りかけの声（作っている・選択待ち・登録中・失敗）。新しい順。 */
+  drafts(): Promise<Draft[]>;
   sonicVoices(): Promise<{ voices: SonicVoice[] }>;
   /** 参照音声を預ける。権利の確認は画面で済ませてから呼ぶ（サーバーも確かめる）。 */
   putReference(file: Blob, basis: RightsBasis): Promise<Reference>;
@@ -79,7 +98,8 @@ export interface CvApi {
   cancelDraft(id: string): Promise<Draft>;
   discardDraft(id: string): Promise<unknown>;
   candidateUrl(draftId: string, index: number): string;
-  saveDraft(id: string, body: SaveBody): Promise<Cv>;
+  /** 選んだ候補で保存を始める。続き（登録・台帳・配役）はサーバーが進め、下書きの状態が saved になる。 */
+  saveDraft(id: string, body: SaveBody): Promise<Draft>;
   castVoices(workId: string): Promise<CastVoices>;
   assign(workId: string, characterId: string, cvId: string | null, dryRun: boolean): Promise<Impact>;
 }
@@ -93,7 +113,10 @@ export function createRestCv(api: Transport): CvApi {
     update: (id, body) => api.put(voice(id), body),
     remove: (id, dryRun) => api.del(`${voice(id)}?dry_run=${dryRun}`),
     sampleUrl: (cv) => api.url(`${voice(cv.id)}/sample?rev=${cv.rev}`),
-    preview: async (id, text) => { await api.post(`${voice(id)}/preview`, { text }); return api.url(`${voice(id)}/preview?t=${Date.now()}`); },
+    preview: (id, text) => api.post(`${voice(id)}/preview`, { text }),
+    previewState: (id) => api.get(`${voice(id)}/preview/state`),
+    previewUrl: (id) => api.url(`${voice(id)}/preview?t=${Date.now()}`),
+    drafts: async () => (await api.get<{ drafts: Draft[] }>("/cv/drafts")).drafts,
     sonicVoices: () => api.get("/cv/sonic-voices"),
     putReference: (file, basis) => api.request(`/cv/reference?rights_basis=${basis}&rights_confirmed=true`, { method: "PUT", body: file }),
     startDraft: (body) => api.post("/cv/drafts", body),
@@ -101,7 +124,7 @@ export function createRestCv(api: Transport): CvApi {
     cancelDraft: (id) => api.post(`${draft(id)}/cancel`),
     discardDraft: (id) => api.del(draft(id)),
     candidateUrl: (id, index) => api.url(`${draft(id)}/candidates/${index}/audio`),
-    saveDraft: (id, body) => api.post(`${draft(id)}/save`, body),
+    saveDraft: async (id, body) => (await api.post<{ draft: Draft }>(`${draft(id)}/save`, body)).draft,
     castVoices: (workId) => api.get(`/works/${encodeURIComponent(workId)}/speakers/cast-voices`),
     assign: (workId, cid, cvId, dryRun) => api.put(`/works/${encodeURIComponent(workId)}/speakers/characters/${encodeURIComponent(cid)}/voice`, { cv_id: cvId, dry_run: dryRun }),
   };
