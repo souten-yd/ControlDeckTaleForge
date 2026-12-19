@@ -23,6 +23,7 @@ class Base(unittest.TestCase):
         self.app = create_app(self.settings, Store(self.settings.db_path), ai=self.ai)
         self.sv = self.app.state.speakers
         self.sv.backoff = 0
+        self.sv.wait_limit = 0.05      # an outage that never ends must fail fast in tests (the real limit is 6 hours)
         self.c = TestClient(self.app)
 
     def setUp(self):

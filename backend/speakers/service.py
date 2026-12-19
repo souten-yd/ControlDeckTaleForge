@@ -17,7 +17,7 @@ from .. import jobs, utterances as utt
 from ..store import Store
 from . import cast as C, doc as D, pipeline, progress as P, repo as R, voice
 from .ai import AI, AIError
-from .llm import Caller, Stopped
+from .llm import WAIT_LIMIT, Caller, Stopped
 
 log = logging.getLogger("taleforge.speakers")
 SPECIAL = ("_unknown", "_multi", "_none")
@@ -34,11 +34,12 @@ class SpeakerError(Exception):
 
 
 class SpeakerService:
-    def __init__(self, store: Store, owner: str, ai: AI, *, rate_fn=None, backoff: float = 3.0):
+    def __init__(self, store: Store, owner: str, ai: AI, *, rate_fn=None, backoff: float = 3.0,
+                 wait_limit: float = WAIT_LIMIT):
         self.store, self.owner, self.ai = store, owner, ai
         self.repo = R.Repo(store, owner)
         self.rate_fn = rate_fn or (lambda work_id: None)   # seconds per utterance when narration has been measured
-        self.backoff = backoff
+        self.backoff, self.wait_limit = backoff, wait_limit   # waiting for a machine that cannot answer (llm.py)
         self._runs: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._docs: dict[str, tuple] = {}
@@ -124,7 +125,9 @@ class SpeakerService:
 
     def _run(self, work_id, run, stop, ai=None, finish=None):
         job_id = run["job_id"]
-        call = Caller(self.repo, ai or self.ai, self.owner, work_id, run["id"], stop=stop, backoff=self.backoff)
+        call = Caller(self.repo, ai or self.ai, self.owner, work_id, run["id"], stop=stop, backoff=self.backoff,
+                      wait_limit=self.wait_limit)
+        self._runs[work_id]["call"] = call
         outcome = ["failed", "speaker analysis failed"]
 
         def progress(stage):
@@ -285,6 +288,8 @@ class SpeakerService:
             out["llm"] = {**info, "waking": bool(state == "running" and info.get("loaded_at_start") is False
                                                  and client is not None and not client.answered)}
         if state == "running":
+            # The other machine cannot answer now (a game is on, its slot is full): the run waits and asks again by itself.
+            out["waiting"] = r["call"].waiting() if r and r.get("call") else None
             out["progress"] = P.compute(list(pipeline.STAGES), run["stage"], run["config"].get("tracking", True) is not False,
                                         stats["stages"], self.estimate(work_id, run["config"]))
         return out
@@ -301,10 +306,12 @@ class SpeakerService:
         if state not in ("running", "queued", "interrupted", "failed"):
             return None
         info, client = self._llm.get(work_id, ({}, None))
+        r = self._runs.get(work_id)
+        waiting = bool(state == "running" and r and r.get("call") and r["call"].waiting())
         waking = bool(state == "running" and info.get("loaded_at_start") is False and client is not None and not client.answered)
         idx = pipeline.STAGES.index(runs[0]["stage"]) if runs[0]["stage"] in pipeline.STAGES else 0
         return {"state": {"running": "running", "queued": "running", "interrupted": "paused", "failed": "failed"}[state],
-                "phase": "waking" if waking else runs[0]["stage"] or "", "progress": idx / len(pipeline.STAGES) if state == "running" else None,
+                "phase": "waiting_node" if waiting else "waking" if waking else runs[0]["stage"] or "", "progress": idx / len(pipeline.STAGES) if state == "running" else None,
                 "error": {"code": (job.get("error") or "analysis_failed").split(":")[0]} if state == "failed" else None}
 
     def overview(self, work_id: str) -> dict:
