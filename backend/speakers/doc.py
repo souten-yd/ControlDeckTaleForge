@@ -89,14 +89,42 @@ def build(book: dict, utterances: list | None = None) -> Doc:
     return d
 
 
+CUT_REACH = 1500   # how far past CHUNK_SIZE a chunk may grow to end at a natural break
+
+
+def _cut(t: str, pos: int, end: int) -> int:
+    """Where a chunk that would end at `end` really ends: the next line end within CUT_REACH; else just after the next
+    「。」 or 「」」 that is outside any 「」『』 within CUT_REACH; else at `end` itself.
+    2026-12-19: the old rule took the whole rest of the book (75,000 characters in one chunk) when no line end came
+    within 1500 characters (a long paragraph), so a chunk never grows past CHUNK_SIZE + CUT_REACH now."""
+    if end >= len(t):
+        return len(t)
+    nl = t.find("\n", end, end + CUT_REACH)
+    if nl >= 0:
+        return nl
+    depth = 0
+    for ch in t[pos:end]:
+        depth += ch in "「『"
+        depth -= ch in "」』" and depth > 0
+    for i in range(end, min(len(t), end + CUT_REACH)):
+        ch = t[i]
+        if ch in "「『":
+            depth += 1
+        elif ch in "」』":
+            depth = max(0, depth - 1)
+            if depth == 0 and ch == "」":
+                return i + 1
+        elif ch == "。" and depth == 0:
+            return i + 1
+    return end
+
+
 def chunks(doc: Doc) -> list[dict]:
     """About 8000 characters each (CHUNK_SIZE), cut at a line end; the previous 2000 characters (CHUNK_CTX) are read-only context.
     Targets are the quotes whose marker starts inside the chunk body. Chunks without a quote are skipped."""
     t, out, pos, n = doc.marked, [], 0, 0
     while pos < len(t):
-        end = min(len(t), pos + CHUNK_SIZE)
-        nl = t.find("\n", end)
-        end = len(t) if nl < 0 or nl - end > 1500 else nl
+        end = _cut(t, pos, min(len(t), pos + CHUNK_SIZE))
         body, ctx = t[pos:end], t[max(0, pos - CHUNK_CTX):pos]
         ids = MARK.findall(body)
         if ids:

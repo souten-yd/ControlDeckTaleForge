@@ -80,3 +80,27 @@ class Parsing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChunkCutBound(unittest.TestCase):
+    """塊は CHUNK_SIZE + CUT_REACH を超えて伸びない（目的）。
+
+    根拠: 2026-12-19 の実測で、名前を揺らした坊っちゃんの塊の終わりから 1500 字以内に改行が無く、残り約 7.5 万字が
+    1 つの塊になっていた（旧: 改行が遠いと本の終わりまで）。台詞の途中では切らず、括弧の外の「。」か「」」の直後で切る。
+    """
+
+    def test_long_paragraph_is_cut_outside_quotes(self):
+        from backend.speakers import doc as D
+        t = "あ" * 8100 + "「こんにちは。元気？」と言った。" + "い" * 80000
+        cut = D._cut(t, 0, 8000)
+        self.assertEqual(t[cut - 1], "」")
+        self.assertLessEqual(cut, 8000 + D.CUT_REACH)
+
+    def test_line_end_still_wins(self):
+        from backend.speakers import doc as D
+        self.assertEqual(D._cut("あ" * 8000 + "\n" + "b" * 10, 0, 8000), 8000)
+
+    def test_never_grows_past_the_reach(self):
+        from backend.speakers import doc as D
+        t = "あ" * 7990 + "「" + "う" * 3000 + "」" + "え" * 50000
+        self.assertEqual(D._cut(t, 0, 8000), 8000)
