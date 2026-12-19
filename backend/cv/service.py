@@ -67,6 +67,19 @@ def _seconds(data: bytes) -> float:
         return w.getnframes() / float(w.getframerate() or 1)
 
 
+def _context(value) -> dict:
+    """What the screen was doing when it began (kept with the draft so a reopened page continues): small and plain."""
+    out = {}
+    if isinstance(value, dict):
+        fp = value.get("for_person")
+        if isinstance(fp, dict):
+            out["for_person"] = {"work_id": str(fp.get("work_id") or "")[:64], "id": str(fp.get("id") or "")[:64],
+                                 "name": _clean(fp.get("name"), NAME_MAX), "series_id": (str(fp["series_id"])[:64] if fp.get("series_id") else None)}
+        if value.get("replace"):
+            out["replace"] = str(value["replace"])[:64]
+    return out
+
+
 class _Session:
     """One Host Job (or the fake) for one piece of work: the delegation, the audio receiver and the job id."""
 
@@ -109,6 +122,10 @@ class CvService:
         with self.engine.begin() as c:   # a draft that was being made when the server stopped has lost its worker
             c.execute(sa.update(t.drafts).where(t.drafts.c.state == "running")
                       .values(state="failed", error="interrupted", updated=time.time()))
+            # registering was cut short: the draft waits for the choice again (the candidates are still on disk)
+            c.execute(sa.update(t.drafts).where(t.drafts.c.state == "saving")
+                      .values(state="ready", error="interrupted", updated=time.time()))
+        self._previews: dict[str, dict] = {}    # cv id -> {state, error}: the typed-line preview being made (memory only)
 
     _host_transport = None  # tests inject an httpx.MockTransport
 
@@ -155,7 +172,7 @@ class CvService:
                 "limits": {"candidates": MAX_CANDIDATES, "reference_seconds": list(REFERENCE_SEC),
                            "reference_bytes": REFERENCE_MAX_BYTES}}
 
-    def _session(self, host_auth: str | None, title: str) -> _Session:
+    def _session(self, host_auth: str | None, title: str, *, timeout: float | None = None) -> _Session:
         if self.fake:
             return _Session(self.delegation, FakeSonicForge.fetch_audio, "fake-host-job")
         if not host_auth or not self.settings.host_url:
@@ -166,7 +183,8 @@ class CvService:
             raise CvError(e.code, status=502) from e
         except HostError as e:
             raise CvError("host_job_refused", e.code, status=502 if (e.status or 0) >= 500 else 403) from e
-        delegation = HostDelegation(self.settings.host_url, job.authorization, transport=self._host_transport)
+        delegation = HostDelegation(self.settings.host_url, job.authorization, transport=self._host_transport,
+                                    **({"timeout": timeout} if timeout else {}))
         return _Session(delegation, job.fetch_audio, job.id, job)
 
     def _speak(self, session: _Session, voice_id: str, text: str) -> bytes:
@@ -234,7 +252,7 @@ class CvService:
         limit = time.time() - DRAFT_TTL_SEC
         with self.engine.begin() as c:
             old = [r[0] for r in c.execute(sa.select(t.drafts.c.id).where(
-                t.drafts.c.owner == self.owner, t.drafts.c.state != "running", t.drafts.c.updated < limit))]
+                t.drafts.c.owner == self.owner, t.drafts.c.state.notin_(("running", "saving")), t.drafts.c.updated < limit))]
             if old:
                 c.execute(sa.delete(t.drafts).where(t.drafts.c.owner == self.owner, t.drafts.c.id.in_(old)))
         for draft_id in old:
@@ -256,6 +274,8 @@ class CvService:
         return {"id": r["id"], "state": r["state"], "method": r["method"],
                 "input": {k: inp.get(k) for k in ("name", "description", "sample_text", "candidates", "base_voice_id",
                                                   "rights_basis", "variation")},
+                # where the screen was when it began (a person to cast, a CV to remake): a reopened page goes on from it
+                "context": inp.get("context") or {}, "cv_id": inp.get("cv_id"), "assign_error": inp.get("assign_error"),
                 "candidates": json.loads(r["candidates"]),
                 "progress": {"phase": r["phase"], "done": r["done"], "total": r["total"]} if r["state"] == "running" else None,
                 "error": {"code": r["error"]} if r["error"] else None, "created": r["created"], "updated": r["updated"]}
@@ -270,11 +290,14 @@ class CvService:
     def get_draft(self, draft_id: str) -> dict:
         return self._draft(self._draft_row(draft_id))
 
-    def _patch_draft(self, draft_id: str, *, only_running=True, **values) -> bool:
-        if "candidates" in values:
-            values["candidates"] = json.dumps(values["candidates"], ensure_ascii=False)
+    def _patch_draft(self, draft_id: str, *, only_running=True, expect: str | None = None, **values) -> bool:
+        for key in ("candidates", "input"):
+            if key in values:
+                values[key] = json.dumps(values[key], ensure_ascii=False)
         q = sa.update(t.drafts).where(t.drafts.c.owner == self.owner, t.drafts.c.id == draft_id)
-        if only_running:                      # a cancelled draft is never brought back by its worker
+        if expect:
+            q = q.where(t.drafts.c.state == expect)
+        elif only_running:                    # a cancelled draft is never brought back by its worker
             q = q.where(t.drafts.c.state == "running")
         with self.engine.begin() as c:
             return c.execute(q.values(updated=time.time(), **values)).rowcount > 0
@@ -286,7 +309,7 @@ class CvService:
         sample = _clean(body.get("sample_text"), 400) or DEFAULT_SAMPLE
         if not JA.search(sample):
             raise CvError("japanese_required")
-        inp: dict = {"name": _clean(body.get("name"), NAME_MAX), "sample_text": sample}
+        inp: dict = {"name": _clean(body.get("name"), NAME_MAX), "sample_text": sample, "context": _context(body.get("context"))}
         if method == "description":
             caption = _clean(body.get("description"), 1000)
             if not caption:
@@ -319,6 +342,11 @@ class CvService:
             raise CvError(way["reason"], status=503 if way["reason"] == "not_configured" else 409)
         self._purge()
         session = self._session(host_auth, "声づくり")
+        if body.get("discard"):               # the draft this one replaces ("make other candidates"): the server drops it
+            try:
+                self.discard_draft(str(body["discard"]), keep_upload=inp.get("upload_id"))
+            except CvError:
+                pass
         now = time.time()
         row = {"id": uuid.uuid4().hex, "owner": self.owner, "state": "running", "method": method,
                "input": json.dumps(inp, ensure_ascii=False), "candidates": "[]", "phase": "starting",
@@ -333,6 +361,7 @@ class CvService:
         return self.get_draft(row["id"])
 
     def wait(self, draft_id: str, timeout: float = 30.0):
+        """Tests and the short grace of a start request: join whatever worker this draft (or `preview:<cv>`) has."""
         thread = self._threads.get(draft_id)
         if thread:
             thread.join(timeout)
@@ -431,14 +460,36 @@ class CvService:
         self._patch_draft(draft_id, state="canceled")
         return self.get_draft(draft_id)
 
-    def discard_draft(self, draft_id: str) -> dict:
+    def discard_draft(self, draft_id: str, *, keep_upload: str | None = None) -> dict:
         row = self._draft_row(draft_id)
         self._patch_draft(draft_id, state="canceled")
         with self.engine.begin() as c:
             c.execute(sa.delete(t.drafts).where(t.drafts.c.owner == self.owner, t.drafts.c.id == draft_id))
         shutil.rmtree(self._draft_dir(draft_id), ignore_errors=True)
-        self._forget_upload(json.loads(row["input"]).get("upload_id"))
+        upload = json.loads(row["input"]).get("upload_id")
+        if upload != keep_upload:
+            self._forget_upload(upload)
         return {"discarded": draft_id}
+
+    def drafts(self) -> list[dict]:
+        """Voices being made: running, waiting for the choice, being registered, or failed. Newest first."""
+        with self.engine.connect() as c:
+            rows = c.execute(sa.select(t.drafts).where(t.drafts.c.owner == self.owner,
+                                                       t.drafts.c.state.in_(("running", "ready", "saving", "failed")))
+                             .order_by(t.drafts.c.created.desc())).mappings().all()
+        return [self._draft(dict(r)) for r in rows]
+
+    def activity_items(self) -> list[dict]:
+        out = []
+        for d in self.drafts():
+            p = d["progress"]
+            out.append({"kind": "voice", "id": d["id"], "draft_id": d["id"],
+                        "title": d["input"].get("name") or (d["context"].get("for_person") or {}).get("name") or "",
+                        "state": {"running": "running", "saving": "running", "ready": "waiting_choice", "failed": "failed"}[d["state"]],
+                        "phase": "saving" if d["state"] == "saving" else (p or {}).get("phase") or "",
+                        "progress": p["done"] / p["total"] if p and p["total"] and p["phase"] == "receiving" else None,
+                        "error": d["error"]})
+        return out
 
     def candidate_audio(self, draft_id: str, index: int) -> Path:
         self._draft_row(draft_id)
@@ -495,8 +546,10 @@ class CvService:
         return self._public(self._row(cv_id), self._used())
 
     def save_draft(self, draft_id: str, body: dict, host_auth: str | None = None) -> dict:
-        """Keep the voice of a finished draft: register it in SonicForge if it is not there yet, then write the ledger.
-        `replace` gives an existing CV this voice instead (rev + 1; its characters keep it)."""
+        """The user's choice ends the wait: the draft goes on by itself from here (register the voice in SonicForge if
+        it is not there yet, write the ledger, cast it to the character it was made for). The request only starts
+        that; the page may leave. `replace` gives an existing CV this voice instead (rev + 1; its characters keep it).
+        Returns the draft (`saving`, then `saved` with `cv_id`; back to `ready` with an error if registering failed)."""
         row = self._draft_row(draft_id)
         if row["state"] != "ready":
             raise CvError("draft_not_ready", status=409)
@@ -510,46 +563,81 @@ class CvService:
         series_id = self._check_shelf(shelf, body.get("series_id") or (old["series_id"] if old and shelf == "series" else None))
         index = body.get("candidate") or next((c["index"] for c in cands if c.get("recommended")), cands[0]["index"] if cands else 0)
         cand = next((c for c in cands if c["index"] == index), None)
-        if cand is None:
+        if cand is None or not (self._draft_dir(draft_id) / f"cand-{cand['index']}.wav").exists():
             raise CvError("unknown_candidate", status=404)
-        source = self._draft_dir(draft_id) / f"cand-{cand['index']}.wav"
-        if not source.exists():
-            raise CvError("unknown_candidate", status=404)
-        voice_id = row["voice_id"]
-        if row["method"] == "description":
-            session = self._session(host_auth, "声の登録")
-            try:
+        to = body.get("assign_to") if isinstance(body.get("assign_to"), dict) else None
+        if to:
+            self.speakers._work(str(to.get("work_id") or ""))     # 404 now, not after the voice is registered
+        plan = {"name": name, "shelf": shelf, "series_id": series_id, "candidate": cand["index"], "replace": old["id"] if old else None,
+                "note": _clean(body.get("note"), NOTE_MAX) if body.get("note") is not None else (old["note"] if old else ""),
+                "assign_to": {"work_id": str(to["work_id"]), "character_id": str(to.get("character_id") or "")} if to else None}
+        # The Host Job for registering is opened with this request's credential; from here on only the job's own is used.
+        session = self._session(host_auth, "声の登録") if row["method"] == "description" else None
+        if not self._patch_draft(draft_id, expect="ready", state="saving", error=None, input={**inp, "save": plan}):
+            if session:
+                session.finish("canceled")
+            raise CvError("draft_not_ready", status=409)
+        thread = threading.Thread(target=self._run_save, args=(draft_id, session), daemon=True, name=f"taleforge-cv-save-{draft_id[:8]}")
+        with self._lock:
+            self._threads[draft_id] = thread
+        thread.start()
+        return self.get_draft(draft_id)
+
+    def _run_save(self, draft_id: str, session):
+        status, error = "failed", "voice_failed"
+        try:
+            row = self._draft_row(draft_id)
+            inp, cands = json.loads(row["input"]), json.loads(row["candidates"])
+            plan = inp["save"]
+            cand = next(c for c in cands if c["index"] == plan["candidate"])
+            source = self._draft_dir(draft_id) / f"cand-{cand['index']}.wav"
+            voice_id = row["voice_id"]
+            if row["method"] == "description":
                 answer = session.call("workflow_executors", "sonic.voice.cast", {
-                    "stage": "preset", "asset_id": cand["asset_id"], "voice_name": name,
+                    "stage": "preset", "asset_id": cand["asset_id"], "voice_name": plan["name"],
                     **({"seed": cand["seed"]} if isinstance(cand.get("seed"), int) else {}),
-                    "character": {"id": f"tf-{draft_id[:16]}", "name": name, "caption": inp["description"],
+                    "character": {"id": f"tf-{draft_id[:16]}", "name": plan["name"], "caption": inp["description"],
                                   "ref_text": inp["sample_text"]}})
-            except DelegationError as e:
-                session.finish("failed", error=e.code)
-                raise CvError(e.code, status=502) from e
-            voice_id = str(answer.get("voice_id") or "")
-            session.finish("succeeded" if voice_id.startswith("voice:") else "failed", error="invalid_sonic_response")
-        if not str(voice_id or "").startswith("voice:"):
-            raise CvError("invalid_sonic_response", status=502)
-        now = time.time()
-        values = {"name": name, "shelf": shelf, "series_id": series_id, "method": row["method"],
-                  "description": inp.get("description") or "", "sample_text": inp["sample_text"],
-                  "base_voice_id": inp.get("base_voice_id"), "voice_id": voice_id, "seed": cand.get("seed"),
-                  "rights_basis": inp["rights_basis"], "rights_confirmed": 1,
-                  "note": _clean(body.get("note"), NOTE_MAX) if body.get("note") is not None else (old["note"] if old else ""),
-                  "fake": 1 if self.fake else 0, "updated": now}
-        cv_id = old["id"] if old else uuid.uuid4().hex
-        with self.engine.begin() as c:
-            if old:
-                c.execute(sa.update(t.voices).where(t.voices.c.owner == self.owner, t.voices.c.id == cv_id)
-                          .values(rev=old["rev"] + 1, **values))
-            else:
-                c.execute(sa.insert(t.voices).values(id=cv_id, owner=self.owner, rev=1, created=now, **values))
-            c.execute(sa.delete(t.drafts).where(t.drafts.c.owner == self.owner, t.drafts.c.id == draft_id))
-        generate._write_atomic(self._voice_dir(cv_id) / "sample.wav", source.read_bytes())
-        shutil.rmtree(self._draft_dir(draft_id), ignore_errors=True)
-        self._forget_upload(inp.get("upload_id"))       # the recording itself is not kept once the voice exists
-        return self.get(cv_id)
+                voice_id = str(answer.get("voice_id") or "")
+            if not str(voice_id or "").startswith("voice:"):
+                raise DelegationError("no voice id", code="invalid_sonic_response")
+            old = self._row(plan["replace"]) if plan.get("replace") else None
+            now = time.time()
+            values = {"name": plan["name"], "shelf": plan["shelf"], "series_id": plan["series_id"], "method": row["method"],
+                      "description": inp.get("description") or "", "sample_text": inp["sample_text"],
+                      "base_voice_id": inp.get("base_voice_id"), "voice_id": voice_id, "seed": cand.get("seed"),
+                      "rights_basis": inp["rights_basis"], "rights_confirmed": 1, "note": plan["note"],
+                      "fake": 1 if self.fake else 0, "updated": now}
+            cv_id = old["id"] if old else uuid.uuid4().hex
+            generate._write_atomic(self._voice_dir(cv_id) / "sample.wav", source.read_bytes())
+            with self.engine.begin() as c:
+                if old:
+                    c.execute(sa.update(t.voices).where(t.voices.c.owner == self.owner, t.voices.c.id == cv_id)
+                              .values(rev=old["rev"] + 1, **values))
+                else:
+                    c.execute(sa.insert(t.voices).values(id=cv_id, owner=self.owner, rev=1, created=now, **values))
+            done = {**inp, "cv_id": cv_id}
+            if plan.get("assign_to"):      # "save and use for this person": the server casts it, not the page
+                try:
+                    self.assign(plan["assign_to"]["work_id"], plan["assign_to"]["character_id"], cv_id)
+                except CvError as e:
+                    done["assign_error"] = e.code
+            self._patch_draft(draft_id, expect="saving", state="saved", input=done, error=None)
+            shutil.rmtree(self._draft_dir(draft_id), ignore_errors=True)
+            self._forget_upload(inp.get("upload_id"))       # the recording itself is not kept once the voice exists
+            status, error = "succeeded", None
+        except (DelegationError, CvError) as e:
+            error = e.code
+            self._patch_draft(draft_id, expect="saving", state="ready", error=e.code[:80])   # the choice can be made again
+        except Exception as e:  # noqa: BLE001
+            log.error("voice save failed: %s", type(e).__name__)
+            error = type(e).__name__
+            self._patch_draft(draft_id, expect="saving", state="ready", error="voice_failed")
+        finally:
+            if session is not None:
+                session.finish(status, error=error)
+            with self._lock:
+                self._threads.pop(draft_id, None)
 
     def update(self, cv_id: str, body: dict) -> dict:
         r = self._row(cv_id)
@@ -592,25 +680,42 @@ class CvService:
             raise CvError("not_found", status=404)
         return path
 
-    def preview(self, cv_id: str, text: str, host_auth: str | None = None) -> Path:
-        """Hear a saved CV say a line the user typed. The audio is kept only as the latest preview of that CV."""
+    def preview(self, cv_id: str, text: str, host_auth: str | None = None) -> dict:
+        """Hear a saved CV say a line the user typed. Started here, made by a worker; the audio is kept only as the
+        latest preview of that CV. State: `preview_state`."""
         r = self._row(cv_id)
         text = _clean(text, TEXT_MAX)
         if not text:
             raise CvError("text_required")
+        if (self._previews.get(cv_id) or {}).get("state") == "running":
+            return self.preview_state(cv_id)
         session = self._session(host_auth, "声の試聴")
+        self._previews[cv_id] = {"state": "running", "error": None, "at": time.time()}
+        thread = threading.Thread(target=self._run_preview, args=(cv_id, r["voice_id"], text, session), daemon=True,
+                                  name=f"taleforge-cv-preview-{cv_id[:8]}")
+        with self._lock:
+            self._threads[f"preview:{cv_id}"] = thread
+        thread.start()
+        return self.preview_state(cv_id)
+
+    def _run_preview(self, cv_id, voice_id, text, session):
+        code = None
         try:
-            data = self._speak(session, r["voice_id"], text)
+            generate._write_atomic(self._voice_dir(cv_id) / "preview.wav", self._speak(session, voice_id, text))
         except DelegationError as e:
-            session.finish("failed", error=e.code)
-            raise CvError(e.code, status=502) from e
-        except (ValueError, OSError) as e:
-            session.finish("failed", error="audio")
-            raise CvError("preview_failed", status=502) from e
-        session.finish("succeeded")
-        path = self._voice_dir(cv_id) / "preview.wav"
-        generate._write_atomic(path, data)
-        return path
+            code = e.code
+        except Exception as e:  # noqa: BLE001
+            log.error("voice preview failed: %s", type(e).__name__)
+            code = "preview_failed"
+        session.finish("failed" if code else "succeeded", error=code)
+        self._previews[cv_id] = {"state": "failed" if code else "ready", "error": {"code": code} if code else None, "at": time.time()}
+
+    def preview_state(self, cv_id: str) -> dict:
+        self._row(cv_id)
+        st = self._previews.get(cv_id)
+        if st is None:      # nothing asked since the server started: what is on disk (if anything) is the latest
+            return {"state": "ready" if (self._voice_dir(cv_id) / "preview.wav").exists() else "none", "error": None, "at": None}
+        return dict(st)
 
     def preview_path(self, cv_id: str) -> Path:
         self._row(cv_id)
@@ -621,7 +726,7 @@ class CvService:
 
     def sonic_voices(self, host_auth: str | None = None) -> dict:
         """The voices SonicForge already has (`sonic.voice.list`), so one of them can be put on a shelf."""
-        session = self._session(host_auth, "声の一覧")
+        session = self._session(host_auth, "声の一覧", timeout=20.0)     # a read: it must not hold the request for long
         try:
             answer = session.call("agent_tools", "sonic.voice.list", {})
         except DelegationError as e:

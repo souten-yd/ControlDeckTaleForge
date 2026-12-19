@@ -52,6 +52,20 @@ prefs = sa.Table(
     sa.Column("body", sa.Text, nullable=False),
 )
 
+# An import is a job of its own: the uploaded bytes are kept until the book is read, so a closed page (or a restart)
+# does not lose it. `work_id` is set when it is done.
+imports = sa.Table(
+    "imports", meta,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("owner", sa.String, nullable=False),
+    sa.Column("name", sa.String, nullable=False),
+    sa.Column("state", sa.String, nullable=False),          # running | done | failed
+    sa.Column("work_id", sa.String),
+    sa.Column("error", sa.String),
+    sa.Column("created", sa.Float, nullable=False),
+    sa.Column("updated", sa.Float, nullable=False),
+)
+
 BOOK_KEYS = ("text", "ruby", "chapters", "reading_entries")
 # Kept when present: what the workspace needs to show and resolve "needs attention" marks.
 BOOK_OPTIONAL = ("warnings", "chapters_need_review", "format", "source_sha256", "resolved", "reading_dict")
@@ -114,7 +128,8 @@ class Store:
             c.execute(sa.delete(prefs).where(prefs.c.owner == owner, prefs.c.scope == f"work:{work_id}"))
             c.execute(sa.delete(books).where(books.c.owner == owner, books.c.work_id == work_id))
             # children before parents (batch -> chapter -> book)
-            for kind in ("analysis", "batch", "chapter", "book"):
+            c.execute(sa.delete(imports).where(imports.c.owner == owner, imports.c.work_id == work_id))
+            for kind in ("export", "analysis", "batch", "chapter", "book"):
                 c.execute(sa.delete(jobs).where(jobs.c.owner == owner, jobs.c.work_id == work_id,
                                                 jobs.c.kind == kind))
             c.execute(sa.delete(works).where(works.c.owner == owner, works.c.id == work_id))

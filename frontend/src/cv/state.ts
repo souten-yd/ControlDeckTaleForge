@@ -11,9 +11,11 @@ export interface StudioState {
   forPerson: ForPerson | null;
   /** この CV の声を作り直す（名前と配役はそのまま）。 */
   replace: Cv | null;
-  /** 最初に出す作り方と説明文（作り直し・SonicForge の声を元に調整するとき）。 */
+  /** 最初に出す作り方と説明文（作り直し・SonicForge の声を元に調整するとき・作りかけを開き直すとき）。 */
   method: CvMethod;
   seedDescription: string;
+  seedName: string;
+  seedSample: string;
   draft: Draft | null;
   starting: boolean;
   saving: boolean;
@@ -41,7 +43,7 @@ interface CvState {
 }
 
 const blankStudio = (): StudioState => ({
-  open: false, forPerson: null, replace: null, method: "description", seedDescription: "", draft: null, starting: false, saving: false,
+  open: false, forPerson: null, replace: null, method: "description", seedDescription: "", seedName: "", seedSample: "", draft: null, starting: false, saving: false,
   error: null, sonic: null, sonicError: null,
 });
 export const cv = createStore<CvState>({ caps: null, list: null, loadError: null, studio: blankStudio(), detailId: "", castWorkId: "", castVoices: null, picker: null, pickerFor: null, libraryTab: "books" });
@@ -55,46 +57,82 @@ export async function loadShelves(): Promise<void> {
   } catch (error) { cv.set({ loadError: error }); }
 }
 
-/* ── スタジオ（作る・試聴・保存） ───────────────────────────────────────── */
-export function openStudio(options: { forPerson?: ForPerson; replace?: Cv; method?: CvMethod; description?: string } = {}): void {
-  cv.set({
-    studio: { ...blankStudio(), open: true, forPerson: options.forPerson ?? null, replace: options.replace ?? null,
-      method: options.method ?? "description", seedDescription: options.description ?? options.replace?.description ?? "" },
-    detailId: "", picker: null,
-  });
-  void loadShelves();
+/* ── スタジオ（作る・試聴・保存） ─────────────────────────────────────────
+   作るのも、登録して配役するのも、サーバーのジョブ。画面は「始める・選ぶ・状態を読む」だけで、
+   閉じても・移っても・読み直しても、作りかけはサーバーに残り、開き直すと続きが出る。 */
+const sameContext = (draft: Draft, options: { forPerson?: ForPerson; replace?: Cv }): boolean =>
+  (draft.context.for_person?.id ?? "") === (options.forPerson?.id ?? "") && (draft.context.for_person?.work_id ?? "") === (options.forPerson?.workId ?? "")
+  && (draft.context.replace ?? "") === (options.replace?.id ?? "");
+
+export async function openStudio(options: { forPerson?: ForPerson; replace?: Cv; method?: CvMethod; description?: string; resume?: string } = {}): Promise<void> {
+  cv.set({ detailId: "", picker: null });
+  await loadShelves();
+  // 作りかけ（作っている・選択待ち・登録中・失敗）があれば、その続きを出す。
+  let draft: Draft | undefined;
+  try {
+    const drafts = await api().drafts();
+    draft = options.resume ? drafts.find((item) => item.id === options.resume) : drafts.find((item) => sameContext(item, options));
+  } catch { /* 読めなければ、新しく始める */ }
+  if (draft) {
+    const person = draft.context.for_person;
+    const replace = draft.context.replace ? cv.get().list?.voices.find((item) => item.id === draft!.context.replace) ?? null : null;
+    cv.set({ studio: { ...blankStudio(), open: true, draft, method: draft.method, seedDescription: draft.input.description ?? "",
+      seedName: draft.input.name ?? "", seedSample: draft.input.sample_text ?? "", saving: draft.state === "saving", replace,
+      forPerson: person ? { workId: person.work_id, id: person.id, name: person.name, seriesId: person.series_id } : null } });
+    watch();
+    return;
+  }
+  cv.set({ studio: { ...blankStudio(), open: true, forPerson: options.forPerson ?? null, replace: options.replace ?? null,
+    method: options.method ?? "description", seedDescription: options.description ?? options.replace?.description ?? "" } });
 }
 
-/** 閉じる。作りかけの候補は捨てる（保存していない声は残さない）。 */
+/** 画面を閉じるだけ。作りかけはサーバーに残り、作っている途中ならそのまま進む（「状況」から戻れる）。 */
 export function closeStudio(): void {
-  const { draft } = cv.get().studio;
   clearTimeout(timer);
-  if (draft) void api().discardDraft(draft.id).catch(() => {});
   cv.set({ studio: blankStudio() });
+  onActivityChanged?.();
+}
+
+/** 作りかけを捨てる（利用者が選んだときだけ）。 */
+export async function discardDraft(): Promise<void> {
+  const draft = cv.get().studio.draft;
+  if (!draft) return;
+  clearTimeout(timer);
+  try { await api().discardDraft(draft.id); } catch { /* もう無い */ }
+  patchStudio({ draft: null, saving: false, error: null });
+  onActivityChanged?.();
 }
 
 let timer = 0;
 function watch(): void {
   clearTimeout(timer);
   const draft = cv.get().studio.draft;
-  if (!draft || draft.state !== "running") return;
+  if (!draft || (draft.state !== "running" && draft.state !== "saving")) return;
   timer = setTimeout(async () => {
     try {
       const next = await api().draft(draft.id);
-      if (cv.get().studio.draft?.id === draft.id) patchStudio({ draft: next });
-    } catch { /* 次の回でもう一度読む */ }
+      if (cv.get().studio.draft?.id === draft.id) {
+        if (next.state === "saved") { await finishSaved(next); return; }
+        patchStudio({ draft: next, saving: next.state === "saving" });
+      }
+    } catch { /* 次の回でもう一度読む（切れている間も画面は残す） */ }
     watch();
   }, 900) as unknown as number;
 }
 
 export async function startDraft(body: DraftBody): Promise<void> {
-  const old = cv.get().studio.draft;
+  const { draft: old, forPerson, replace } = cv.get().studio;
   patchStudio({ starting: true, error: null });
+  const context = {
+    ...(forPerson ? { for_person: { work_id: forPerson.workId, id: forPerson.id, name: forPerson.name, series_id: forPerson.seriesId } } : {}),
+    ...(replace ? { replace: replace.id } : {}),
+  };
   try {
-    if (old) await api().discardDraft(old.id).catch(() => {});
-    patchStudio({ draft: await api().startDraft(body), starting: false });
+    // 前の作りかけはサーバーが捨てる（画面が 2 つの口を順に呼ばない）。
+    patchStudio({ draft: await api().startDraft({ ...body, context, ...(old ? { discard: old.id } : {}) }), starting: false });
     watch();
-  } catch (error) { patchStudio({ starting: false, error, draft: null }); }
+  } catch (error) { patchStudio({ starting: false, error }); }
+  onActivityChanged?.();
 }
 
 export async function cancelDraft(): Promise<void> {
@@ -109,22 +147,37 @@ export async function loadSonicVoices(): Promise<void> {
   catch (error) { patchStudio({ sonic: [], sonicError: error }); }
 }
 
-/** 保存する。人物から来たときは、続けてその人物に割り当てるか確かめる。 */
+/** 選んだ候補で保存を始める。登録・台帳・（人物から来たときは）配役まで、続きはサーバーが進める。 */
 export async function saveDraft(body: SaveBody): Promise<void> {
   const { draft, forPerson, replace } = cv.get().studio;
   if (!draft) return;
   patchStudio({ saving: true, error: null });
   try {
-    const saved = await api().saveDraft(draft.id, { ...body, ...(replace ? { replace: replace.id } : {}) });
-    cv.set({ studio: blankStudio() });
-    if (!forPerson) toast(t(replace ? "cv.saved.replaced" : "cv.saved", { name: saved.name }));   // 人物から来たときは、続く確認が知らせになる
-    await loadShelves();
-    if (forPerson) {
-      await loadCastVoices(forPerson.workId);
-      const person = cv.get().castVoices?.characters.find((row) => row.id === forPerson.id);
-      if (person) { cv.set({ picker: { person, pending: null, busy: false }, pickerFor: forPerson }); await previewAssign(saved); }
-    } else if (replace) cv.set({ detailId: saved.id });
+    const next = await api().saveDraft(draft.id, {
+      ...body, ...(replace ? { replace: replace.id } : {}),
+      ...(forPerson ? { assign_to: { work_id: forPerson.workId, character_id: forPerson.id } } : {}),
+    });
+    if (next.state === "saved") { await finishSaved(next); return; }
+    patchStudio({ draft: next, saving: next.state === "saving" });
+    watch();
   } catch (error) { patchStudio({ saving: false, error }); }
+}
+
+/** 保存が済んだ（サーバーが知らせた）。画面を閉じて、棚と配役を読み直す。 */
+async function finishSaved(draft: Draft): Promise<void> {
+  const { forPerson, replace } = cv.get().studio;
+  clearTimeout(timer);
+  cv.set({ studio: blankStudio() });
+  await loadShelves();
+  const saved = cv.get().list?.voices.find((item) => item.id === draft.cv_id);
+  const name = saved?.name ?? "";
+  if (forPerson && !draft.assign_error) toast(t("cv.assign.done", { who: forPerson.name, name }));
+  else toast(t(replace ? "cv.saved.replaced" : "cv.saved", { name }));
+  if (forPerson && draft.assign_error) toast(describeError({ code: draft.assign_error }), "danger");
+  if (forPerson) await loadCastVoices(forPerson.workId);
+  else if (replace && saved) cv.set({ detailId: saved.id });
+  onCastChanged?.();
+  onActivityChanged?.();
 }
 
 /* ── 棚 ─────────────────────────────────────────────────────────────────── */
@@ -193,3 +246,6 @@ export async function applyAssign(): Promise<void> {
 /** 配役が変わると、できた章が作り直しになる。本の状態を読み直す側（state.ts）がここへ入れる。 */
 let onCastChanged: (() => void) | null = null;
 export function setCastChanged(listener: () => void): void { onCastChanged = listener; }
+/** 作業が始まった・終わった。「状況」を読み直す側（state.ts）がここへ入れる。 */
+let onActivityChanged: (() => void) | null = null;
+export function setActivityChanged(listener: () => void): void { onActivityChanged = listener; }

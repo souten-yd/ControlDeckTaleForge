@@ -137,7 +137,9 @@ class Making(Base):
         self.assertEqual((cv["shelf"], cv["series_id"], cv["rev"], cv["method"], cv["rights_basis"], cv["fake"], cv["has_sample"]),
                          ("series", sid, 1, "description", "designed", True, True))
         self.assertEqual(self.c.get(f"/api/cv/voices/{cv['id']}/sample").content[:4], b"RIFF")
-        self.code(self.c.get(f"/api/cv/drafts/{d['id']}"), 404, "unknown_draft")               # the draft is gone once saved
+        done = self.ok(self.c.get(f"/api/cv/drafts/{d['id']}"))                                # the draft ends as `saved`, naming the CV
+        self.assertEqual((done["state"], done["cv_id"]), ("saved", cv["id"]))
+        self.assertEqual(self.ok(self.c.get("/api/cv/drafts"))["drafts"], [])
         listed = self.ok(self.c.get("/api/cv/voices"))
         self.assertEqual(([v["id"] for v in listed["voices"]], [s["id"] for s in listed["series"]]), ([cv["id"]], [sid]))
 

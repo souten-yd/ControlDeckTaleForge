@@ -2,7 +2,7 @@
  *  ファイルは読むだけで、通信は 1 つもしない。声はブラウザの読み上げ（Web Speech API）で、
  *  「作る」の進み具合は見本（束ごとに時間を置いて進める）。 */
 import { connectHost, createPrefs, ForgeError } from "@forge/kit";
-import type { Backend, ChapterState, GenerateBody, Progress, Scope, Speaker, UiPrefs, VoiceList, WorkDetail, WorkSummary } from "../api";
+import type { ActivityItem, Backend, ChapterState, GenerateBody, Progress, Scope, Speaker, UiPrefs, VoiceList, WorkDetail, WorkSummary } from "../api";
 import { attentionItems, cleanTitle, guessTitle, importBytes } from "../core/book";
 import { ImportFailure, type Book, type Utterance } from "../core/types";
 import { splitBook } from "../core/utterances";
@@ -203,11 +203,37 @@ export function createDemoBackend(): Backend {
     const work = get(id);
     return { book: work.book, utterances: work.per.flat(), sample: work.sample, rate: work.counted && work.spent > 0 ? work.spent / work.counted : null };
   });
+  const cv = createDemoCv(cast);
   return {
     demo: true,
     host,
     cast,
-    cv: createDemoCv(cast),
+    cv,
+    // 試し版はブラウザの中だけで動く（読み取りはその場で終わる）。「状況」は本番と同じ形で出す。
+    imports: async () => [],
+    importStatus: async () => fail("not_found", 404),
+    dismissImport: async () => ({}),
+    async activity() {
+      const items: ActivityItem[] = [];
+      for (const work of works.values()) {
+        const d = detail(work);
+        if (d.state === "generating" || d.state === "paused" || d.state === "failed") {
+          items.push({ kind: "narration", id: work.id, work_id: work.id, title: work.title, state: d.state === "generating" ? "running" : d.state,
+            progress: d.progress.utterances_target ? d.progress.utterances_done / d.progress.utterances_target : null, error: d.progress.error });
+        }
+        const analysis = cast.overview(work.id).state;
+        if (analysis === "running" || analysis === "queued" || analysis === "interrupted" || analysis === "failed") {
+          items.push({ kind: "analysis", id: `analysis-${work.id}`, work_id: work.id, title: work.title, progress: null,
+            state: analysis === "interrupted" ? "paused" : analysis === "failed" ? "failed" : "running" });
+        }
+      }
+      for (const draft of await cv.drafts()) {
+        items.push({ kind: "voice", id: draft.id, draft_id: draft.id, title: draft.input.name ?? draft.context.for_person?.name ?? "", progress: null,
+          phase: draft.state === "saving" ? "saving" : draft.progress?.phase,
+          state: draft.state === "ready" ? "waiting_choice" : draft.state === "failed" ? "failed" : "running", error: draft.error });
+      }
+      return { items, running: items.filter((item) => item.state === "running").length, attention: items.filter((item) => item.state === "failed" || item.state === "waiting_choice").length };
+    },
     prefs: createPrefs<UiPrefs>({ defaults: saved, load: async () => saved, save: async (value) => { saved = { ...value }; } }),
     // 試し版は LLM を呼ばない。選ぶ欄の形だけを見せる（見本の 2 つ）。
     llmModels: async () => ({ source: "demo", selected: saved.llm_model, removed: null, reason: null, models: [

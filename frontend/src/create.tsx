@@ -9,7 +9,7 @@ import { CastPage } from "./cast/page";
 import { cast } from "./cast/state";
 import { cv, loadCastVoices } from "./cv/state";
 import { count, formatRest } from "./format";
-import { app, chooseVoice, deleteWork, generate, importFile, importSample, isRunning, mergeChapter, navigate, newBook, play, stop } from "./state";
+import { app, chooseVoice, deleteWork, generate, startM4b, importFile, importSample, isRunning, mergeChapter, navigate, newBook, play, stop } from "./state";
 
 
 /* ── ① 本を入れる ───────────────────────────────────────────────────────── */
@@ -47,6 +47,7 @@ function ImportCard() {
             onChange={(event) => { take(event.target.files?.[0]); event.target.value = ""; }} />
           <Button variant="primary" icon="folder" disabled={Boolean(importing)} data-tf-pick onClick={() => input.current?.click()}>{t("import.pick")}</Button>
           {importing && <Progress value={null} />}
+          {importing && <p className="fk-hint">{t("import.continues")}</p>}
         </div>
         <div className="tf-rights" data-wanted={held ? "true" : undefined}>
           <Checkbox checked={rights} onChange={confirm}>{t("import.rights")}</Checkbox>
@@ -169,7 +170,24 @@ function M4bButton({ work, primary, partial }: { work: WorkDetail; primary?: boo
       </div>
     );
   }
-  return <Button variant={primary ? "primary" : "default"} icon="download" block={primary} data-tf-m4b onClick={() => download(url(work.id))}>{t(partial ? "m4b.getPartial" : "m4b.get")}</Button>;
+  // M4B はサーバーのジョブが作る（長い本は数分かかる）。画面は「作る」を頼み、できたら受け取るだけ。
+  const state = work.m4b?.state ?? "none";
+  const variant = primary ? "primary" : "default";
+  if (state === "ready") {
+    return <Button variant={variant} icon="download" block={primary} data-tf-m4b="ready" onClick={() => download(url(work.id))}>{t(partial ? "m4b.getPartial" : "m4b.get")}</Button>;
+  }
+  if (state === "building") {
+    return <div className="tf-soon" data-tf-m4b="building"><Progress value={null} /><span className="fk-hint" role="status">{t("m4b.building")}</span></div>;
+  }
+  return (
+    <div className="tf-soon">
+      {state === "failed" && <ErrorNotice error={work.m4b?.error ?? { code: "export_failed" }} />}
+      {state === "interrupted" && <Notice tone="info">{t("m4b.interrupted")}</Notice>}
+      <Button variant={variant} icon="download" block={primary} data-tf-m4b={state} onClick={() => void startM4b()}>
+        {t(state === "none" ? (partial ? "m4b.makePartial" : "m4b.make") : "m4b.again")}
+      </Button>
+    </div>
+  );
 }
 
 function RunCard({ work }: { work: WorkDetail }) {

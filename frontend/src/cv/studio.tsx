@@ -6,7 +6,8 @@ import {
 import { backend } from "../api";
 import type { CvMethod, Draft, Reference, RightsBasis, Shelf } from "./api";
 import { canRecord, micErrorText, startRecording, type Recording } from "./record";
-import { cancelDraft, closeStudio, cv, loadSonicVoices, saveDraft, startDraft } from "./state";
+import { count as countText } from "../format";
+import { cancelDraft, closeStudio, cv, discardDraft, loadSonicVoices, saveDraft, startDraft } from "./state";
 
 const METHODS: CvMethod[] = ["description", "reference", "existing"];
 const BASES: RightsBasis[] = ["own_voice", "licensed", "synthetic"];
@@ -149,20 +150,23 @@ export function CvStudio() {
   const [age, setAge] = useState(seed.age);
   const [gender, setGender] = useState<Gender>(seed.gender);
   const [text, setText] = useState(seed.rest);
-  const [sample, setSample] = useState("");
+  const [sample, setSample] = useState(studio.seedSample && studio.seedSample !== caps?.default_sample_text ? studio.seedSample : "");
   const [count, setCount] = useState(3);
   const [variation, setVariation] = useState(0);
   const [reference, setReference] = useState<Reference | null>(null);
   const [base, setBase] = useState("");
   const [pick, setPick] = useState(0);
-  const [name, setName] = useState(studio.replace?.name ?? studio.forPerson?.name ?? "");
+  const [name, setName] = useState(studio.replace?.name ?? (studio.seedName || studio.forPerson?.name) ?? "");
+  const personLines = cv.use((state) => state.castVoices?.characters.find((row) => row.id === state.studio.forPerson?.id)?.lines);
   const series = list?.series ?? [];
   const homeSeries = studio.replace?.series_id ?? studio.forPerson?.seriesId ?? "";
   const [shelf, setShelf] = useState<Shelf>(studio.replace?.shelf ?? (homeSeries ? "series" : "library"));
   const [seriesId, setSeriesId] = useState(homeSeries);
   const [note, setNote] = useState(studio.replace?.note ?? "");
   const draft = studio.draft;
-  const ready = draft?.state === "ready";
+  // ready ＝ 選ぶのを待っている。saving ＝ 選んだ後、サーバーが登録（と配役）を進めている。
+  const saving = studio.saving || draft?.state === "saving";
+  const ready = draft?.state === "ready" || draft?.state === "saving";
   const running = draft?.state === "running" || studio.starting;
 
   useEffect(() => { if (method === "existing" && studio.sonic === null) void loadSonicVoices(); }, [method, studio.sonic]);
@@ -184,7 +188,7 @@ export function CvStudio() {
   const again = () => { setVariation(variation + 1); make(variation + 1); };
   const changeMethod = (next: CvMethod) => { if (!running) setMethod(next); };
   const save = () => void saveDraft({ name: name.trim(), shelf, series_id: shelf === "series" ? seriesId : null, candidate: pick, note: note.trim() });
-  const canSave = ready && name.trim().length > 0 && (shelf === "library" || Boolean(seriesId)) && !studio.saving;
+  const canSave = ready && name.trim().length > 0 && (shelf === "library" || Boolean(seriesId)) && !saving;
   const phase = draft?.progress?.phase ?? "starting";
   const value = draft?.progress && draft.progress.total > 0 && phase === "receiving" ? draft.progress.done / draft.progress.total : null;
   const blocked = way(method) && !way(method)!.available;
@@ -272,7 +276,7 @@ export function CvStudio() {
               <div className="tf-pending" data-tf-cv-running>
                 <p className="tf-text"><b>{t(`cv.phase.${["designing", "receiving", "cloning", "previewing"].includes(phase) ? phase : "starting"}`)}</b></p>
                 <Progress value={value} />
-                <p className="fk-hint">{t("cv.run.hint")}</p>
+                <p className="fk-hint">{t("cv.run.hint")} {t("cv.run.leave")}</p>
                 <Row justify="end"><Button data-tf-cv-cancel disabled={studio.starting} onClick={() => void cancelDraft()}>{t("cv.run.cancel")}</Button></Row>
               </div>
             ) : !blocked && !ready && (
@@ -288,9 +292,10 @@ export function CvStudio() {
             <Stack>
               <Candidates draft={draft} pick={pick} onPick={setPick} />
               <Row wrap>
-                {method === "description" && <Button size="sm" icon="refresh" data-tf-cv-again onClick={again}>{t("cv.cand.again")}</Button>}
-                <span className="fk-hint">{t(method === "description" ? "cv.cand.againHint" : "cv.cand.editHint")}</span>
+                {method === "description" && <Button size="sm" icon="refresh" disabled={saving} data-tf-cv-again onClick={again}>{t("cv.cand.again")}</Button>}
+                <Button size="sm" variant="ghost" icon="trash" disabled={saving} data-tf-cv-discard onClick={() => void discardDraft()}>{t("cv.cand.discard")}</Button>
               </Row>
+              <p className="fk-hint">{t(method === "description" ? "cv.cand.againHint" : "cv.cand.editHint")} {t("cv.cand.kept")}</p>
             </Stack>
           </Card>
         </Section>
@@ -321,7 +326,11 @@ export function CvStudio() {
                   </ExpertOnly>
                 </>
               )}
-              {studio.saving && <Progress value={null} />}
+              {studio.forPerson && !studio.replace && personLines !== undefined && personLines > 0 && (
+                <p className="fk-hint" data-tf-cv-assign-hint>{t("cv.save.assignHint", { name: studio.forPerson.name, n: countText(personLines) })}</p>
+              )}
+              {draft?.state === "ready" && draft.error && <ErrorNotice error={{ code: draft.error.code === "interrupted" ? "save_interrupted" : draft.error.code }} />}
+              {saving && <div className="tf-pending" data-tf-cv-saving><p className="tf-text"><b>{t("cv.save.saving")}</b></p><Progress value={null} /><p className="fk-hint">{t("cv.run.leave")}</p></div>}
               <Button variant="primary" block disabled={!canSave} data-tf-cv-save onClick={save}>
                 {t(studio.replace ? "cv.save.replace" : studio.forPerson ? "cv.save.andAssign" : "cv.save.do", { name: studio.forPerson?.name ?? "" })}
               </Button>

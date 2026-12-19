@@ -289,6 +289,24 @@ class SpeakerService:
                                         stats["stages"], self.estimate(work_id, run["config"]))
         return out
 
+    def brief(self, work_id: str) -> dict | None:
+        """For the Activity tab: a running / stopped / failed analysis, with the wait reason. None when there is nothing to show."""
+        runs = self.repo.runs_of(work_id)
+        if not runs:
+            return None
+        job = jobs.get(self.store, self.owner, runs[0]["job_id"])
+        state = job["state"]
+        if state == "running" and not self.alive(work_id):
+            state = "interrupted"
+        if state not in ("running", "queued", "interrupted", "failed"):
+            return None
+        info, client = self._llm.get(work_id, ({}, None))
+        waking = bool(state == "running" and info.get("loaded_at_start") is False and client is not None and not client.answered)
+        idx = pipeline.STAGES.index(runs[0]["stage"]) if runs[0]["stage"] in pipeline.STAGES else 0
+        return {"state": {"running": "running", "queued": "running", "interrupted": "paused", "failed": "failed"}[state],
+                "phase": "waking" if waking else runs[0]["stage"] or "", "progress": idx / len(pipeline.STAGES) if state == "running" else None,
+                "error": {"code": (job.get("error") or "analysis_failed").split(":")[0]} if state == "failed" else None}
+
     def overview(self, work_id: str) -> dict:
         """What the shelf shows per book: the analysis state and how many quotes need a person (one count per bracketed
         line, not per utterance)."""
