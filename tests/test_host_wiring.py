@@ -159,6 +159,8 @@ class Narration(unittest.TestCase):
         ws.wait(wid)
         d = c.get(f"/api/works/{wid}").json()
         self.assertEqual(d["state"], "done")
+        c.post(f"/api/works/{wid}/m4b")
+        ws.wait_m4b(wid)
         self.assertEqual(c.get(f"/api/works/{wid}/m4b").content[4:8], b"ftyp")
         # the run uses only the job's own credential; the user's request token opens the job and no more
         used = [r.headers["authorization"] for r in self.host.requests]

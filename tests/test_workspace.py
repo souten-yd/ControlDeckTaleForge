@@ -112,6 +112,12 @@ class Api(unittest.TestCase):
         d = self.run_to_end(wid, "all")
         self.assertEqual((d["progress"]["state"], d["state"]), ("done", "done"))
         self.assertEqual(len(self.fake.calls), sent + 1)  # finished chapters were not sent again
+        # the M4B is built by a job; the download only serves the finished file
+        self.assertEqual(self.c.get(f"/api/works/{wid}/m4b").json()["detail"]["code"], "m4b_not_ready")
+        self.assertEqual(d["m4b"]["state"], "none")
+        self.assertEqual(self.c.post(f"/api/works/{wid}/m4b").status_code, 200)
+        self.ws.wait_m4b(wid)
+        self.assertEqual(self.c.get(f"/api/works/{wid}").json()["m4b"]["state"], "ready")
         m4b = self.c.get(f"/api/works/{wid}/m4b")
         self.assertEqual(m4b.status_code, 200)
         self.assertEqual(m4b.content[4:8], b"ftyp")

@@ -12,8 +12,11 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 import wave
 from pathlib import Path
+
+import sqlalchemy as sa
 
 from . import generate, jobs, utterances
 from .config import Settings
@@ -21,7 +24,7 @@ from .delegation import DelegationError, FakeSonicForge, HostDelegation
 from .host import HostError, HostRuntime
 from .speakers.ai import MODEL_ALIAS, AIUnavailable, host_models
 from .novel_import import MAX_BYTES, ImportError_, import_bytes
-from .store import Store
+from .store import Store, imports as imports_table
 
 log = logging.getLogger("taleforge.workspace")
 
@@ -131,6 +134,8 @@ class Workspace:
         self._lock = threading.Lock()
         self._runs: dict[str, dict] = {}
         self._plans: dict[str, dict] = {}
+        self._imports: dict[str, threading.Thread] = {}
+        self._exports: dict[str, threading.Thread] = {}
 
     # ------------------------------------------------------------ voices / settings
 
@@ -203,6 +208,95 @@ class Workspace:
         work = self.store.create_work(self.owner, guess_title(name, result))
         self.store.save_book(self.owner, work["id"], result)
         return self.detail(work["id"])
+
+    # ------------------------------------------------------------ import as a job
+    # The request only hands the file over. Reading it (encoding, ruby, chapters) runs on the server whether or not
+    # the page is still there; a restart reads the kept file again.
+
+    def _import_file(self, import_id: str, name: str) -> Path:
+        return self.settings.data_dir / "imports" / f"{import_id}{Path(name).suffix.lower()}"
+
+    @staticmethod
+    def _import_public(r) -> dict:
+        return {"id": r["id"], "name": r["name"], "state": r["state"], "work_id": r["work_id"],
+                "error": {"code": r["error"]} if r["error"] else None, "created": r["created"]}
+
+    def start_import(self, name: str, data: bytes, rights_confirmed: bool) -> dict:
+        if rights_confirmed is not True:
+            raise WorkspaceError("rights_required")
+        if len(data) > MAX_BYTES:
+            raise WorkspaceError("too_large", status=413)
+        if Path(name).suffix.lower() not in (".txt", ".epub"):
+            raise WorkspaceError("unsupported_format")
+        now = time.time()
+        row = {"id": uuid.uuid4().hex, "owner": self.owner, "name": name[:300], "state": "running", "work_id": None,
+               "error": None, "created": now, "updated": now}
+        generate._write_atomic(self._import_file(row["id"], name), data)
+        with self.store.engine.begin() as c:
+            c.execute(sa.insert(imports_table).values(**row))
+        self._spawn_import(row["id"], row["name"])
+        return self._import_public(row)
+
+    def _spawn_import(self, import_id: str, name: str):
+        t = threading.Thread(target=self._run_import, args=(import_id, name), daemon=True, name=f"taleforge-import-{import_id[:8]}")
+        self._imports[import_id] = t
+        t.start()
+
+    def _run_import(self, import_id: str, name: str):
+        path = self._import_file(import_id, name)
+        values = {"state": "failed", "error": "import_failed"}
+        try:
+            detail = self.import_upload(name, path.read_bytes(), True)
+            values = {"state": "done", "work_id": detail["id"], "error": None}
+        except WorkspaceError as e:
+            values["error"] = e.code
+        except Exception as e:  # noqa: BLE001  (never log book text)
+            log.error("import failed: %s", type(e).__name__)
+        finally:
+            with self.store.engine.begin() as c:
+                c.execute(sa.update(imports_table).where(imports_table.c.id == import_id).values(updated=time.time(), **values))
+            path.unlink(missing_ok=True)     # the book is in the database now (or could not be read at all)
+            self._imports.pop(import_id, None)
+
+    def wait_import(self, import_id: str, timeout: float = 30.0) -> dict:
+        t = self._imports.get(import_id)
+        if t:
+            t.join(timeout)
+        return self.import_status(import_id)
+
+    def import_status(self, import_id: str) -> dict:
+        with self.store.engine.connect() as c:
+            r = c.execute(sa.select(imports_table).where(imports_table.c.owner == self.owner, imports_table.c.id == import_id)).mappings().first()
+        if r is None:
+            raise WorkspaceError("not_found", status=404)
+        return self._import_public(r)
+
+    def imports(self):
+        """Imports still running, and failed ones nobody has dismissed yet."""
+        with self.store.engine.connect() as c:
+            rows = c.execute(sa.select(imports_table).where(imports_table.c.owner == self.owner, imports_table.c.state != "done")
+                             .order_by(imports_table.c.created)).mappings().all()
+        return [self._import_public(r) for r in rows]
+
+    def dismiss_import(self, import_id: str) -> dict:
+        st = self.import_status(import_id)
+        if st["state"] == "running":
+            raise WorkspaceError("busy", status=409)
+        with self.store.engine.begin() as c:
+            c.execute(sa.delete(imports_table).where(imports_table.c.owner == self.owner, imports_table.c.id == import_id))
+        return {"dismissed": import_id}
+
+    def resume_after_restart(self):
+        """Imports that were being read when the server stopped are read again from the kept file."""
+        with self.store.engine.begin() as c:
+            rows = c.execute(sa.select(imports_table).where(imports_table.c.state == "running")).mappings().all()
+            c.execute(sa.delete(imports_table).where(imports_table.c.state == "done", imports_table.c.updated < time.time() - 86400))
+        for r in rows:
+            if self._import_file(r["id"], r["name"]).exists():
+                self._spawn_import(r["id"], r["name"])
+            else:
+                with self.store.engine.begin() as c:
+                    c.execute(sa.update(imports_table).where(imports_table.c.id == r["id"]).values(state="failed", error="interrupted", updated=time.time()))
 
     def _book(self, work_id: str) -> dict:
         book = self.store.get_book(self.owner, work_id)
@@ -381,7 +475,7 @@ class Workspace:
         target_u = sum(len(per[i]) for i in target)
         target_done = sum(done[i] if states[i] != "done" else len(per[i]) for i in target)
         all_left = sum(len(per[i]) - done[i] for i in real if states[i] != "done")
-        waiting = next((j for j in jobs.for_work(self.store, self.owner, work_id) if j["state"] == "waiting" and j["kind"] != "analysis"), None)
+        waiting = next((j for j in jobs.for_work(self.store, self.owner, work_id) if j["state"] == "waiting" and j["kind"] not in ("analysis", "export")), None)
         items = attention_items(book)
         chapters_done = sum(states[i] == "done" for i in real)
         summary_state = ("generating" if alive else "done" if all_done else "paused" if state == "paused"
@@ -407,6 +501,7 @@ class Workspace:
                 "error": error,
             },
             "m4b_ready": chapters_done > 0 and not alive,
+            "m4b": self.m4b_state(work_id) if chapters_done > 0 and not alive else {"state": "none", "error": None},
             "fake_audio": self.fake,
         }
 
@@ -525,7 +620,7 @@ class Workspace:
             log.error("narration run failed: %s", type(e).__name__)
             error = type(e).__name__
             for j in jobs.for_work(self.store, self.owner, work_id):
-                if j["state"] in ("running", "waiting") and j["kind"] != "analysis":
+                if j["state"] in ("running", "waiting") and j["kind"] not in ("analysis", "export"):
                     try:
                         jobs.transition(self.store, self.owner, j["id"], "interrupted")
                     except jobs.JobError:
@@ -546,8 +641,9 @@ class Workspace:
             raise WorkspaceError("not_found", status=404)
         return path
 
-    def m4b(self, work_id: str) -> tuple[Path, str]:
-        """Chapter-marked M4B of every finished chapter. Built once per set of finished chapters."""
+    # The M4B is built by a job (encoding a long book takes minutes); the download only serves the finished file.
+
+    def _m4b_target(self, work_id: str):
         work = self.store.get_work(self.owner, work_id)
         plan = self._plan(work_id)
         gs = self.gen_settings(work_id)
@@ -557,17 +653,96 @@ class Workspace:
         ready = [p.name for p in parts if p.exists()]
         if not ready:
             raise WorkspaceError("nothing_to_export", status=409)
+        title = clean_title(work["title"])
         key = hashlib.sha256("\0".join([work["title"], *ready]).encode()).hexdigest()[:16]
-        out = (self.root / work_id / "export" / f"{key}.m4b").absolute()
-        if not out.exists():
+        return (self.root / work_id / "export" / f"{key}.m4b").absolute(), title, gs, key
+
+    def _m4b_job(self, work_id: str, key: str) -> dict | None:
+        return next((j for j in jobs.for_work(self.store, self.owner, work_id, "export")
+                     if j["operation_key"] == f"export:{work_id}:{key}"), None)
+
+    def m4b_state(self, work_id: str) -> dict:
+        """none | building | ready | failed | interrupted, for the set of chapters finished right now."""
+        try:
+            out, _title, _gs, key = self._m4b_target(work_id)
+        except WorkspaceError:
+            return {"state": "none", "error": None}
+        if out.exists():
+            return {"state": "ready", "error": None}
+        job = self._m4b_job(work_id, key)
+        t = self._exports.get(work_id)
+        if job is None:
+            return {"state": "none", "error": None}
+        if job["state"] in ("queued", "running"):
+            return {"state": "building" if t and t.is_alive() else "interrupted", "error": None}
+        if job["state"] == "failed":
+            return {"state": "failed", "error": {"code": (job.get("error") or "export_failed").split(":")[0]}}
+        return {"state": "interrupted" if job["state"] == "interrupted" else "none", "error": None}
+
+    def start_m4b(self, work_id: str) -> dict:
+        if self.running(work_id):
+            raise WorkspaceError("busy", status=409)
+        out, title, gs, key = self._m4b_target(work_id)
+        with self._lock:
+            t = self._exports.get(work_id)
+            if not out.exists() and not (t and t.is_alive()):
+                job = jobs.create(self.store, self.owner, work_id, "export", f"export:{work_id}:{key}", key, total=1)
+                if job["state"] == "running":            # left behind by a worker that is gone
+                    jobs.transition(self.store, self.owner, job["id"], "interrupted")
+                    job["state"] = "interrupted"
+                if job["state"] in ("failed", "interrupted"):
+                    jobs.transition(self.store, self.owner, job["id"], "queued")
+                jobs.transition(self.store, self.owner, job["id"], "running")
+                t = threading.Thread(target=self._run_m4b, args=(work_id, job["id"], out, title, gs), daemon=True,
+                                     name=f"taleforge-m4b-{work_id[:8]}")
+                self._exports[work_id] = t
+                t.start()
+        return self.detail(work_id)
+
+    def _run_m4b(self, work_id: str, job_id: str, out: Path, title: str, gs):
+        error = None
+        try:
             out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            try:
-                generate.export_m4b(self.store, self.owner, work_id, out, clean_title(work["title"]), gs, self.root)
-            except ValueError as e:
-                raise WorkspaceError("export_too_large" if "too large" in str(e) else "export_failed") from e
-            except (OSError, RuntimeError, wave.Error, EOFError, subprocess.SubprocessError) as e:
-                raise WorkspaceError("export_failed", status=500) from e
-        return out, clean_title(work["title"])
+            generate.export_m4b(self.store, self.owner, work_id, out, title, gs, self.root)   # appears only when complete
+        except ValueError as e:
+            error = "export_too_large" if "too large" in str(e) else "export_failed"
+        except Exception as e:  # noqa: BLE001
+            log.error("m4b export failed: %s", type(e).__name__)
+            error = "export_failed"
+        try:
+            jobs.transition(self.store, self.owner, job_id, "failed" if error else "succeeded", error=error, done=0 if error else 1)
+        except jobs.JobError:
+            pass
+
+    def wait_m4b(self, work_id: str, timeout: float = 60.0):
+        t = self._exports.get(work_id)
+        if t:
+            t.join(timeout)
+
+    def m4b(self, work_id: str) -> tuple[Path, str]:
+        out, title, _gs, _key = self._m4b_target(work_id)
+        if not out.exists():
+            raise WorkspaceError("m4b_not_ready", status=409)
+        return out, title
+
+    # ------------------------------------------------------------ everything that is going on (the Activity tab)
+
+    def activity_items(self):
+        out = [{"kind": "import", "id": i["id"], "title": i["name"], "state": "running" if i["state"] == "running" else "failed",
+                "progress": None, "error": i["error"]} for i in self.imports()]
+        for w in self.list():
+            p = w["progress"]
+            if w["state"] in ("generating", "paused", "failed"):
+                out.append({"kind": "narration", "id": w["id"], "work_id": w["id"], "title": w["title"],
+                            "state": {"generating": "running", "paused": "paused", "failed": "failed"}[w["state"]],
+                            "progress": p["utterances_done"] / p["utterances_target"] if p["utterances_target"] else None,
+                            "error": p["error"], "stopping": p["state"] == "stopping"})
+            m = self.m4b_state(w["id"]) if w["chapters_done"] and w["state"] != "generating" else {"state": "none"}
+            if m["state"] in ("building", "failed", "interrupted"):
+                out.append({"kind": "m4b", "id": f"m4b-{w['id']}", "work_id": w["id"], "title": w["title"],
+                            "state": {"building": "running", "failed": "failed", "interrupted": "paused"}[m["state"]],
+                            "progress": None, "error": m.get("error")})
+        return out
 
 
 class _Paced:

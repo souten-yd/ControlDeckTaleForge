@@ -19,7 +19,8 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
+GRACE_SEC = 0.8     # a start request may wait this long for a quick finish; the work never depends on the request
 
 
 class WorkIn(BaseModel):
@@ -55,7 +56,7 @@ def create_app(settings: Settings, store: Store | None = None,
                delegation: Delegation | None = None, ai: AI | None = None) -> FastAPI:
     store = store or Store(settings.db_path)
     delegation = delegation or (FakeSonicForge() if settings.fake_sonic else HostDelegation())
-    jobs_mod.recover_after_restart(store)
+    jobs_mod.recover_after_restart(store)   # running narration / analysis / export jobs become `interrupted` (resumable)
     app = FastAPI(title="TaleForge", version=VERSION, docs_url=None, redoc_url=None)
     owner = settings.owner
     ws = Workspace(settings, store, delegation)
@@ -89,6 +90,7 @@ def create_app(settings: Settings, store: Store | None = None,
     app.state.cv = cv
     ws.voice_map_fn, ws.cv_voices_fn = cv.voice_map, cv.shelves
     cv_routes.add(app, cv)
+    ws.resume_after_restart()               # imports that were being read are read again from the kept file
     page = ui.build_page()
 
     @app.exception_handler(WorkspaceError)
@@ -160,7 +162,45 @@ def create_app(settings: Settings, store: Store | None = None,
             if size > MAX_BYTES:
                 raise WorkspaceError("too_large", status=413)
             chunks.append(chunk)
-        return await run_in_threadpool(ws.import_upload, name[:300], b"".join(chunks), True)
+        # The request only hands the file over: reading it is a job of the server (a closed page loses nothing).
+        # A short book is usually read within the grace and answered as before; otherwise 202 and the import's state.
+        def begin():
+            started = ws.start_import(name[:300], b"".join(chunks), True)
+            st = ws.wait_import(started["id"], GRACE_SEC)
+            if st["state"] == "failed":
+                ws.dismiss_import(st["id"])
+                raise WorkspaceError(st["error"]["code"])
+            return ({**ws.detail(st["work_id"]), "speakers": speakers.overview(st["work_id"])}, 201) if st["state"] == "done" \
+                else ({"import": st}, 202)
+        out, status = await run_in_threadpool(begin)
+        return JSONResponse(out, status_code=status)
+
+    @app.get("/api/imports")
+    def list_imports():
+        return {"imports": ws.imports()}
+
+    @app.get("/api/imports/{import_id}")
+    def get_import(import_id: str):
+        return ws.import_status(import_id)
+
+    @app.delete("/api/imports/{import_id}")
+    def dismiss_import(import_id: str):
+        return ws.dismiss_import(import_id)
+
+    @app.get("/api/activity")
+    def activity():
+        """Everything that is going on or waiting for the user, wherever the screen is: imports, narration, speaker
+        analysis, M4B, voices being made. Read-only and built from the server's own state."""
+        items = ws.activity_items()
+        for w in store.list_works(owner):
+            if store.get_book(owner, w["id"]) is None:
+                continue
+            st = speakers.brief(w["id"])
+            if st:
+                items.append({"kind": "analysis", "id": f"analysis-{w['id']}", "work_id": w["id"], "title": w["title"], **st})
+        items += cv.activity_items()
+        return {"items": items, "running": sum(1 for i in items if i["state"] == "running"),
+                "attention": sum(1 for i in items if i["state"] in ("failed", "waiting_choice"))}
 
     @app.get("/api/works/{work_id}")
     def get_work(work_id: str):
@@ -206,6 +246,10 @@ def create_app(settings: Settings, store: Store | None = None,
     def chapter_audio(work_id: str, index: int):
         return FileResponse(ws.chapter_audio(work_id, index), media_type="audio/wav",
                             headers={"Cache-Control": "private, no-store"})
+
+    @app.post("/api/works/{work_id}/m4b")
+    def start_m4b(work_id: str):
+        return {**ws.start_m4b(work_id), "speakers": speakers.overview(work_id)}
 
     @app.get("/api/works/{work_id}/m4b")
     def m4b(work_id: str):

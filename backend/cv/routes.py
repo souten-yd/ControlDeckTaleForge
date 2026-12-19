@@ -1,12 +1,13 @@
 """HTTP API of the CV studio. Owner-scoped; the Host's short-lived token on a request only opens the Host Job."""
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .service import REFERENCE_MAX_BYTES, CvError
 
 AUDIO = {"Cache-Control": "private, no-store"}
+GRACE_SEC = 0.8     # a start request may wait this long for a quick finish; the work never depends on the request
 
 
 class DraftIn(BaseModel):
@@ -20,6 +21,8 @@ class DraftIn(BaseModel):
     reference_text: str | None = Field(default=None, max_length=1000)
     rights_confirmed: bool = False
     base_voice_id: str | None = Field(default=None, max_length=100)
+    context: dict | None = None                              # {for_person: {work_id, id, name, series_id}, replace}
+    discard: str | None = Field(default=None, max_length=64)  # the draft this one replaces
 
 
 class SaveIn(BaseModel):
@@ -29,6 +32,7 @@ class SaveIn(BaseModel):
     candidate: int | None = Field(default=None, ge=1, le=6)
     note: str | None = Field(default=None, max_length=400)
     replace: str | None = Field(default=None, max_length=64)  # give this CV the new voice instead of adding one
+    assign_to: dict | None = None                             # {work_id, character_id}: cast it once it is saved
 
 
 class VoiceIn(BaseModel):
@@ -81,8 +85,15 @@ def add(app: FastAPI, cv):
     @app.post("/api/cv/voices/{cv_id}/preview")
     async def preview(cv_id: str, body: PreviewIn, request: Request):
         auth = host_auth(request)
-        await run_in_threadpool(lambda: cv.preview(cv_id, body.text, auth))
-        return {"ready": True}       # the audio is read with GET (the screen's transport carries JSON only)
+        def begin():
+            cv.preview(cv_id, body.text, auth)
+            cv.wait(f"preview:{cv_id}", GRACE_SEC)     # a short line is usually ready at once
+            return cv.preview_state(cv_id)
+        return await run_in_threadpool(begin)          # {state: running | ready | failed}; the audio is read with GET
+
+    @app.get("/api/cv/voices/{cv_id}/preview/state")
+    def preview_state(cv_id: str):
+        return cv.preview_state(cv_id)
 
     @app.get("/api/cv/voices/{cv_id}/preview")
     def preview_audio(cv_id: str):
@@ -111,6 +122,10 @@ def add(app: FastAPI, cv):
         auth = host_auth(request)
         return await run_in_threadpool(lambda: cv.start_draft(body.model_dump(exclude_none=True), auth))
 
+    @app.get("/api/cv/drafts")
+    def drafts():
+        return {"drafts": cv.drafts()}
+
     @app.get("/api/cv/drafts/{draft_id}")
     def get_draft(draft_id: str):
         return cv.get_draft(draft_id)
@@ -130,7 +145,14 @@ def add(app: FastAPI, cv):
     @app.post("/api/cv/drafts/{draft_id}/save", status_code=201)
     async def save_draft(draft_id: str, body: SaveIn, request: Request):
         auth = host_auth(request)
-        return await run_in_threadpool(lambda: cv.save_draft(draft_id, body.model_dump(exclude_none=True), auth))
+        def begin():
+            cv.save_draft(draft_id, body.model_dump(exclude_none=True), auth)
+            cv.wait(draft_id, GRACE_SEC)
+            draft = cv.get_draft(draft_id)
+            # Saved within the grace: the CV rides along (`draft.state` says which). Otherwise the screen reads the draft.
+            return ({**cv.get(draft["cv_id"]), "draft": draft} if draft["state"] == "saved" else {"draft": draft}), draft["state"]
+        out, state = await run_in_threadpool(begin)
+        return JSONResponse(out, status_code=201 if state == "saved" else 202)
 
     base = "/api/works/{work_id}/speakers"
 
