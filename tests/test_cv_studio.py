@@ -247,13 +247,36 @@ class Rights(Base):
 class FakeHost:
     """ControlDeck's runtime routes, with SonicForge behind the delegation answered by FakeSonicForge."""
 
-    def __init__(self, *, confirm_local_only=True):
+    def __init__(self, *, confirm_local_only=True, staging=True, stage_status=201):
+        """`staging=False`: a ControlDeck older than the job staging route (the path does not exist: 404)."""
         self.sonic = FakeSonicForge()
         self.confirm, self.jobs, self.finished, self.payloads = confirm_local_only, [], [], []
+        self.staging, self.stage_status = staging, stage_status
+        self.staged: dict[str, dict] = {}      # grant id -> {job, auth, type, head}
+        self.unstaged: list[str] = []
+        self.probes = 0
+        self.requests: list[tuple[str, str]] = []
 
     def __call__(self, r: httpx.Request) -> httpx.Response:
         path = r.url.path
         assert r.headers["x-control-deck-addon-id"] == "tale-forge"
+        self.requests.append((r.method, path))
+        if "/staged" in path:
+            if not self.staging:
+                return httpx.Response(404, json={"detail": "Not Found"})
+            job = path.split("/jobs/")[1].split("/")[0]
+            if job == "probe":                       # asked without a Job: the route exists, the made-up job is refused
+                self.probes += 1
+                return httpx.Response(403, json={"detail": "預けられるのは、その Job の資格を持つ Add-on 本人だけです"})
+            if r.method == "DELETE":
+                self.unstaged.append(path.rsplit("/", 1)[1])
+                return httpx.Response(200, json={"deleted": True})
+            if self.stage_status != 201:
+                return httpx.Response(self.stage_status, json={"detail": "refused"})
+            grant = f"grant:staged-{len(self.staged) + 1}"
+            self.staged[grant] = {"job": job, "auth": r.headers["authorization"], "type": r.headers["content-type"], "head": r.content[:4]}
+            return httpx.Response(201, json={"grant_id": grant, "kind": "read", "name": "staged.wav", "size": len(r.content),
+                                             "expires_at": time.time() + 1800})
         if path == f"{BASE}/jobs" and r.method == "POST":
             body = json.loads(r.content)
             self.jobs.append(body)
@@ -272,8 +295,14 @@ class FakeHost:
             kind, contribution = path.split("/delegate/sonic-forge/")[1].split("/")
             body = json.loads(r.content)
             self.payloads.append((contribution, body))
-            out = self.sonic.call("sonic-forge", kind, contribution, body["input"], job_id=body["job_id"],
-                                  grant_ids=tuple(body.get("grant_ids", ())))
+            # like the Host: each listed grant becomes a copy for the target, and the caller's id inside the input
+            # is replaced by that copy (the caller never learns it)
+            swaps = {g: g.replace("grant:", "grant:copy-of-") for g in body.get("grant_ids", ())}
+            if any(g not in self.staged or self.staged[g]["job"] != body["job_id"] for g in swaps):
+                return httpx.Response(403, json={"detail": {"code": "delegation_grant_denied", "message": "no"}})
+            given = {k: swaps.get(v, v) if isinstance(v, str) else v for k, v in body["input"].items()}
+            out = self.sonic.call("sonic-forge", kind, contribution, given, job_id=body["job_id"],
+                                  grant_ids=tuple(swaps.values()))
             return httpx.Response(200, json={"result": out, "delegation": {"local_only": True} if self.confirm else {}})
         return httpx.Response(404, json={"detail": {"code": "unexpected", "message": "?"}})
 
@@ -309,14 +338,67 @@ class RealHostPath(Base):
         self.assertEqual((d["state"], d["error"]["code"], d["candidates"]), ("failed", "local_only_not_confirmed", []))
         self.assertEqual(self.h.finished, ["failed"])
 
-    def test_reference_is_named_unavailable_on_a_real_host(self):
-        self.host()
-        caps = self.ok(self.c.get("/api/cv/capabilities"))["methods"]
+    def upload(self):
+        return self.ok(self.c.put("/api/cv/reference", params={"rights_basis": "own_voice", "rights_confirmed": "true"}, content=wav()), 201)
+
+    def test_reference_is_staged_delegated_with_its_grant_and_becomes_a_voice(self):
+        h = self.host()
+        caps = self.ok(self.c.get("/api/cv/capabilities", headers=self.HEAD))["methods"]
+        self.assertEqual(caps["reference"], {"available": True, "reason": None})
+        self.assertEqual(h.probes, 1)
+        up = self.upload()
+        d = self.start(method="reference", upload_id=up["upload_id"], rights_confirmed=True, name="自分の声")
+        self.assertEqual((d["state"], len(d["candidates"])), ("ready", 1), d)
+        (grant, kept), = h.staged.items()
+        self.assertEqual((kept["job"], kept["auth"], kept["type"], kept["head"]), ("job-1", "Bearer tok", "audio/wav", b"RIFF"))
+        contribution, body = next(p for p in h.payloads if p[0] == "sonic.voice.create")
+        self.assertEqual((body["job_id"], body["grant_ids"], body["input"]["reference_grant"], body["local_only"]),
+                         ("job-1", [grant], grant, True))
+        self.assertEqual((body["input"]["method"], body["input"]["rights_confirmed"], body["input"]["name"]), ("clone", True, "自分の声"))
+        got = h.sonic.calls[0]                                   # SonicForge saw the Host's copy, not TaleForge's id
+        self.assertEqual((got["body"]["reference_grant"], got["grant_ids"]), (grant.replace("grant:", "grant:copy-of-"),) * 1 + ((grant.replace("grant:", "grant:copy-of-"),),))
+        self.assertEqual(h.unstaged, [grant])                    # removed as soon as the voice exists
+        order = [p for _m, p in h.requests]
+        self.assertLess(order.index(f"{BASE}/jobs/job-1/staged"), order.index(f"{BASE}/delegate/sonic-forge/agent_tools/sonic.voice.create"))
+        cv = self.ok(self.c.post(f"/api/cv/drafts/{d['id']}/save", json={"name": "自分の声"}, headers=self.HEAD), 201)
+        self.assertEqual((cv["method"], cv["rights_basis"], cv["rights_confirmed"], cv["fake"]), ("reference", "own_voice", True, False))
+        self.assertTrue(cv["voice_id"].startswith("voice:"))
+        self.assertEqual([j["local_only"] for j in h.jobs], [True])
+        self.assertEqual(list((self.settings.data_dir / "cv" / "uploads").iterdir()), [])
+
+    def test_without_the_rights_check_nothing_reaches_the_host(self):
+        h = self.host()
+        self.code(self.c.put("/api/cv/reference", params={"rights_basis": "own_voice"}, content=wav(), headers=self.HEAD), 422, "voice_rights_required")
+        up = self.upload()
+        self.code(self.c.post("/api/cv/drafts", json={"method": "reference", "upload_id": up["upload_id"]}, headers=self.HEAD), 422, "voice_rights_required")
+        self.assertEqual([p for _m, p in h.requests if "/staged" in p or p.endswith("/jobs") or "/delegate/" in p], [])
+
+    def test_an_older_host_without_staging_names_the_reason_and_opens_no_job(self):
+        h = self.host(staging=False)
+        caps = self.ok(self.c.get("/api/cv/capabilities", headers=self.HEAD))["methods"]
         self.assertEqual((caps["description"]["available"], caps["reference"]), (True, {"available": False, "reason": "reference_route_missing"}))
-        up = self.ok(self.c.put("/api/cv/reference", params={"rights_basis": "own_voice", "rights_confirmed": "true"}, content=wav()), 201)
+        up = self.upload()
         self.code(self.c.post("/api/cv/drafts", json={"method": "reference", "upload_id": up["upload_id"], "rights_confirmed": True},
                               headers=self.HEAD), 409, "reference_route_missing")
-        self.assertEqual(self.h.jobs, [])
+        self.assertEqual(h.jobs, [])
+        # the answer is remembered: a request without the Host token says the same
+        self.assertFalse(self.ok(self.c.get("/api/cv/capabilities"))["methods"]["reference"]["available"])
+
+    def test_a_404_met_inside_the_job_fails_the_draft_and_is_remembered(self):
+        h = self.host()
+        self.ok(self.c.get("/api/cv/capabilities", headers=self.HEAD))      # the Host has the route now…
+        h.staging = False                                                    # …and is rolled back to an older one
+        d = self.start(method="reference", upload_id=self.upload()["upload_id"], rights_confirmed=True)
+        self.assertEqual((d["state"], d["error"]["code"]), ("failed", "reference_route_missing"))
+        self.assertEqual((h.finished, [c for c, _b in h.payloads]), (["failed"], []))
+        self.assertEqual(self.ok(self.c.get("/api/cv/capabilities"))["methods"]["reference"],
+                         {"available": False, "reason": "reference_route_missing"})
+
+    def test_a_recording_the_host_refuses_is_a_named_failure(self):
+        h = self.host(stage_status=415)
+        d = self.start(method="reference", upload_id=self.upload()["upload_id"], rights_confirmed=True)
+        self.assertEqual((d["state"], d["error"]["code"]), ("failed", "reference_stage_refused"))
+        self.assertEqual([c for c, _b in h.payloads], [])
 
     def test_without_the_host_token_nothing_starts(self):
         self.host()

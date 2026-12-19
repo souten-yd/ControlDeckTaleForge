@@ -2,7 +2,7 @@
   "api_version": "2",
   "id": "tale-forge",
   "name": "TaleForge",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Turn novels into audiobooks with local-only processing",
   "publisher": "souten-yd",
   "requires": { "addon_contract": ">=2.0 <3.0" },

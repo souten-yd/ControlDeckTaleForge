@@ -8,6 +8,8 @@ Routes (ControlDeck `backend/app/addon_runtime`):
   PATCH /api/v1/addon-runtime/tale-forge/jobs/{id}                    {phase, progress, status?}
   GET   /api/v1/addon-runtime/tale-forge/jobs/{id}/control                                  -> {cancel_requested}
   GET   /api/v1/addon-runtime/tale-forge/delegate/sonic-forge/assets/{asset}/content?job_id=   (Host PR: delegation asset fetch)
+  PUT   /api/v1/addon-runtime/tale-forge/jobs/{id}/staged             audio bytes, Content-Type -> {grant_id, kind, name, size, expires_at}
+  DELETE /api/v1/addon-runtime/tale-forge/jobs/{id}/staged/{grant}    (job staging: a small input kept for this Job only)
 
 Books are always local_only: the Host Job is created with the flag and it cannot be lowered.
 No token, book text or raw path is logged or returned in an error.
@@ -76,6 +78,22 @@ class HostRuntime:
         if body.get("created") is not True:
             raise HostError("Host did not create a new job", code="invalid_host_response")
         return HostJob(self, job, f"Bearer {token}", exp)
+
+
+    def staging_available(self, authorization: str) -> bool | None:
+        """Whether this Host has the job staging route (a recording can be handed to SonicForge). Asked without a
+        Job: a Host that has the route refuses the made-up job id (401/403), one that lacks it answers 404.
+        None when the Host cannot be asked."""
+        if not self.base_url or not authorization:
+            return None
+        try:
+            r = self._client.put(f"{self.base_url}{API}/{CALLER}/jobs/probe/staged", content=b"",
+                                 headers={**self._headers(authorization), "Content-Type": "audio/wav"})
+        except httpx.HTTPError:
+            return None
+        if r.status_code >= 500:
+            return None
+        return r.status_code not in (404, 405)
 
 
 class HostJob:
@@ -170,6 +188,38 @@ class HostJob:
         try:
             self._patch(body)
         except (HostError, DelegationError, httpx.HTTPError):
+            pass
+
+    # -- staging: hand a small input (a reference recording) to the Host for this Job only
+
+    def stage(self, data: bytes, content_type: str = "audio/wav") -> str:
+        """Leave `data` with the Host and get a short-lived read grant bound to this Job (30 minutes, or until the Job
+        ends). Only a delegation of this Job that lists the grant can read it. A Host without the route answers 404."""
+        h = self.host
+        try:
+            r = h._client.put(f"{h.base_url}{API}/{CALLER}/jobs/{quote(self.id, safe='')}/staged", content=data,
+                              headers={**h._headers(self.authorization()), "Content-Type": content_type})
+        except httpx.HTTPError as e:
+            raise DelegationUnavailable(f"Host unreachable: {type(e).__name__}", code="host_unreachable") from e
+        if r.status_code in (404, 405):
+            raise DelegationUnavailable("the Host has no staging route", code="reference_route_missing", status=r.status_code)
+        if r.status_code != 201:
+            raise DelegationError("the Host refused the recording", code="reference_stage_refused", status=r.status_code)
+        try:
+            grant = r.json()["grant_id"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise DelegationError("malformed Host answer", code="invalid_host_response") from e
+        if not isinstance(grant, str) or not grant.startswith("grant:"):
+            raise DelegationError("malformed Host answer", code="invalid_host_response")
+        return grant
+
+    def unstage(self, grant_id: str) -> None:
+        """Remove a staged input before the Job ends. Best effort: the Host removes it with the Job anyway."""
+        h = self.host
+        try:
+            h._client.delete(f"{h.base_url}{API}/{CALLER}/jobs/{quote(self.id, safe='')}/staged/{quote(grant_id, safe=':')}",
+                             headers=h._headers(self.authorization()))
+        except (httpx.HTTPError, DelegationError):
             pass
 
     # -- audio

@@ -54,8 +54,9 @@ def host_auth(request: Request) -> str | None:
 
 def add(app: FastAPI, cv):
     @app.get("/api/cv/capabilities")
-    def capabilities():
-        return cv.capabilities()
+    async def capabilities(request: Request):
+        auth = host_auth(request)     # asks the Host once in a while whether a recording can be handed over
+        return await run_in_threadpool(lambda: cv.capabilities(auth))
 
     @app.get("/api/cv/voices")
     def voices():

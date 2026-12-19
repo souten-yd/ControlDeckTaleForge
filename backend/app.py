@@ -19,7 +19,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 
 
 class WorkIn(BaseModel):
