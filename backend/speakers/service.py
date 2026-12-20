@@ -145,6 +145,8 @@ class SpeakerService:
             cfg = pipeline.Config.from_dict(run["config"])
             seeds, fixed, human_lines = self._seeds(work_id, doc)
             result = pipeline.analyze(call, doc, cfg, seeds, fixed, progress, human_lines)
+            if call.any_degraded():
+                result["stats"]["degraded"] = call.degraded()      # what was done to keep the run going (counts and stage names only)
             self._persist(work_id, run, doc, cfg, result)
             jobs.transition(self.store, self.owner, job_id, "succeeded", done=len(pipeline.STAGES))
             outcome[:] = ["succeeded", None]
@@ -294,6 +296,12 @@ class SpeakerService:
             # wakes it inside the first call, so this is a wait with a reason, not a failure.
             out["llm"] = {**info, "waking": bool(state == "running" and info.get("loaded_at_start") is False
                                                  and client is not None and not client.answered)}
+        live = r.get("call") if r else None
+        if live is not None and state == "running":
+            if live.any_degraded():
+                out["degraded"] = live.degraded()
+        elif isinstance(run["summary"], dict) and run["summary"].get("degraded"):
+            out["degraded"] = run["summary"]["degraded"]
         if state == "running":
             # The other machine cannot answer now (a game is on, its slot is full): the run waits and asks again by itself.
             out["waiting"] = r["call"].waiting() if r and r.get("call") else None

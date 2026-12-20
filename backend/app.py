@@ -19,7 +19,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.2.7"
+VERSION = "0.2.8"
 GRACE_SEC = 0.8     # a start request may wait this long for a quick finish; the work never depends on the request
 
 
@@ -79,7 +79,8 @@ def create_app(settings: Settings, store: Store | None = None,
             alias = choice["selected"] if picked or choice["source"] != "host" else ""
             loaded = picked["loaded"] if picked else (any(m["loaded"] for m in choice["models"]) if choice["source"] == "host" else None)
             host = HostAI(settings.host_url, job.authorization, transport=ws._host_transport, model=alias or None,
-                          thinking_supported=picked["thinking"] if picked else True)
+                          thinking_supported=picked["thinking"] if picked else True,
+                          context_tokens=picked["context_tokens"] if picked else None)
             speakers.set_llm(work_id, {"alias": alias, "display_name": picked["display_name"] if picked else "",
                                        "removed": choice["removed"], "thinking": picked["thinking"] if picked else None,
                                        "loaded_at_start": loaded}, host)

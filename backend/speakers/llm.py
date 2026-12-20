@@ -12,14 +12,16 @@ import json
 import threading
 import time
 
-from .ai import AI, AIError, AIUnavailable
+from .ai import AI, AIContextExceeded, AIEmptyAnswer, AIError, AIUnavailable, NeedsSplit
 
 MAX_TOKENS = 8192
 THINK_TIMEOUT, PLAIN_TIMEOUT = 300, 120
 WAIT_LIMIT = 6 * 3600       # seconds one call may wait for a machine that cannot answer
 MIN_WAIT = 1.0              # never ask again sooner than this, whatever the Host advised
-EMPTY_THINK_RETRIES = 1     # a thinking call whose answer body is empty (it spent the whole budget thinking) is sent again this many times...
-EMPTY_THINK_MAX_TOKENS = MAX_TOKENS   # ...with this larger budget (the Host's own ceiling, 8192); no larger budget is possible -> not sent again
+# A thinking call whose answer body is empty (it spent the whole budget thinking) is sent ONCE again with thinking off
+# (2026-12-20 measured on the game PC: a larger budget of 8192 was also spent entirely on thinking, so it does not help).
+# Still empty -> the caller halves the chunk; nothing left to halve -> the line is "not judged" and the run goes on.
+# Thinking off may change accuracy (not measured): it is used only for the chunks that came back empty, and counted.
 MAX_ONE_WAIT = 300          # a single wait is at most this long, so the machine is asked again often enough
 
 
@@ -36,7 +38,10 @@ class Caller:
         self._waits: dict[int, dict] = {}     # thread id -> the wait in progress
         self.stage = ""
         self.new_calls = 0
-        self.empty_retries = 0   # thinking calls sent again because the body was empty
+        self.empty_retries = 0   # thinking calls sent again with thinking off because the body was empty (how many chunks)
+        self.split_calls = 0     # chunks divided in half (too long for the context, or still empty)
+        self.too_long = 0        # requests the model refused / would refuse for length
+        self.unjudged: list[dict] = []   # {stage, label, reason}: left "not judged" so that the run goes on
         self.cached_calls = 0
         self._lock = threading.Lock()
 
@@ -80,8 +85,36 @@ class Caller:
                     raise
                 self._wait(e, attempt, started)
 
+    def degraded(self) -> dict:
+        """What was done to keep the run going (for the record and the screen): counts only, never book text."""
+        with self._lock:
+            return {"no_think_resends": self.empty_retries, "split": self.split_calls, "too_long": self.too_long,
+                    "unjudged": len(self.unjudged), "unjudged_items": list(self.unjudged[:50])}
+
+    def any_degraded(self) -> bool:
+        return bool(self.empty_retries or self.split_calls or self.too_long or self.unjudged)
+
+    def note(self, field: str) -> None:
+        with self._lock:
+            setattr(self, field, getattr(self, field) + 1)
+
     def __call__(self, stage: str, system: str, user: str, *, max_tokens: int = 900, thinking: bool = False,
-                 label: str = "") -> str:
+                 label: str = "", splittable: bool = False) -> str:
+        """`splittable`: the caller can halve its chunk, so a request that cannot be answered as it is (too long for the
+        context, or empty) raises NeedsSplit for it to divide. Otherwise such a request is left "not judged": it returns
+        an empty answer (never sent again, never cached) and is counted, so one chunk never stops the whole run."""
+        try:
+            return self._call(stage, system, user, max_tokens=max_tokens, thinking=thinking, label=label)
+        except NeedsSplit as e:
+            if isinstance(e, AIContextExceeded):
+                self.note("too_long")
+            if splittable:
+                raise
+            with self._lock:
+                self.unjudged.append({"stage": stage, "label": label, "reason": e.code})
+            return ""
+
+    def _call(self, stage: str, system: str, user: str, *, max_tokens: int, thinking: bool, label: str) -> str:
         if self.stop.is_set():
             raise Stopped()
         max_tokens = min(max_tokens, MAX_TOKENS)
@@ -96,14 +129,12 @@ class Caller:
         try:
             res = self._send(messages, max_tokens, thinking, started)
             # Every thinking stage asks for a non-empty answer (`なし` when there is nothing), so an empty body means the
-            # model used up max_tokens thinking. Ask again, once, with the larger budget; still empty -> as it is.
-            for _ in range(EMPTY_THINK_RETRIES):
-                if not thinking or res.text.strip() or max_tokens >= EMPTY_THINK_MAX_TOKENS:
-                    break
-                max_tokens_retry = EMPTY_THINK_MAX_TOKENS
-                res = self._send(messages, max_tokens_retry, thinking, started)
-                with self._lock:
-                    self.empty_retries += 1
+            # model used up max_tokens thinking. Ask again, once, with thinking off; still empty -> NeedsSplit.
+            if thinking and not res.text.strip():
+                res = self._send(messages, max_tokens, False, started)
+                self.note("empty_retries")
+                if not res.text.strip():
+                    raise AIEmptyAnswer()
         finally:
             with self._lock:
                 self._waits.pop(threading.get_ident(), None)

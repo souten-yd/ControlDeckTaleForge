@@ -111,3 +111,11 @@ TF0-0 初期設計PR。第一弾（M0）を文字の小説（TXT・EPUB・ルビ
 - 再開: `service.start` が、再開のときだけ `parallel` を受け取った値に変える（速さの調整で、答えには関わらない。それ以外の config は変えない）。モデルや機械を替えたあとの再開で並列を替えられる。
 - PASS: `tests/test_speaker_robust_answers.py`（3 つの症状の実例の形・再送の回数と条件・保存・古い空の引き直し）・`tests/test_speaker_pipeline.py`（再開の parallel）。効果の測定は PR 本文。
 - NOT TESTED: 実 Host での思考の再送（8192 に上げて本文が出るか）。
+
+## 長さ超過・混雑・Host の再起動で止まらない（ブランチ fix/context-length-and-restart・0.2.8・2026-12-20）
+- 背景: 本番（2026-12-20 20:20〜20:51）で、話者判定の 1 つの要求がゲーム PC の Radiance に 400 で毎分断られ（32 回）、ControlDeck が 502 にまとめたため理由が見えず、同じ要求を再送し続けた。20:46 の Host の再起動では Job の資格の更新が `DelegationUnavailable` で例外になり、run が `internal_error` で失敗した。思考ありの塊は、上限を 8192 に上げても全部思考で空だった（実測）。
+- 実装: `speakers/ai.py`: 400 `context_length_exceeded`（ControlDeck v0.4xx 以降は `detail.code`・`n_prompt_tokens`・`n_ctx` つき）は `AIContextExceeded`（待たない・再送しない）。送る前に、入力の推定（1 字 = 1 トークン＋余裕）＋ max_tokens がモデルの文脈（Host の ai/models の `context_tokens`）を超えるなら送らない。429 は Retry-After（無ければ 5 秒）で待つ `AIUnavailable`。Job の資格を更新できない（Host の再起動）は待って再送（Host が拒否した 4xx だけ即失敗）。`speakers/llm.py`: 思考ありで空なら、上限を上げず `thinking=false` で 1 回だけ再送（空で返った塊だけ）。それでも空・長さ超過は `NeedsSplit`。`speakers/doc.py` の `with_halving`: 塊を半分に分けて（最大 3 段）再試行 → 切れない所は読むだけの文脈を外して 1 回 → それでも駄目なら「判定できなかった」（台詞は UNKNOWN のまま・run は続く）。塊の段（K1・K3 の変装・QL2/C5）で使う。ほかの呼び出しは、長さ超過・空なら即「判定できなかった」。件数（`no_think_resends`・`split`・`too_long`・`unjudged` と段の名前）を状態の `degraded` と run の summary に残し、画面の解析カードに出す（本文は出さない）。
+- 注意: 思考を切ることの精度への影響は測っていない。空で返った塊にだけ使い、件数を出す。
+- PASS: `tests/test_context_and_restart.py`（400 の code・429・資格・送る前の推定・半分に分ける・分けきれない・思考を切って再送）・`tests/test_speaker_robust_answers.py`（更新）。
+- NOT TESTED: 実 Host・実モデル（本番の要求は本の中身なので再現していない）。実ブラウザの表示（`ui-build` は通した）。
+- 追記（入力が膨らむ原因・2026-12-20・本番の保存の読み取り）: 入力が 7,641 → 19,726 → 43,037 トークンへ増えたのは、再送が前の思考・失敗した出力を付け足したからではない（`Caller` の再送は同じ `messages` を送る。試験で確認）。別々の要求だった。(1) 名寄せ K3_merge（本全体の人物一覧 26,319 字を 1 回・思考ありの上限 8192 を思考で使い切って空）が空のまま保存され、人物が統合されなかった。(2) そのため C5 の各要求に付く人物一覧が約 2 万字になり、C5_r0 の入力は 29,000〜31,700 字・C5_wide0 は約 28,500 字（1 字あたり 1 トークン前後）まで膨らんだ。(3) 失敗した要求は保存されないので特定できないが、新人物の判定（C5_new）は候補を全部 1 回の要求に入れていた（候補数に比例して増える）。これが最有力。0.2.8 は C5_new を 20 件ずつに分け、収まらなければ半分にする。人物一覧が大きいこと自体（K3_merge が空のまま）は未解決: 0.2.8 は空なら思考を切って 1 回再送するが、それでも空なら名寄せをしないまま進む（人物が多いほど後の段が重い）。

@@ -26,13 +26,16 @@ def parse_lines(txt: str) -> dict:
 
 
 def ql2(call, chunks: list, cast: list | None, par: int, *, system: str, stage: str) -> dict:
-    def one(ch):
+    def run(ch, splittable):
         n = len(ch["ids"])
         txt = call(stage, system, D.chunk_task(ch, cast) + f"\n\n上の対象の台詞 {n} 件について、1 行ずつ答えよ。",
-                   max_tokens=40 * n + 100, label=f"chunk {ch['n']}")
+                   max_tokens=40 * n + 100, label=f"chunk {ch['n']}", splittable=splittable)
         got = parse_lines(txt)
         return {q: {"speaker": got.get(q, ("UNKNOWN", 0.0))[0], "conf": got.get(q, ("UNKNOWN", 0.0))[1],
                     "reason": stage, "surface": got.get(q, ("UNKNOWN", 0.0))[0]} for q in ch["ids"]}
+
+    def one(ch):
+        return D.with_halving(call, ch, run, lambda parts: {q: r for p in parts for q, r in p.items()})
     out = {}
     with ThreadPoolExecutor(par) as ex:
         for r in ex.map(one, chunks):
@@ -48,6 +51,29 @@ def _wide_judge(call, doc, cast, qid, cur, stage):
     first = txt.strip().splitlines()[0] if txt.strip() else ""
     name, conf = C.split_name_conf(first)
     return qid, (name or "UNKNOWN"), (0.5 if conf is None else conf)
+
+
+NEW_BATCH = 20   # candidates per request (the people list is repeated in each)
+
+
+def _ask_batches(call, names: list, ask, depth: int = 0) -> list[str]:
+    """`ask(names, splittable)` answers for these candidates. Batches of NEW_BATCH; one that is too long / empty is halved
+    (down to one candidate); one that still cannot be answered is left "not judged" (the candidate stays as it was)."""
+    from .ai import NeedsSplit
+
+    out = []
+    for i in range(0, len(names), NEW_BATCH):
+        batch = names[i:i + NEW_BATCH]
+        try:
+            out.append(ask(batch, True))
+        except NeedsSplit:
+            if len(batch) < 2:
+                out.append(ask(batch, False))      # call() leaves it not judged and counts it
+                continue
+            call.note("split_calls")
+            mid = len(batch) // 2
+            out += _ask_batches(call, batch[:mid], ask, depth + 1) + _ask_batches(call, batch[mid:], ask, depth + 1)
+    return out
 
 
 def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rounds: int, stage: str = "C5") -> tuple[dict, list, list]:
@@ -88,13 +114,18 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
                 cands[r["speaker"][4:]].append(q)
         cast_changed = 0
         if cands:
-            parts = []
+            parts = {}
             for n, ids in cands.items():
                 body, _ = D.wide(doc, ids[0], {})
                 k = body.find("⟦TARGET⟧")
-                parts.append(f"### 候補: {n}（台詞 {len(ids)} 件）\n{body[max(0, k - 400):k + 300]}")
-            txt = call(f"{stage}_new", P.C5_NEW, f"## 現在の人物一覧\n{C.listing(cast)}\n\n" + "\n\n".join(parts) + "\n\n各候補を判定せよ。",
-                       max_tokens=60 * len(cands) + 100, label=f"round {rd}")
+                parts[n] = f"### 候補: {n}（台詞 {len(ids)} 件）\n{body[max(0, k - 400):k + 300]}"
+
+            def ask(names, splittable):
+                return call(f"{stage}_new", P.C5_NEW, f"## 現在の人物一覧\n{C.listing(cast)}\n\n" + "\n\n".join(parts[n] for n in names) + "\n\n各候補を判定せよ。",
+                            max_tokens=60 * len(names) + 100, label=f"round {rd}", splittable=splittable)
+            # All the candidates were one request: with many of them it grew past the model's context (2026-12-20, 43,037
+            # tokens against 32,768) and was sent again every minute. They go in batches; a batch that cannot be answered is halved.
+            txt = "\n".join(_ask_batches(call, list(parts), ask))
             for ln in txt.splitlines():
                 c = [C.clean_name(x) for x in ln.split("\t")]
                 if len(c) < 2 or c[0] not in cands:

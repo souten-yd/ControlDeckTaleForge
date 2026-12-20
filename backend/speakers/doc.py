@@ -201,3 +201,43 @@ def quote_at_or_after(doc: Doc, pos: int) -> Quote | None:
     """The first quote that opens at or after `pos` (text position)."""
     i = bisect.bisect_left([q.open for q in doc.quotes], pos)
     return doc.quotes[i] if i < len(doc.quotes) else None
+
+
+HALF_CTX = 500        # the read-only context of a second half is kept short so that a half is always smaller than the whole
+MIN_SPLIT = 600       # a chunk body shorter than this is not divided again
+MAX_SPLIT_DEPTH = 3   # one chunk is divided at most into 8
+
+
+def halve(ch: dict) -> list[dict]:
+    """A chunk divided in half at the line end (else the 「。」/「」」) nearest the middle. Each half keeps its own targets;
+    the second half's read-only context is the end of the first (the markers stay)."""
+    body = ch["body"]
+    mid = len(body) // 2
+    cut = body.rfind("\n", 0, mid + 1)
+    if cut < mid // 2:
+        cut = max(body.rfind("。", 0, mid + 1), body.rfind("」", 0, mid + 1))
+    cut = cut + 1 if cut >= mid // 2 else mid
+    parts = [(body[:cut], ch["ctx"]), (body[cut:], (ch["ctx"] + body[:cut])[-HALF_CTX:])]
+    out = []
+    for b, c in parts:
+        ids = MARK.findall(b)
+        if ids:
+            out.append({"n": ch["n"], "ids": ids, "body": b, "ctx": c})
+    return out
+
+
+def with_halving(call, ch: dict, run, combine, depth: int = 0):
+    """`run(chunk, splittable)` makes the model call(s) for one chunk (it passes `splittable` to `call`). When the chunk
+    cannot be answered as it is (too long / empty answer) it is divided in half and each half is done the same way
+    (`combine` joins the halves' results); at the end of the cut the chunk is done once more without its read-only context,
+    and if even that fails `call` leaves it "not judged" and the run goes on."""
+    from .ai import NeedsSplit
+
+    try:
+        return run(ch, True)
+    except NeedsSplit:
+        halves = halve(ch) if depth < MAX_SPLIT_DEPTH and len(ch["body"]) >= MIN_SPLIT else []
+        if len(halves) < 2:
+            return run({**ch, "ctx": ""}, False)
+        call.note("split_calls")
+        return combine([with_halving(call, h, run, combine, depth + 1) for h in halves])

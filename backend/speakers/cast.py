@@ -87,10 +87,16 @@ def parse_people(txt: str) -> list[dict]:
 
 
 def k1(call, doc: D.Doc, chunks: list, par: int) -> list[dict]:
-    def one(ch):
+    def run(ch, splittable):
         txt = call("K1", P.K1, D.chunk_task(ch, None) + "\n\n上の本文の人物（P 行）と変装（D 行）を出力せよ。",
-                   max_tokens=1500, label=f"chunk {ch['n']}")
+                   max_tokens=1500, label=f"chunk {ch['n']}", splittable=splittable)
         return {"n": ch["n"], "P": parse_people(txt), "ids": ch["ids"]}
+
+    def join(parts):
+        return {"n": parts[0]["n"], "P": [p for x in parts for p in x["P"]], "ids": [i for x in parts for i in x["ids"]]}
+
+    def one(ch):
+        return D.with_halving(call, ch, run, join)
     with ThreadPoolExecutor(par) as ex:
         return list(ex.map(one, chunks))
 
@@ -107,10 +113,13 @@ def parse_disguise(txt: str) -> list[dict]:
 
 def disguise_candidates(call, chunks: list, par: int) -> list[tuple[int, dict]]:
     """K3's per-chunk disguise look (thinking). The `D` lines of K1 are not used: this stage answers them."""
-    def one(ch):
+    def run(ch, splittable):
         txt = call("K3_disguise", P.K3_DISGUISE, D.chunk_task(ch, None) + "\n\n上の本文の変装・なりすましを出力せよ。",
-                   max_tokens=5000, thinking=True, label=f"chunk {ch['n']}")
+                   max_tokens=5000, thinking=True, label=f"chunk {ch['n']}", splittable=splittable)
         return [(ch["n"], d) for d in parse_disguise(txt)]
+
+    def one(ch):
+        return D.with_halving(call, ch, run, lambda parts: [x for p in parts for x in p])
     with ThreadPoolExecutor(par) as ex:
         return [x for r in ex.map(one, chunks) for x in r]
 

@@ -31,8 +31,10 @@ export interface AnalysisStatus {
    *  `removed` は、選んでいたのに ControlDeck から無くなっていて既定に戻したモデル。 */
   /** 別の機械が使えない（ゲーム中・枠が埋まっている）間、解析は自分で待って再試行する。`retry_in_sec` は次の再試行まで。 */
   waiting?: { retry_in_sec: number; reason: string; attempt: number; waited_sec: number; limit_sec: number } | null;
+  /** 解析を止めないためにしたこと（件数と段の名前だけ）。空なら出さない。 */
+  degraded?: { no_think_resends: number; split: number; too_long: number; unjudged: number; unjudged_items?: { stage: string; label: string; reason: string }[] } | null;
   llm?: { alias: string; display_name: string; removed: string | null; thinking: boolean | null; waking: boolean };
-  summary?: { lines?: number; attention?: number; attention_quotes?: number; calls?: number; sec?: number } | null;
+  summary?: { degraded?: AnalysisStatus["degraded"]; lines?: number; attention?: number; attention_quotes?: number; calls?: number; sec?: number } | null;
 }
 export interface StageEstimate { stage: Stage; calls: number; seconds: number | null; basis: string | null }
 export interface Estimate {
