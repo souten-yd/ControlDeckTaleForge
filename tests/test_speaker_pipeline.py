@@ -153,6 +153,19 @@ class Resume(Base):
         got = {q: (l["speaker"]["name"], l["persona"] and l["persona"]["name"]) for q, l in self.lines().items()}
         self.assertEqual(got, want_lines)
 
+    def test_a_resume_may_change_parallel_and_nothing_else_of_the_config(self):
+        """Purpose: how many calls run at once is a speed knob (the model or the machine may change between a stop and a resume);
+        the rest of the run's config, and the cached calls, stay."""
+        self.make(down_after=12)
+        self.script.down = True
+        self.wid = self.import_work()
+        st = self.analyse(parallel=2, tracking=False)
+        self.assertEqual((st["state"], st["config"]["parallel"], st["config"]["tracking"]), ("failed", 2, False))
+        self.script.down = False
+        st2 = self.analyse(parallel=8, tracking=True)
+        self.assertEqual(st2["run_id"], st["run_id"])
+        self.assertEqual((st2["config"]["parallel"], st2["config"]["tracking"]), (8, False))   # tracking is not changed by a resume
+
     def test_status_tells_progress_and_that_a_stop_was_asked(self):
         """Purpose: the screen shows the remaining time and 「止める依頼を受けた」 from the server, not its own sums."""
         self.assertEqual(self.c.get(self.base() + "/analysis").json()["state"], "none")

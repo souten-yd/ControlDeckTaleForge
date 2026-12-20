@@ -1,0 +1,132 @@
+"""Robust reading of what a model answers (2026-12-20, Radiance on the game PC; evaluation 2026-12-19 sections E-F).
+Purpose: three shapes seen in real answers must not turn a right answer into UNKNOWN or an empty cast change:
+(a) the answer copies a whole line of the cast listing ("壮一君（別名: …）\\t0.98") instead of the name;
+(b) a thinking call whose body is empty (it used up max_tokens thinking) is asked again once with the larger budget;
+(c) the confidence is separated by blanks ("NEW:橋のほとりの人 0.75") or `|` instead of a tab.
+Subject: backend/speakers/cast.py (clean_name, split_name_conf, resolve), attrib.py (parse_lines, _wide_judge), tracking.py,
+llm.py (Caller), service.py (a resume may change `parallel`).
+Basis: the answer shapes are the stored answers of the evaluation (~/ControlDeck-評価/話者判定/tf_cache_steamospc_radiance); the
+fixture names come from public-domain Aozora works. No model is called."""
+import threading
+import unittest
+
+from backend.speakers import attrib, cast as C, tracking
+from backend.speakers.ai import AIResult
+from backend.speakers.llm import EMPTY_THINK_MAX_TOKENS, Caller
+
+ECHO = "壮一君（別名: おとうさんのむすこ、ぼく、壮一、壮一君／壮一、長男）"
+CAST = [{"name": "壮一君", "aliases": ["ぼく", "壮一", "長男"], "note": "", "style": ""},
+        {"name": "二十面相", "aliases": ["賊"], "note": "", "style": ""},
+        {"name": "小林少年", "aliases": ["小林芳雄"], "note": "", "style": ""}]
+
+
+class Names(unittest.TestCase):
+    def test_a_copied_listing_line_is_cut_to_the_name_and_resolves(self):
+        self.assertEqual(C.clean_name(ECHO), "壮一君")
+        self.assertEqual(C.clean_name("- 二十面相（別名: 賊）怪人"), "二十面相")
+        self.assertEqual(C.clean_name("小林少年"), "小林少年")
+        self.assertEqual(C.clean_name("木下虎吉（コック）"), "木下虎吉（コック）")     # an ordinary bracket stays
+        self.assertEqual(C.resolve(CAST, ECHO), "壮一君")
+        self.assertEqual(C.resolve(CAST, "- 二十面相（別名: 賊）"), "二十面相")
+        self.assertIsNone(C.resolve(CAST, "知らない人（別名: 誰か）"))
+
+    def test_name_and_confidence_in_every_separator(self):
+        self.assertEqual(C.split_name_conf(f"{ECHO}\t0.98"), ("壮一君", 0.98))
+        self.assertEqual(C.split_name_conf("NEW:橋のほとりの人 0.75"), ("NEW:橋のほとりの人", 0.75))
+        self.assertEqual(C.split_name_conf("小林少年 | 0.9"), ("小林少年", 0.9))
+        self.assertEqual(C.split_name_conf("小林少年,1.7"), ("小林少年", 1.0))
+        self.assertEqual(C.split_name_conf("ジョバンニ"), ("ジョバンニ", None))
+        self.assertEqual(C.split_name_conf("二十面相 の手下 0.8"), ("二十面相 の手下", 0.8))
+        self.assertEqual(C.split_name_conf(""), ("", None))
+
+    def test_chunk_lines_with_blank_or_pipe_separators(self):
+        got = attrib.parse_lines("q0170 | 生徒の一人 | 0.95\nq0171 NEW:橋のほとりの人 0.75\nq0172\t" + ECHO + "\t0.98\nq0173\t小林少年")
+        self.assertEqual(got["q0170"], ("生徒の一人", 0.95))
+        self.assertEqual(got["q0171"], ("NEW:橋のほとりの人", 0.75))
+        self.assertEqual(got["q0172"], ("壮一君", 0.98))
+        self.assertEqual(got["q0173"], ("小林少年", 0.5))
+
+    def test_wide_judge_reads_a_copied_line_and_a_blank_separated_confidence(self):
+        for answer, want in ((f"{ECHO}\t0.98", ("q1", "壮一君", 0.98)), ("NEW:橋のほとりの人 0.75", ("q1", "NEW:橋のほとりの人", 0.75)),
+                             ("", ("q1", "UNKNOWN", 0.5)), ("小林少年", ("q1", "小林少年", 0.5))):
+            doc = type("D", (), {"by_qid": {}})()
+            import backend.speakers.doc as D
+            orig = D.wide
+            D.wide = lambda *a, **k: ("本文", "近く")
+            try:
+                self.assertEqual(attrib._wide_judge(lambda *a, **k: answer, doc, CAST, "q1", {}, "C5_wide0"), want)    # noqa: SLF001
+            finally:
+                D.wide = orig
+
+    def test_tracking_lines_with_a_copied_listing_line(self):
+        got = tracking._parse(f"参加者\t壮一君,二十面相\nq0001\t{ECHO}\nq0002 二十面相（別名: 賊）", CAST)    # noqa: SLF001
+        self.assertEqual(got, {"q0001": "壮一君", "q0002": "二十面相"})
+
+    def test_disguise_and_merge_names_are_cleaned(self):
+        self.assertEqual(C.parse_disguise(f"D\t{ECHO}\t二十面相\tq0001\t-")[0]["apparent"], "壮一君")
+
+
+class Scripted:
+    """An AI that answers from a list and records the budget of each call."""
+    def __init__(self, answers):
+        self.answers, self.calls = list(answers), []
+
+    def complete(self, messages, *, max_tokens, thinking=False, timeout_seconds=120):
+        self.calls.append((max_tokens, thinking))
+        return AIResult(text=self.answers.pop(0), provenance={"x": 1})
+
+
+class MemCalls:
+    def __init__(self):
+        self.rows = {}
+
+    def get_call(self, run, key):
+        return self.rows.get(key)
+
+    def put_call(self, owner, work, run, key, stage, label, response, *a):
+        self.rows[key] = response
+
+
+def caller(ai, repo=None):
+    return Caller(repo or MemCalls(), ai, "o", "w", "r", stop=threading.Event(), backoff=0)
+
+
+class EmptyThinking(unittest.TestCase):
+    def test_empty_thinking_body_is_asked_again_once_with_the_larger_budget(self):
+        ai = Scripted(["", "なし"])
+        c = caller(ai)
+        self.assertEqual(c("K3_disguise", "s", "u", max_tokens=5000, thinking=True), "なし")
+        self.assertEqual(ai.calls, [(5000, True), (EMPTY_THINK_MAX_TOKENS, True)])
+        self.assertEqual((c.new_calls, c.empty_retries), (1, 1))
+
+    def test_still_empty_is_kept_as_it_is_after_exactly_one_more_call(self):
+        ai = Scripted(["", "", "never"])
+        self.assertEqual(caller(ai)("T_track_think", "s", "u", max_tokens=7000, thinking=True), "")
+        self.assertEqual(len(ai.calls), 2)
+
+    def test_no_second_call_without_headroom_or_without_thinking_or_when_answered(self):
+        for kw, answers in (({"max_tokens": 12000, "thinking": True}, [""]), ({"max_tokens": 60, "thinking": False}, [""]),
+                            ({"max_tokens": 5000, "thinking": True}, ["なし"])):
+            ai = Scripted(answers)
+            caller(ai)("S", "s", "u", **kw)
+            self.assertEqual(len(ai.calls), 1, kw)
+
+    def test_the_answer_of_the_second_call_is_kept_for_a_resume_and_an_old_empty_one_is_asked_again(self):
+        repo = MemCalls()
+        ai = Scripted(["", "なし"])
+        caller(ai, repo)("K3_disguise", "s", "u", max_tokens=5000, thinking=True)
+        again = Scripted(["unused"])
+        self.assertEqual(caller(again, repo)("K3_disguise", "s", "u", max_tokens=5000, thinking=True), "なし")
+        self.assertEqual(again.calls, [])                     # cached: not asked again
+        repo2 = MemCalls()
+        for k in ("a",):
+            repo2.rows = {}
+        c = caller(Scripted(["x"]), repo2)
+        import hashlib, json
+        key = hashlib.sha256(json.dumps(["s", "u", 5000, True], ensure_ascii=False).encode()).hexdigest()
+        repo2.rows[key] = ""                                  # an empty thinking answer kept by an older run
+        self.assertEqual(c("K3_disguise", "s", "u", max_tokens=5000, thinking=True), "x")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -14,16 +14,14 @@ LOW_CONF = 0.7           # judged again below this (not the "needs attention" th
 
 
 def parse_lines(txt: str) -> dict:
+    """`q0001<sep>name<sep>0.9` per line (the separator may be a tab, `|`, `,`, `:` or only blanks). qid -> (name, conf)."""
     got = {}
     for ln in txt.splitlines():
-        m = re.match(r"\s*⟦?(q\d{4,})⟧?\s*[\t,|:：]\s*([^\t|]+?)\s*[\t,|]\s*([0-9.]+)\s*$", ln) or \
-            re.match(r"\s*⟦?(q\d{4,})⟧?\s*[\t,|:：]\s*(.+?)\s*()$", ln)
+        m = re.match(r"\s*⟦?(q\d{4,})⟧?\s*[\t,|:：\s]\s*(.+?)\s*$", ln)
         if m:
-            try:
-                c = float(m.group(3)) if m.group(3) else 0.5
-            except ValueError:
-                c = 0.5
-            got[m.group(1)] = (m.group(2).strip(), min(c, 1.0))
+            name, conf = C.split_name_conf(m.group(2))
+            if name:
+                got[m.group(1)] = (name, 0.5 if conf is None else conf)
     return got
 
 
@@ -48,13 +46,8 @@ def _wide_judge(call, doc, cast, qid, cur, stage):
                f"## 人物一覧\n{C.listing(cast)}\n\n## 近くの台詞の現在の割り当て\n{near}\n\n## 本文\n{body}\n\n対象の台詞 ⟦TARGET⟧ の話者を出力せよ。",
                max_tokens=60, label=qid)
     first = txt.strip().splitlines()[0] if txt.strip() else ""
-    m = re.match(r"\s*(.+?)\s*[\t|]\s*([0-9.]+)", first)
-    if m:
-        try:
-            return qid, m.group(1).strip(), min(float(m.group(2)), 1.0)
-        except ValueError:
-            pass
-    return qid, (first.strip() if first.strip() else "UNKNOWN"), 0.5
+    name, conf = C.split_name_conf(first)
+    return qid, (name or "UNKNOWN"), (0.5 if conf is None else conf)
 
 
 def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rounds: int, stage: str = "C5") -> tuple[dict, list, list]:
@@ -103,7 +96,7 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
             txt = call(f"{stage}_new", P.C5_NEW, f"## 現在の人物一覧\n{C.listing(cast)}\n\n" + "\n\n".join(parts) + "\n\n各候補を判定せよ。",
                        max_tokens=60 * len(cands) + 100, label=f"round {rd}")
             for ln in txt.splitlines():
-                c = [x.strip() for x in ln.split("\t")]
+                c = [C.clean_name(x) for x in ln.split("\t")]
                 if len(c) < 2 or c[0] not in cands:
                     continue
                 if c[1] == "ALIAS" and len(c) > 2:

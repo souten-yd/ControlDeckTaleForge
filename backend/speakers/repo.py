@@ -48,8 +48,9 @@ class Repo:
         return [self._run(r) for r in rows]
 
     def update_run(self, run_id, **values):
-        if "summary" in values:
-            values["summary"] = _j(values["summary"])
+        for k in ("summary", "config"):
+            if k in values:
+                values[k] = _j(values[k])
         with self.engine.begin() as c:
             c.execute(sa.update(t.runs).where(t.runs.c.owner == self.owner, t.runs.c.id == run_id)
                       .values(updated=time.time(), **values))

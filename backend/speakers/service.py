@@ -97,6 +97,13 @@ class SpeakerService:
                     return self.status(work_id)          # already analysed: only `fresh` runs it again
                 if job and job["state"] in ("interrupted", "failed"):
                     run = runs[0]
+                    if config and config.get("parallel") is not None:
+                        # How many calls run at once is a speed knob, not part of the answer: a resume may change it
+                        # (the model or the machine may have changed since the run began).
+                        par = pipeline.Config.from_dict({"parallel": config["parallel"]}).parallel
+                        if run["config"].get("parallel") != par:
+                            run = {**run, "config": {**run["config"], "parallel": par}}
+                            self.repo.update_run(run["id"], config=run["config"])
                     jobs.transition(self.store, self.owner, job["id"], "queued")
             if run is None:
                 cfg = pipeline.Config.from_dict(config)

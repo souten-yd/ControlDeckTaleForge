@@ -22,10 +22,37 @@ def listing(cast: list) -> str:
     return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])) or 'なし'}）{cast_note(c)}" for c in cast)
 
 
+# A model sometimes copies a whole line of the cast listing ("- 壮一君（別名: ぼく、壮一）note") instead of the name.
+_LISTING_ECHO = re.compile(r"\s*[（(]\s*別名\s*[:：].*$", re.S)
+_CONF = r"(?:0?\.\d+|[01](?:\.\d+)?)"
+_NAME_CONF = re.compile(rf"^(?P<name>.+?)[\s|,\t]+(?P<conf>{_CONF})\s*$")
+
+
+def clean_name(sp: str) -> str:
+    """The one place that turns an answered name into a name: no list bullet, and no copied "（別名: …）" tail."""
+    sp = (sp or "").strip()
+    sp = re.sub(r"^[-・*]\s+", "", sp)
+    return _LISTING_ECHO.sub("", sp).strip()
+
+
+def split_name_conf(text: str) -> tuple[str, float | None]:
+    """`name<sep>0.9` with a tab, `|`, `,` or only blanks as the separator -> (clean name, confidence).
+    No confidence in the text -> (clean name, None)."""
+    text = (text or "").strip()
+    m = _NAME_CONF.match(text)
+    if not m:
+        return clean_name(text), None
+    try:
+        return clean_name(m.group("name")), min(float(m.group("conf")), 1.0)
+    except ValueError:
+        return clean_name(text), None
+
+
 def resolve(cast: list, sp: str) -> str | None:
-    for c in cast:
-        if sp == c["name"] or sp in c.get("aliases", []):
-            return c["name"]
+    for probe in (sp, clean_name(sp)):
+        for c in cast:
+            if probe == c["name"] or probe in c.get("aliases", []):
+                return c["name"]
     return None
 
 
@@ -33,7 +60,7 @@ def resolve_loose(cast: list, n: str) -> str | None:
     """Exact name/alias, else a name/alias of two or more characters contained in (or containing) `n`.
     A bracketed part ("木下虎吉（コック）") is tried when the whole does not match."""
     def one(x):
-        x = re.split(r"[（(]", x)[0].strip()
+        x = re.split(r"[（(]", clean_name(x))[0].strip()
         r = resolve(cast, x)
         if r:
             return r
@@ -73,7 +100,7 @@ def parse_disguise(txt: str) -> list[dict]:
     for line in txt.splitlines():
         c = [x.strip() for x in line.split("\t")]
         if c[0] == "D" and len(c) >= 3:
-            out.append({"apparent": c[1], "true": c[2], "start": c[3] if len(c) > 3 else "-",
+            out.append({"apparent": clean_name(c[1]), "true": clean_name(c[2]), "start": c[3] if len(c) > 3 else "-",
                         "reveal": c[4] if len(c) > 4 else "-"})
     return out
 
@@ -97,7 +124,7 @@ def consolidate_disguise(call, cands: list) -> list[dict]:
         for line in txt.splitlines():
             c = [x.strip() for x in line.split("\t")]
             if len(c) >= 4 and c[0] != "なし":
-                out.append({"apparent": c[0], "true": c[1], "start": c[2], "reveal": c[3]})
+                out.append({"apparent": clean_name(c[0]), "true": clean_name(c[1]), "start": c[2], "reveal": c[3]})
     return out
 
 
@@ -150,7 +177,7 @@ def merge(call, rows: list, seeds: list | None = None, rounds: int = 3) -> list[
                 if find(j) != find(idx[0]):
                     merged += 1
                 parent[find(j)] = find(idx[0])
-            rep[find(idx[0])] = c[0].strip()
+            rep[find(idx[0])] = clean_name(c[0])
         groups = collections.defaultdict(list)
         for i in range(len(ents)):
             groups[find(i)].append(i)

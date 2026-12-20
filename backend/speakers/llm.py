@@ -18,6 +18,8 @@ MAX_TOKENS = 8192
 THINK_TIMEOUT, PLAIN_TIMEOUT = 300, 120
 WAIT_LIMIT = 6 * 3600       # seconds one call may wait for a machine that cannot answer
 MIN_WAIT = 1.0              # never ask again sooner than this, whatever the Host advised
+EMPTY_THINK_RETRIES = 1     # a thinking call whose answer body is empty (it spent the whole budget thinking) is sent again this many times...
+EMPTY_THINK_MAX_TOKENS = MAX_TOKENS   # ...with this larger budget (the Host's own ceiling, 8192); no larger budget is possible -> not sent again
 MAX_ONE_WAIT = 300          # a single wait is at most this long, so the machine is asked again often enough
 
 
@@ -34,6 +36,7 @@ class Caller:
         self._waits: dict[int, dict] = {}     # thread id -> the wait in progress
         self.stage = ""
         self.new_calls = 0
+        self.empty_retries = 0   # thinking calls sent again because the body was empty
         self.cached_calls = 0
         self._lock = threading.Lock()
 
@@ -62,6 +65,21 @@ class Caller:
         if self.stop.wait(delay):
             raise Stopped()
 
+    def _send(self, messages, max_tokens: int, thinking: bool, started: float):
+        """One call to the model; waits and asks again when the machine cannot answer (see the module doc)."""
+        attempt = 0
+        while True:
+            try:
+                return self.ai.complete(messages, max_tokens=max_tokens, thinking=thinking,
+                                        timeout_seconds=THINK_TIMEOUT if thinking else PLAIN_TIMEOUT)
+            except AIError as e:
+                attempt += 1
+                if self.stop.is_set():
+                    raise Stopped() from e
+                if not e.retryable or (isinstance(e, AIUnavailable) and not e.transient):
+                    raise
+                self._wait(e, attempt, started)
+
     def __call__(self, stage: str, system: str, user: str, *, max_tokens: int = 900, thinking: bool = False,
                  label: str = "") -> str:
         if self.stop.is_set():
@@ -69,25 +87,23 @@ class Caller:
         max_tokens = min(max_tokens, MAX_TOKENS)
         key = hashlib.sha256(json.dumps([system, user, max_tokens, thinking], ensure_ascii=False).encode()).hexdigest()
         hit = self.repo.get_call(self.run_id, key)
-        if hit is not None:
+        if hit is not None and not (thinking and not hit.strip()):   # an empty thinking answer kept by an older run is asked again
             with self._lock:
                 self.cached_calls += 1
             return hit
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-        t0, started, attempt = time.time(), time.monotonic(), 0
+        t0, started = time.time(), time.monotonic()
         try:
-            while True:
-                try:
-                    res = self.ai.complete(messages, max_tokens=max_tokens, thinking=thinking,
-                                           timeout_seconds=THINK_TIMEOUT if thinking else PLAIN_TIMEOUT)
+            res = self._send(messages, max_tokens, thinking, started)
+            # Every thinking stage asks for a non-empty answer (`なし` when there is nothing), so an empty body means the
+            # model used up max_tokens thinking. Ask again, once, with the larger budget; still empty -> as it is.
+            for _ in range(EMPTY_THINK_RETRIES):
+                if not thinking or res.text.strip() or max_tokens >= EMPTY_THINK_MAX_TOKENS:
                     break
-                except AIError as e:
-                    attempt += 1
-                    if self.stop.is_set():
-                        raise Stopped() from e
-                    if not e.retryable or (isinstance(e, AIUnavailable) and not e.transient):
-                        raise
-                    self._wait(e, attempt, started)
+                max_tokens_retry = EMPTY_THINK_MAX_TOKENS
+                res = self._send(messages, max_tokens_retry, thinking, started)
+                with self._lock:
+                    self.empty_retries += 1
         finally:
             with self._lock:
                 self._waits.pop(threading.get_ident(), None)
