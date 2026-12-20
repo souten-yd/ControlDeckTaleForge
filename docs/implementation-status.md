@@ -104,3 +104,10 @@ TF0-0 初期設計PR。第一弾（M0）を文字の小説（TXT・EPUB・ルビ
 - 並列: Host の `GET …/ai/models` には枠（slots）も「別の機械だけ」の印も無い（v0.425 の `addon_selectable_models` の項目は alias・display_name・runtime・loaded・thinking・vision・context_tokens だけ）。よって利用者が変えない限り `parallel` = 1。根拠: ControlDeck の実測（各ランタイムの同時実行数）で Strata は同時に呼んでも合計が伸びず、ゲーム PC の Strata は並列 1 で登録されている。2 以上は設定の「同時に呼ぶ数」で選べる。Host が枠を返すようになったら、それに合わせる（未対応）。
 - PASS: `tests/test_node_wait.py` 15 件（Retry-After の 502/503/504 と日付形式・接続切れ・待って同じ塊をやり直す・助言の秒数を守る・待ちの表示・上限で元のエラー・止めたらすぐ止まる・4xx は待たない・設定なしは即失敗・切れた塊だけやり直す・run が待ちを越えて自動で終わる／止めると中断で再開可／上限超えは failed で再開可・並列の既定 1）。
 - NOT TESTED: 実 ControlDeck とゲーム PC（実際の 503・node_aborted の形は推測。どの状態コードでも接続切れでも同じ扱い）・数十分〜6 時間の実待ち・実ブラウザの待ち表示（文言と状態の読みだけ。`ui-build --check` は通した）・Host の枠の情報（未提供）。
+
+## 答えの受け取りを頑健に（ブランチ fix/speaker-robust-answers・0.2.7・2026-12-20）
+- 背景: ゲーム PC の Radiance 版（qwen4-radiance-iq6r）の実測（~/ControlDeck-評価/2026-12-19-TaleForge製品版の話者判定の実測.md 節 E・F）で、受け取りの弱さが 3 つ見えた。(a) 広い判定が人物一覧の行をそのまま写した答え（「壮一君（別名: …）\t0.98」）を 35 件返し、一覧に引けず UNKNOWN になった（Strata も同じ入力で同じ形を返しうる）。(b) 思考ありの段で上限まで考えて本文が空の呼び出しが 7 件。(c) 区切りが空白（「NEW:橋のほとりの人 0.75」）で名前と確信度が読めなかった。例は見えた症状で、直しは受け取りの一般の形。
+- 実装: `speakers/cast.py` に `clean_name`（箇条書きの印と「（別名: …）」以降を落とす）・`split_name_conf`（タブ・`|`・`,`・空白のどれでも名前と確信度に分ける）を置き、`resolve`・`resolve_loose` が使う。受け取りは全部これを通る: `attrib.parse_lines`・`_wide_judge`・新人物の判定（C5_new）・`tracking._parse`・T_rejudge・K3 の名寄せの代表名・変装の記録（K3_disguise・その整理）。`speakers/llm.py`: 思考ありで本文が空なら、Host の上限（8192）まで max_tokens を上げて 1 回だけ再送（`EMPTY_THINK_RETRIES`・`EMPTY_THINK_MAX_TOKENS`）。それでも空ならそのまま。すでに 8192 の呼び出し（K3_merge は 12000 を求めるが Host の上限で 8192）は上げる余地が無いので再送しない。再送の答えは元の鍵で保存する（再開で再送しない）。古い run が残した「思考ありで空」の保存は引き直す。思考ありの 3 段（K3_disguise・K3_merge・T_track_think）は、どれも「なし」などの空でない出力を求めるので、空＝上限切れと読める。
+- 再開: `service.start` が、再開のときだけ `parallel` を受け取った値に変える（速さの調整で、答えには関わらない。それ以外の config は変えない）。モデルや機械を替えたあとの再開で並列を替えられる。
+- PASS: `tests/test_speaker_robust_answers.py`（3 つの症状の実例の形・再送の回数と条件・保存・古い空の引き直し）・`tests/test_speaker_pipeline.py`（再開の parallel）。効果の測定は PR 本文。
+- NOT TESTED: 実 Host での思考の再送（8192 に上げて本文が出るか）。

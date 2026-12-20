@@ -19,8 +19,9 @@ def _parse(txt, cast):
     for ln in txt.splitlines():
         m = re.match(r"\s*⟦?(q\d{4,})⟧?\s*[\t,|:： ]\s*(.+?)\s*$", ln)
         if m:
-            sp = re.split(r"[（(]", m.group(2))[0].strip()
-            got[m.group(1)] = C.resolve(cast, sp) or m.group(2)
+            name = C.clean_name(m.group(2))
+            sp = re.split(r"[（(]", name)[0].strip()
+            got[m.group(1)] = C.resolve(cast, sp) or name
     return got
 
 
@@ -73,8 +74,8 @@ def run(call, doc: D.Doc, cast: list, rows: dict, protected: set, par: int) -> t
         body, near = D.wide(doc, q, base)
         txt = call("T_rejudge", P.T_REJUDGE, f"## 人物一覧\n{lst}\n\n## 近くの台詞の現在の割り当て\n{near}\n\n## 本文\n{body}\n\n対象の台詞 ⟦TARGET⟧ の話者を出力せよ。",
                    max_tokens=60, label=q)
-        m = re.match(r"\s*(.+?)\s*[\t|]\s*([0-9.]+)", txt.strip().splitlines()[0] if txt.strip() else "")
-        return q, (C.resolve(cast, re.split(r"[（(]", m.group(1))[0].strip()) or m.group(1)) if m else None
+        name, _ = C.split_name_conf(txt.strip().splitlines()[0] if txt.strip() else "")
+        return q, ((C.resolve(cast, re.split(r"[（(]", name)[0].strip()) or name) or None)
     with ThreadPoolExecutor(par) as ex:
         outs = dict(ex.map(redo, todo))
     changes = {}
