@@ -89,6 +89,12 @@ function LlmLine() {
   );
 }
 
+function Degraded({ status }: { status: AnalysisStatus }) {
+  const d = status.degraded ?? status.summary?.degraded;
+  if (!d || !(d.split || d.no_think_resends || d.unjudged || d.too_long)) return null;
+  return <Notice tone={d.unjudged ? "warn" : "info"}><span data-tf-cast-degraded>{t("cast.degraded", { split: count(d.split), nothink: count(d.no_think_resends), unjudged: count(d.unjudged) })}</span></Notice>;
+}
+
 function Running({ status }: { status: AnalysisStatus }) {
   const asked = cast.use((state) => state.stopAsked);
   const stopping = asked || Boolean(status.stop_requested);
@@ -104,6 +110,7 @@ function Running({ status }: { status: AnalysisStatus }) {
       {status.llm?.waking && <Notice tone="info"><span data-tf-cast-waking>{t("cast.llm.waking", { name: status.llm.display_name || t("cast.llm.default") })}</span></Notice>}
       {status.waiting && <Notice tone="info"><span data-tf-cast-node-wait>{t("cast.node.waiting", { n: status.waiting.retry_in_sec })}</span></Notice>}
       {status.llm?.removed && <Notice tone="warn">{t("cast.llm.removed", { name: status.llm.removed })}</Notice>}
+      <Degraded status={status} />
       <Stages status={status} />
       <p className="fk-hint" role="status" data-tf-cast-progress>
         {t("cast.run.calls", { n: count(status.calls ?? 0) })}{t("list.dot")}
@@ -134,6 +141,7 @@ function Summary({ status }: { status: AnalysisStatus }) {
         </p>
         <MenuButton label={t("fk.more")} items={items} />
       </Row>
+      <Degraded status={status} />
       {status.stale && <Notice tone="warn" actions={<Button size="sm" onClick={() => void startAnalysis({ fresh: true })}>{t("cast.start.again")}</Button>}>{t("cast.stale")}</Notice>}
       {attention > 0 ? (
         <>

@@ -15,6 +15,8 @@ from typing import Callable, Protocol
 
 import httpx
 
+from ..delegation import DelegationError
+
 CALLER = "tale-forge"
 MAX_TOKENS = 8192
 MAX_TIMEOUT = 300
@@ -25,6 +27,53 @@ class AIError(Exception):
     def __init__(self, message, *, code="ai_error", retryable=False):
         super().__init__(message)
         self.code, self.retryable = code, retryable
+
+
+class NeedsSplit(AIError):
+    """This one request cannot be answered as it is: sending the same thing again cannot help. The caller may divide the
+    chunk (half each) or shrink its context; when nothing is left to cut the line is left as "not judged"."""
+
+    def __init__(self, message, *, code, n_prompt_tokens: int | None = None, n_ctx: int | None = None):
+        super().__init__(message, code=code, retryable=False)
+        self.n_prompt_tokens, self.n_ctx = n_prompt_tokens, n_ctx
+
+
+class AIContextExceeded(NeedsSplit):
+    """The input does not fit the model's context (the Host answers 400 `context_length_exceeded`, or the estimate says so
+    before sending)."""
+
+    def __init__(self, message="the input exceeds the model context", *, n_prompt_tokens=None, n_ctx=None, before_send=False):
+        super().__init__(message, code="context_length_exceeded", n_prompt_tokens=n_prompt_tokens, n_ctx=n_ctx)
+        self.before_send = before_send
+
+
+class AIEmptyAnswer(NeedsSplit):
+    """A thinking call came back empty even without thinking: nothing more can be asked of this chunk as it is."""
+
+    def __init__(self, message="the model answered nothing"):
+        super().__init__(message, code="empty_answer")
+
+
+# Japanese is about 0.7-1 token per character in the models measured; 1.0 is the safe side for "will not fit" (the Host's
+# own answer decides when it is close: this only avoids sending what surely cannot fit).
+TOKENS_PER_CHAR = 1.0
+
+
+def estimate_tokens(messages: list) -> int:
+    return int(sum(len(str(m.get("content") or "")) for m in messages if isinstance(m, dict)) * TOKENS_PER_CHAR) + 16 * len(messages)
+
+
+def _detail(r: httpx.Response) -> dict:
+    """The structured reason of an answer (`detail` as ControlDeck sends it: code, message, n_prompt_tokens, n_ctx), or {}."""
+    try:
+        d = r.json().get("detail")
+    except (ValueError, AttributeError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _is_context_error(d: dict) -> bool:
+    return d.get("code") == "context_length_exceeded" or "exceed_context" in str(d.get("type") or "")
 
 
 class AIUnavailable(AIError):
@@ -68,12 +117,13 @@ class HostAI:
 
     def __init__(self, base_url: str | None = None, credentials: Callable[[], str] | None = None, *,
                  caller: str = CALLER, transport: httpx.BaseTransport | None = None,
-                 model: str | None = None, thinking_supported: bool = True):
+                 model: str | None = None, thinking_supported: bool = True, context_tokens: int | None = None):
         self.base_url = (base_url or "").rstrip("/")
         self.credentials = credentials
         self.caller = caller
         self.model = model or None                  # None: the Host's default choice
         self.thinking_supported = thinking_supported  # False: the chosen model cannot think, so it is never asked to
+        self.context_tokens = context_tokens        # the chosen model's context (the Host's model list); None: unknown
         self.answered = False                       # until the first answer the model may still be waking
         self._client = httpx.Client(timeout=MAX_TIMEOUT + 15, follow_redirects=False, transport=transport)
 
@@ -87,14 +137,30 @@ class HostAI:
                 "thinking": bool(thinking) and self.thinking_supported, "local_only": True, "require_provenance": True}
         if self.model:
             body["model"] = self.model
+        if self.context_tokens and estimate_tokens(messages) + body["max_tokens"] > self.context_tokens:
+            # surely too long: do not send (the Host would answer 400 context_length_exceeded)
+            raise AIContextExceeded(n_prompt_tokens=estimate_tokens(messages), n_ctx=self.context_tokens, before_send=True)
         try:
+            auth = self.credentials()
             r = self._client.post(f"{self.base_url}/api/v1/addon-runtime/{self.caller}/ai/complete", json=body,
-                                  headers={"Authorization": self.credentials(), "X-Control-Deck-Addon-ID": self.caller})
+                                  headers={"Authorization": auth, "X-Control-Deck-Addon-ID": self.caller})
+        except DelegationError as e:
+            # The Host Job's credential could not be rolled (the Host is restarting / unreachable): wait and ask again.
+            # Only a refusal by the Host (4xx) is final.
+            transient = e.status is None or e.status >= 500
+            raise AIUnavailable(f"Host credential unavailable: {e.code}", code=e.code or "host_unreachable", transient=transient) from e
         except httpx.HTTPError as e:
             raise AIUnavailable(f"Host unreachable: {type(e).__name__}", code="host_unreachable") from e
+        if r.status_code == 429:
+            # busy ("many requests"): wait as advised (5 s when it did not say) and ask again
+            raise AIUnavailable("the Host model is busy", code="http_429", retry_after=retry_after_seconds(r.headers.get("retry-after")) or 5.0)
         if r.status_code in (502, 503, 504):
             raise AIUnavailable("the Host model is not available now", code=f"http_{r.status_code}",
                                 retry_after=retry_after_seconds(r.headers.get("retry-after")))
+        if r.status_code == 400:
+            d = _detail(r)
+            if _is_context_error(d):
+                raise AIContextExceeded(n_prompt_tokens=d.get("n_prompt_tokens"), n_ctx=d.get("n_ctx"))
         if self.model and r.status_code in (400, 403):
             # not (or no longer) a local LLM registered in ControlDeck; nothing else of this request can be wrong
             raise AIError("the chosen model was refused by the Host", code="model_rejected")

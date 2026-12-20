@@ -12,7 +12,7 @@ import unittest
 
 from backend.speakers import attrib, cast as C, tracking
 from backend.speakers.ai import AIResult
-from backend.speakers.llm import EMPTY_THINK_MAX_TOKENS, Caller
+from backend.speakers.llm import Caller
 
 ECHO = "壮一君（別名: おとうさんのむすこ、ぼく、壮一、壮一君／壮一、長男）"
 CAST = [{"name": "壮一君", "aliases": ["ぼく", "壮一", "長男"], "note": "", "style": ""},
@@ -92,20 +92,20 @@ def caller(ai, repo=None):
 
 
 class EmptyThinking(unittest.TestCase):
-    def test_empty_thinking_body_is_asked_again_once_with_the_larger_budget(self):
+    def test_empty_thinking_body_is_asked_again_once_with_thinking_off(self):
         ai = Scripted(["", "なし"])
         c = caller(ai)
         self.assertEqual(c("K3_disguise", "s", "u", max_tokens=5000, thinking=True), "なし")
-        self.assertEqual(ai.calls, [(5000, True), (EMPTY_THINK_MAX_TOKENS, True)])
+        self.assertEqual(ai.calls, [(5000, True), (5000, False)])   # 2026-12-20: a larger budget was also all thinking
         self.assertEqual((c.new_calls, c.empty_retries), (1, 1))
 
-    def test_still_empty_is_kept_as_it_is_after_exactly_one_more_call(self):
+    def test_still_empty_is_left_not_judged_after_exactly_one_more_call(self):
         ai = Scripted(["", "", "never"])
         self.assertEqual(caller(ai)("T_track_think", "s", "u", max_tokens=7000, thinking=True), "")
         self.assertEqual(len(ai.calls), 2)
 
-    def test_no_second_call_without_headroom_or_without_thinking_or_when_answered(self):
-        for kw, answers in (({"max_tokens": 12000, "thinking": True}, [""]), ({"max_tokens": 60, "thinking": False}, [""]),
+    def test_no_second_call_without_thinking_or_when_answered(self):
+        for kw, answers in (({"max_tokens": 60, "thinking": False}, [""]),
                             ({"max_tokens": 5000, "thinking": True}, ["なし"])):
             ai = Scripted(answers)
             caller(ai)("S", "s", "u", **kw)
