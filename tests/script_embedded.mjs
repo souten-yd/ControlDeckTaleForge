@@ -55,7 +55,11 @@ export async function embedded(browser, port) {
       await f.locator('[data-tf-play="1"]').click();
       const audio = f.locator("[data-tf-audio]");
       await f.locator('[data-tf-line="4"]').click();
-      await audio.evaluate(a => a.pause());
+      await audio.evaluate(async a => {
+        a.pause();
+        if (!a.readyState) await new Promise(resolve => a.addEventListener("loadedmetadata", resolve, {once:true}));
+        if (a.seeking) await new Promise(resolve => a.addEventListener("seeked", resolve, {once:true}));
+      });
       assert.ok(await audio.evaluate(a => a.currentTime > 0 && Number.isFinite(a.duration)));
       await f.locator("[data-tf-full]").click();
       const reader = f.locator('[data-tf-script][data-full=true]');

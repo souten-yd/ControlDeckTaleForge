@@ -129,7 +129,7 @@ def create_app(settings: Settings, store: Store | None = None,
             return exc.code
         return None
 
-    cv = CvService(settings, store, delegation, speakers, rate_fn=ws._rate, cast_narrator=cast_narrator)
+    cv = CvService(settings, store, delegation, speakers, rate_fn=ws._rate, effective_cast=ws.effective_cast, cast_narrator=cast_narrator)
     app.state.cv = cv
     ws.speaker_names_fn = speakers.chapter_names
     ws.voice_map_fn, ws.cv_voices_fn = cv.voice_map, cv.shelves

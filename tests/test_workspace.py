@@ -4,6 +4,8 @@ Purpose: the two-step path to sound works end to end over HTTP with the fake Son
 nothing in it is a gate (marks never block narration). Basis: docs/04-workspace-ux.md, AGENTS "UI".
 Fixture text is self-written (Aozora notation); no real work is used.
 """
+import json
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -123,6 +125,38 @@ class Api(unittest.TestCase):
         self.assertEqual(m4b.content[4:8], b"ftyp")
         self.assertIn("attachment", m4b.headers["content-disposition"])
         self.assertTrue(all(c["local_only"] for c in self.fake.calls))
+
+    def test_export_protects_its_inputs_until_finished(self):
+        from unittest.mock import patch
+        wid = self.put().json()["id"]
+        self.run_to_end(wid)
+        path = f"/api/works/{wid}"
+        gate = threading.Event()
+        with patch("backend.generate.export_m4b", side_effect=lambda *args: gate.wait(10)):
+            self.ws.start_m4b(wid)
+            try:
+                self.assertEqual(self.c.put(path + "/chapters/1", json={"title": "変更"}).status_code, 409)
+                self.assertEqual(self.c.post(path + "/generate", json={"scope": "all"}).status_code, 409)
+                self.assertEqual(self.c.delete(path).status_code, 409)
+            finally:
+                gate.set()
+                self.ws.wait_m4b(wid)
+        self.assertEqual(self.c.delete(path).status_code, 200)
+
+    def test_renamed_chapter_repackages_metadata_without_resynthesis(self):
+        wid = self.put().json()["id"]
+        self.run_to_end(wid, "all")
+        path = f"/api/works/{wid}"
+        sent = len(self.fake.calls)
+        self.ws.start_m4b(wid)
+        self.ws.wait_m4b(wid)
+        self.assertEqual(self.c.put(path + "/chapters/1", json={"title": "新しい章題"}).status_code, 200)
+        self.assertEqual(self.c.get(path + "/m4b").json()["detail"]["code"], "m4b_not_ready")
+        self.ws.start_m4b(wid)
+        self.ws.wait_m4b(wid)
+        data = subprocess.check_output(["ffprobe", "-v", "error", "-show_chapters", "-of", "json", self.ws.m4b(wid)[0]])
+        self.assertEqual(json.loads(data)["chapters"][1]["tags"]["title"], "新しい章題")
+        self.assertEqual(len(self.fake.calls), sent)
 
     def test_stop_keeps_finished_batches_and_continue_skips_them(self):
         gate = Gate()

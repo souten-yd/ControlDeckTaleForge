@@ -41,6 +41,7 @@ try {
   await closePanel();
   const atChapterEnd = page.waitForResponse(r => r.url().endsWith("/listening") &&
     r.request().postDataJSON()?.position?.chapter === 2 && r.request().postDataJSON()?.position?.seconds === 0);
+  await page.waitForFunction(() => Number.isFinite(document.querySelector("[data-tf-audio]")?.duration));
   await audio.evaluate(a => { a.currentTime = a.duration - .15; return a.play(); });
   await page.waitForFunction(() => document.querySelector("[data-tf-audio]")?.ended);
   assert.equal((await atChapterEnd).status(), 200);
@@ -78,6 +79,7 @@ try {
   await page.locator("[data-tf-record]").click();
   await line.filter({ hasText: "個別収録" }).waitFor();
   assert.match(await line.innerText(), /澪[\s\S]*千景/);
+  await page.waitForFunction(() => Number.isFinite(document.querySelector("[data-tf-audio]")?.duration));
   await audio.evaluate(a => { a.currentTime = a.duration - 0.18; return a.play(); });
   const finished = page.waitForResponse(r => r.url().endsWith("/listening") &&
     r.request().postDataJSON()?.position?.book_end === true);

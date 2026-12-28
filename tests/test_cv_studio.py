@@ -446,6 +446,33 @@ class Casting(Base):
     def cast(self, wid):
         return {r["name"]: r for r in self.ok(self.c.get(f"/api/works/{wid}/speakers/cast-voices"))["characters"]}
 
+    def test_ambiguous_series_title_is_local_even_as_a_primary_name(self):
+        for cid in (self.shiori, self.father):
+            self.sv.update_character(self.w1, cid, aliases=["先生"])
+        self.ok(self.c.post(f"/api/works/{self.w1}/speakers/ledger/sync"))
+
+        def volume(name):
+            wid = self.book(BOOK2.replace("二巻", name))
+            self.ok(self.c.put(f"/api/works/{wid}/series", json={"series_id": self.sid}))
+            return wid, self.person(wid, "先生", [0])
+
+        a, x = volume("二巻")
+        self.assertTrue(self.cast(a)["先生"]["book_only"])
+        self.ok(self.assign(a, x, self.cv1["id"]))
+        b, y = volume("三巻")
+        self.assertIsNone(self.cast(b)["先生"]["cv"])
+        self.ok(self.assign(b, y, self.cv2["id"]))
+        self.assertEqual(self.cast(b)["先生"]["via"], "work")
+        self.assertEqual(self.cast(a)["先生"]["cv"]["id"], self.cv1["id"])
+
+    def test_preview_counts_only_effective_voice_changes(self):
+        path = f"/api/works/{self.w1}/narration"
+        self.ok(self.assign(self.w1, self.shiori, self.cv1["id"]))
+        self.ok(self.c.put(path, json={"use_cast": False}))
+        self.assertEqual(self.ok(self.assign(self.w1, self.shiori, self.cv2["id"], dry_run=True))["lines"], 0)
+        self.ok(self.c.put(path, json={"use_cast": True, "voice_id": self.cv1["voice_id"]}))
+        self.assertEqual(self.ok(self.assign(self.w1, self.shiori, None, dry_run=True))["lines"], 0)
+
     def test_dry_run_counts_the_lines_and_changes_nothing(self):
         r = self.ok(self.assign(self.w1, self.shiori, self.cv1["id"], dry_run=True))
         self.assertEqual((r["lines"], r["applied"]), (2, False))
@@ -526,6 +553,8 @@ class Casting(Base):
             self.code(self.c.get(audio), 409, "cast_conflict")
             current = self.ok(self.c.get(script))
             self.assertEqual([ln["id"] for ln in current["lines"] if ln["edited"]], [edit["line"]])
+            if i == 0:
+                self.assertEqual(self.ok(self.assign(self.w1, self.shiori, self.cv2["id"], dry_run=True))["lines"], 1)
             edit.update(revision=current["revision"], voice_id=None)
         self.ok(self.c.post(path + "/generate", json={"edit": dict(edit, reset=True)}))
         self.ws.wait(self.w1)

@@ -10,6 +10,7 @@ const stamp = (s: number) => Math.floor(s / 60) + ":" + String(Math.floor(s % 60
 
 export function ScriptPlayer({ work, index }: { work: WorkDetail; index: number }) {
   const audio = useRef<HTMLAudioElement>(null);
+  const earlySeek = useRef<number | null>(null);
   const page = useRef<HTMLDivElement>(null);
   const [script, setScript] = useState<ChapterScript>();
   const [error, setError] = useState<unknown>();
@@ -111,7 +112,12 @@ export function ScriptPlayer({ work, index }: { work: WorkDetail; index: number 
                 setFollow(true);
                 setEditing(false);
                 setActive(i);
-                if (audio.current) { audio.current.currentTime = l.start; void audio.current.play().catch(() => {}); }
+                const el = audio.current;
+                if (el) {
+                  if (el.readyState === 0) earlySeek.current = l.start;
+                  else el.currentTime = l.start;
+                  void el.play().catch(() => {});
+                }
               }}>
                 <span className="tf-credit"><b>{l.speaker || t(l.kind === "dialogue" ? "script.unknown" : "script.narrator")}</b>
                   <span>CV　{l.voice || t("voice.default")}</span><time>{stamp(l.start)}</time></span>
@@ -125,7 +131,10 @@ export function ScriptPlayer({ work, index }: { work: WorkDetail; index: number 
             onLoadedMetadata={e => {
               const el = e.currentTarget;
               el.playbackRate = work.listening?.speed ?? 1;
-              if (seek) el.currentTime = script.lines.find(l => l.id === seek)?.start ?? 0;
+              if (earlySeek.current !== null) {
+                el.currentTime = earlySeek.current;
+                earlySeek.current = null;
+              } else if (seek) el.currentTime = script.lines.find(l => l.id === seek)?.start ?? 0;
               else if (resume?.chapter === index) el.currentTime = resumeTime(script, resume, el.duration);
             }}
             onError={() => setAudioError(true)}

@@ -180,9 +180,7 @@ class Workspace:
         """Change the render plan without altering character bindings or deleting cached audio."""
         self._book(work_id)
         with self._lock:
-            export = self._exports.get(work_id)
-            if self.running(work_id) or (export and export.is_alive()):
-                raise WorkspaceError("busy", status=409)
+            self._require_idle(work_id)
             wp = self.work_prefs(work_id)
             if voice_id is not None:
                 if not any(v["id"] == voice_id for v in self.voices()["voices"]):
@@ -193,12 +191,18 @@ class Workspace:
             self.store.set_prefs(self.owner, f"work:{work_id}", wp)
         return self.detail(work_id)
 
-    def gen_settings(self, work_id: str) -> generate.GenerateSettings | None:
+    def effective_cast(self, work_id: str, voices: dict) -> dict:
+        gs = self.gen_settings(work_id, cast_voices=voices)
+        if gs is None:
+            return {} if self.work_prefs(work_id)["use_cast"] is False else voices
+        return {i: v for i, v in gs.voices.items() if v != gs.narrator_voice_id}
+
+    def gen_settings(self, work_id: str, *, cast_voices=None) -> generate.GenerateSettings | None:
         wp = self.work_prefs(work_id)
         voice = wp["voice_id"] or self.default_voice()
         if not voice:
             return None
-        voices = {} if wp["use_cast"] is False else self.voice_map_fn(work_id)
+        voices = {} if wp["use_cast"] is False else (self.voice_map_fn(work_id) if cast_voices is None else dict(cast_voices))
         takes = {}
         if wp["edits"]:
             for chapter in self._plan(work_id)["per"]:
@@ -404,12 +408,12 @@ class Workspace:
 
     def _edit(self, work_id: str, change) -> dict:
         """Apply `change(book)` and save. Refused while narration is running (ids would shift under it)."""
-        if self.running(work_id):
-            raise WorkspaceError("busy", status=409)
-        book = self._book(work_id)
-        change(book)
-        self.store.save_book(self.owner, work_id, book)
-        self._plans.pop(work_id, None)
+        with self._lock:
+            self._require_idle(work_id)
+            book = self._book(work_id)
+            change(book)
+            self.store.save_book(self.owner, work_id, book)
+            self._plans.pop(work_id, None)
         return self.detail(work_id)
 
     def resolve_attention(self, work_id: str, item_id: str, *, reading: str | None = None,
@@ -467,9 +471,14 @@ class Workspace:
         with self._lock:
             self._delete_work(work_id)
 
-    def _delete_work(self, work_id: str) -> None:
-        if self.running(work_id):
+    def _require_idle(self, work_id: str) -> None:
+        """Called under _lock before changing the audio or removing an export's inputs."""
+        export = self._exports.get(work_id)
+        if self.running(work_id) or (export and export.is_alive()):
             raise WorkspaceError("busy", status=409)
+
+    def _delete_work(self, work_id: str) -> None:
+        self._require_idle(work_id)
         if not self.store.delete_work(self.owner, work_id):
             raise WorkspaceError("not_found", status=404)
         self._plans.pop(work_id, None)
@@ -642,13 +651,9 @@ class Workspace:
             raise WorkspaceError("invalid_request")
         self._book(work_id)
         with self._lock:
-            if self.running(work_id):
-                raise WorkspaceError("busy", status=409)
+            self._require_idle(work_id)
             wp = self.work_prefs(work_id)
             if scope == "chapter":
-                export = self._exports.get(work_id)
-                if export and export.is_alive():
-                    raise WorkspaceError("busy", status=409)
                 if rebuild_line is not None:
                     ci = next((i for i, rows in enumerate(self._plan(work_id)["per"])
                                if any(u["id"] == rebuild_line and u["kind"] == "dialogue" for u in rows)), None)
@@ -788,7 +793,8 @@ class Workspace:
         if work is None or gs is None:
             raise WorkspaceError("not_found", status=404)
         parts = [generate.chapter_path(self.root, work_id, ci, us, gs) for ci, us in enumerate(plan["per"])]
-        ready = [p.name for p in parts if p.exists()]
+        ready = [item for ch, p in zip(plan["book"]["chapters"], parts, strict=True) if p.exists()
+                 for item in (p.name, ch["title"])]
         if not ready:
             raise WorkspaceError("nothing_to_export", status=409)
         title = clean_title(work["title"])
@@ -818,10 +824,10 @@ class Workspace:
         return {"state": "interrupted" if job["state"] == "interrupted" else "none", "error": None}
 
     def start_m4b(self, work_id: str) -> dict:
-        if self.running(work_id):
-            raise WorkspaceError("busy", status=409)
-        out, title, gs, key = self._m4b_target(work_id)
         with self._lock:
+            if self.running(work_id):
+                raise WorkspaceError("busy", status=409)
+            out, title, gs, key = self._m4b_target(work_id)
             t = self._exports.get(work_id)
             if not out.exists() and not (t and t.is_alive()):
                 job = jobs.create(self.store, self.owner, work_id, "export", f"export:{work_id}:{key}", key, total=1)

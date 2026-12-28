@@ -191,7 +191,7 @@ export function CvPicker() {
               {pending.impact.lines === 0 ? t("cast.impact.none")
                 : t("cast.impact.lines", { lines: count(pending.impact.lines), chars: count(pending.impact.chars) }) + (pending.impact.seconds !== null ? t("cast.impact.time", { eta: formatRest(pending.impact.seconds) }) : t("cast.impact.timeUnknown"))}
             </p>
-            <p className="fk-hint">{t(scope?.kind === "series" ? "cv.assign.scopeSeries" : "cv.assign.scopeWork", { title: scope?.title ?? "" })}</p>
+            <p className="fk-hint">{t(!person.book_only && scope?.kind === "series" ? "cv.assign.scopeSeries" : "cv.assign.scopeWork", { title: scope?.title ?? "" })}</p>
             <Row justify="end">
               <Button disabled={picker.busy} onClick={cancelAssign}>{t("rename.cancel")}</Button>
               <Button variant="primary" disabled={picker.busy} data-tf-apply onClick={() => void applyAssign()}>{t(pending.cv ? "cv.assign.do" : "cv.assign.doClear")}</Button>

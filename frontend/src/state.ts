@@ -100,7 +100,10 @@ function schedule(): void {
 async function poll(): Promise<void> {
   const state = app.get();
   try {
-    if (state.workId && (isRunning(state.work) || state.work?.m4b?.state === "building")) setWork(await backend().detail(state.workId));
+    if (state.workId && (isRunning(state.work) || state.work?.m4b?.state === "building")) {
+      const work = await backend().detail(state.workId);
+      if (app.get().work === state.work) setWork(work);
+    }
     if ((state.view === "library" || state.view === "activity") && state.works.some(isRunning)) app.set({ works: await backend().list() });
   } catch { /* 次の回でもう一度読む（切れている間も画面は残す） */ }
   schedule();
@@ -154,17 +157,23 @@ export async function refreshAfterCorrection(id: string): Promise<void> {
   void reloadWorks();
 }
 
+let opening = 0;
 export async function openWork(id: string, show = true): Promise<void> {
+  const request = ++opening;
   try {
-    setWork(await backend().detail(id));
+    const work = await backend().detail(id);
+    if (request !== opening) return;
+    setWork(work);
     app.set({ actionError: null, importError: null, playing: null, immersive: false, sleepUntil: 0, seekPoint: undefined, seekLine: undefined });
     if (show) navigate("create");
   } catch (error) {
+    if (request !== opening) return;
     app.set({ workId: "", work: null, actionError: show ? error : null });
   }
 }
 
 export function newBook(): void {
+  opening++;
   backend().speaker?.stop();
   app.set({ workId: "", work: null, importError: null, actionError: null, playing: null, voiceChoice: "" });
   void loadCast("");
@@ -246,8 +255,17 @@ export async function importSample(): Promise<void> {
 
 /** 画面の操作 1 つ。失敗はその場に 1 文で出す。 */
 async function act(run: () => Promise<WorkDetail>): Promise<boolean> {
-  try { setWork(await run()); app.set({ actionError: null }); return true; }
-  catch (error) { app.set({ actionError: error }); return false; }
+  const id = app.get().workId;
+  try {
+    const work = await run();
+    if (work.id !== app.get().workId) return false;
+    setWork(work);
+    app.set({ actionError: null });
+    return true;
+  } catch (error) {
+    if (id === app.get().workId) app.set({ actionError: error });
+    return false;
+  }
 }
 
 export function generate(scope: Scope, extra: Omit<GenerateBody, "scope"> = {}): Promise<boolean> {

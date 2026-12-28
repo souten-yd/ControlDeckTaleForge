@@ -109,12 +109,13 @@ class _Session:
 
 
 class CvService:
-    def __init__(self, settings: Settings, store: Store, delegation, speakers, *, rate_fn=None, default_voice=None, cast_narrator=None):
+    def __init__(self, settings: Settings, store: Store, delegation, speakers, *, rate_fn=None, effective_cast=None, default_voice=None, cast_narrator=None):
         self.settings, self.store, self.owner = settings, store, settings.owner
         self.engine = store.engine
         self.fake = settings.fake_sonic
         self.delegation = delegation
         self.speakers = speakers
+        self.effective_cast = effective_cast or (lambda work_id, voices: voices)
         self.rate_fn = rate_fn or (lambda work_id: None)
         self.cast_narrator = cast_narrator
         self.default_voice = default_voice or (lambda work_id: "")
@@ -771,7 +772,7 @@ class CvService:
     def _names(self, chars: dict, cid: str) -> list[str]:
         """The names a character goes by: its own, its aliases, and the people merged into it."""
         c = chars[cid]
-        members = [k for k in chars.values() if k.get("merged_into") == cid]
+        members = [k for k in chars.values() if k.get("merged_into") and voice.resolve_id(chars, k["id"]) == cid]
         out = [c["name"], *c["aliases"], *(m["name"] for m in members), *(a for m in members for a in m["aliases"])]
         return list(dict.fromkeys(n for n in out if n))
 
@@ -779,11 +780,11 @@ class CvService:
     def _name_key(name):
         return unicodedata.normalize("NFKC", name).strip().casefold()
 
-    def _resolve(self, work_id: str, chars: dict, conflicts=None) -> dict:
+    def _resolve(self, work_id: str, chars: dict, conflicts=None, local_only=None) -> dict:
         """A shared alias must never transfer another character's voice or overwrite their binding."""
         scopes = self._scopes(work_id)
         bind = self._bindings(scopes)
-        if not bind and conflicts is None:
+        if not bind and conflicts is None and local_only is None:
             return {}
         names = {cid: self._names(chars, cid) for cid, c in chars.items() if not c.get("merged_into")}
         owners, ledger, exact = {}, {}, {}
@@ -806,7 +807,10 @@ class CvService:
                 conflicts[cid] = shared
             if len(primary_ids[primary]) != 1:
                 continue
-            for scope in scopes:
+            ambiguous = len(ledger.get(self._name_key(primary), ())) > 1
+            if ambiguous and local_only is not None:
+                local_only.add(cid)
+            for scope in (scopes[-1:] if ambiguous else scopes):
                 if (scope, primary) in bind:
                     target, via = primary, "name"
                 else:
@@ -818,7 +822,7 @@ class CvService:
                             possible[n] = "alias"
                         if scope.startswith("series:"):
                             for key in exact.get(n, ()):
-                                if (scope, key) in bind and not (owners.get(self._name_key(key), set()) - {cid}):
+                                if len(ledger[self._name_key(key)]) == 1 and (scope, key) in bind and not (owners.get(self._name_key(key), set()) - {cid}):
                                     possible.setdefault(key, "ledger")
                     if not possible:
                         continue
@@ -856,8 +860,8 @@ class CvService:
 
     def cast_voices(self, work_id: str) -> dict:
         utts, _doc, chars, labels, order = self.speakers._state(work_id)
-        conflicts = {}
-        resolved = self._resolve(work_id, chars, conflicts)
+        conflicts, local_only = {}, set()
+        resolved = self._resolve(work_id, chars, conflicts, local_only)
         cvs, lines = self._cvs(), {}
         for lb in labels:
             s = voice.subject(lb, chars, order)
@@ -874,7 +878,7 @@ class CvService:
             hit = resolved.get(cid)
             cv = cvs.get(hit["cv_id"]) if hit else None
             rows.append({"id": cid, "name": c["name"], "lines": lines.get(cid, 0), "shared_names": conflicts.get(cid, []),
-                         "direction": advice.get(cid),
+                         "direction": advice.get(cid), "book_only": cid in local_only or bool(hit and hit["scope"].startswith("work:")),
                          "cv": {"id": cv["id"], "name": cv["name"], "rev": cv["rev"], "shelf": cv["shelf"],
                                 "series_id": cv["series_id"]} if cv else None,
                          "via": (hit["scope"].split(":")[0] if cv else None), "matched_by": hit["by"] if cv else None})
@@ -894,12 +898,13 @@ class CvService:
             raise CvError("cast_conflict", status=409)
         if cv_id is not None:
             self._row(cv_id)
-        resolved = self._resolve(work_id, chars)
+        local_only = set()
+        resolved = self._resolve(work_id, chars, local_only=local_only)
         cur = resolved.get(cid)
         if expected != "__any__" and (cur["cv_id"] if cur else None) != expected:
             raise CvError("cast_conflict", status=409)     # somebody changed it since the screen read it
-        before = self.voice_map(work_id, {})
-        after = self.voice_map(work_id, {cid: {"cv_id": cv_id}})
+        before = self.effective_cast(work_id, self.voice_map(work_id, {}))
+        after = self.effective_cast(work_id, self.voice_map(work_id, {cid: {"cv_id": cv_id}}))
         by = {u["id"]: u for u in utts}
         changed = [i for i in set(before) | set(after) if before.get(i) != after.get(i)]
         rate = self.rate_fn(work_id)
@@ -913,7 +918,7 @@ class CvService:
             if cur:   # the row that answered (it may be under an alias, or in the book's own cast) is the one changed
                 c.execute(sa.delete(t.cast).where(t.cast.c.owner == self.owner, t.cast.c.scope == cur["scope"],
                                                   t.cast.c.name == cur["name"]))
-            scope, name = (cur["scope"], cur["name"]) if cur else (scopes[0], chars[cid]["name"])
+            scope, name = (cur["scope"], cur["name"]) if cur else (scopes[-1 if cid in local_only else 0], chars[cid]["name"])
             if cv_id is not None:
                 c.execute(sa.insert(t.cast).values(owner=self.owner, scope=scope, name=name, cv_id=cv_id, updated=now))
             c.execute(sa.insert(t.cast_history).values(owner=self.owner, scope=scope, name=name,

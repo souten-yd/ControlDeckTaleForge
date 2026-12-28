@@ -64,6 +64,7 @@ export interface Reference { upload_id: string; seconds: number; rights_basis: R
 /** SonicForge に既にある声。 */
 export interface SonicVoice { voice_id: string; name: string; method: string; description: string; available: boolean; on_shelf: boolean }
 export interface CastRow {
+  book_only?: boolean;
   shared_names?: string[];
   direction?: { caption: string; quotes: number };
   id: string; name: string; lines: number;
