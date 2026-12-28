@@ -19,7 +19,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.2.8"
+VERSION = "0.3.0"
 GRACE_SEC = 0.8     # a start request may wait this long for a quick finish; the work never depends on the request
 
 
@@ -58,6 +58,22 @@ class GenerateIn(BaseModel):
     voice_id: str | None = Field(default=None, max_length=200)
     batch_size: int | None = Field(default=None, ge=1, le=50)
     pause_ms: int | None = Field(default=None, ge=0, le=3000)
+
+
+class ListeningPoint(BaseModel):
+    anchor: int = Field(ge=0)
+    chapter: int = Field(ge=0)
+    offset: float = Field(ge=0, le=86400, allow_inf_nan=False)
+    seconds: float = Field(ge=0, le=86400, allow_inf_nan=False)
+
+
+class ListeningIn(BaseModel):
+    position: ListeningPoint | None = None
+    marks: list[ListeningPoint] | None = Field(default=None, max_length=200)
+    volume: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    speed: float | None = Field(default=None, ge=.5, le=3, allow_inf_nan=False)
+    size: int | None = Field(default=None, ge=14, le=36)
+    continuous: bool | None = None
 
 
 class PrefsIn(BaseModel):
@@ -278,6 +294,10 @@ def create_app(settings: Settings, store: Store | None = None,
     @app.post("/api/works/{work_id}/stop")
     def stop_work(work_id: str):
         return ws.stop(work_id)
+
+    @app.put("/api/works/{work_id}/listening")
+    def listening(work_id: str, body: ListeningIn):
+        return ws.save_listening(work_id, body.model_dump(exclude_none=True))
 
     @app.get("/api/works/{work_id}/chapters/{index}/script")
     def chapter_script(work_id: str, index: int):

@@ -1,4 +1,5 @@
 import { Narrator } from "./narrator";
+import { Resume } from "./listening";
 import { ScriptPlayer } from "./script";
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import {
@@ -372,6 +373,7 @@ function ChapterList({ work }: { work: WorkDetail }) {
   const shown = all ? work.chapters : work.chapters.slice(from, from + PAGE);
   return (
     <Section title={t("chapter.title")} hint={t("chapter.summary", { done: work.chapters_done, n: work.chapters_total })}>
+      <Resume work={work} />
       <List>
         {shown.map((chapter) => <ChapterRow key={`${chapter.index}-${chapter.title}`} work={work} chapter={chapter} playing={playing === chapter.index} />)}
       </List>

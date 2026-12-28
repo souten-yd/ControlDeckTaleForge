@@ -7,7 +7,7 @@ import { openStudio } from "./cv/state";
 import { ShelfView } from "./cv/shelf";
 import { cv, loadShelves } from "./cv/state";
 import { count, formatRest } from "./format";
-import { app, chooseLlm, deleteWork, dismissImport, isRunning, navigate, newBook, openWork, reloadLlm } from "./state";
+import { app, chooseLlm, deleteWork, dismissImport, isRunning, navigate, newBook, openWork, play, reloadLlm } from "./state";
 
 const TONE: Record<WorkState, "ok" | "warn" | "danger" | "accent" | undefined> = {
   imported: undefined, generating: "accent", paused: "warn", partial: "accent", done: "ok", failed: "danger",
@@ -15,6 +15,17 @@ const TONE: Record<WorkState, "ok" | "warn" | "danger" | "accent" | undefined> =
 
 function WorkRow({ work }: { work: WorkSummary }) {
   const p = work.progress;
+  async function listen() {
+    await openWork(work.id);
+    const current = app.get().work;
+    if (current?.id !== work.id) return;
+    const point = current.listening?.position;
+    if (point && current.chapters[point.chapter]?.state === "done") play(point.chapter, point);
+    else if (!point) {
+      const first = current.chapters.find(c => c.state !== "empty");
+      if (first?.state === "done") play(first.index);
+    }
+  }
   return (
     <ListItem stack={false}
       title={<button type="button" className="tf-link" data-tf-work={work.id} onClick={() => void openWork(work.id)}>{work.title}</button>}
@@ -31,6 +42,9 @@ function WorkRow({ work }: { work: WorkSummary }) {
           { id: "delete", label: t("fk.delete"), icon: "trash", tone: "danger", disabled: isRunning(work), onSelect: () => void deleteWork(work) },
         ]} />
       </Row>}>
+      {backend().script && work.chapters_done > 0 && <Button icon="play" size="sm" data-tf-library-play onClick={() => void listen()}>
+        {t(work.has_position ? "read.resume" : "read.play")}
+      </Button>}
       {isRunning(work) && <Progress value={p.utterances_target ? p.utterances_done / p.utterances_target : null} />}
     </ListItem>
   );

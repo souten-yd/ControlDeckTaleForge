@@ -31,6 +31,9 @@ interface AppState {
   /** この画面で選び直した声（空なら本に保存されている声）。 */
   voiceChoice: string;
   seekLine?: string;
+  seekPoint?: import("./api").ListeningPoint;
+  immersive?: boolean;
+  sleepUntil?: number;
   savingVoice?: boolean;
 }
 
@@ -66,7 +69,7 @@ export function navigate(view: View): void {
 
 function setWork(work: WorkDetail): void {
   const before = app.get().work;
-  app.set({ work, workId: work.id, ...(before && before.id !== work.id ? { voiceChoice: "", playing: null } : {}) });
+  app.set({ work, workId: work.id, ...(before && before.id !== work.id ? { voiceChoice: "", playing: null, sleepUntil: 0, immersive: false, seekPoint: undefined, seekLine: undefined } : {}) });
   // 終わりの知らせは 1 回だけ（進み具合には使わない）。
   if (before && before.id === work.id && isRunning(before) && !isRunning(work)) {
     const state = work.progress.state;
@@ -154,7 +157,7 @@ export async function refreshAfterCorrection(id: string): Promise<void> {
 export async function openWork(id: string, show = true): Promise<void> {
   try {
     setWork(await backend().detail(id));
-    app.set({ actionError: null, importError: null, playing: null });
+    app.set({ actionError: null, importError: null, playing: null, immersive: false, sleepUntil: 0, seekPoint: undefined, seekLine: undefined });
     if (show) navigate("create");
   } catch (error) {
     app.set({ workId: "", work: null, actionError: show ? error : null });
@@ -313,7 +316,7 @@ export async function deleteWork(work: Pick<WorkSummary, "id" | "title">): Promi
   void reloadWorks();
 }
 
-export function play(index: number | null): void {
+export function play(index: number | null, point?: import("./api").ListeningPoint): void {
   backend().speaker?.stop();
-  app.set({ playing: index, seekLine: undefined });
+  app.set({ playing: index, seekLine: undefined, seekPoint: point, ...(index === null ? { immersive: false, sleepUntil: 0 } : {}) });
 }

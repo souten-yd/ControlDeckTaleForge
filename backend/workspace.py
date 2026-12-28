@@ -217,6 +217,31 @@ class Workspace:
 
     speaker_names_fn = staticmethod(lambda work_id, index: {})
 
+    def _listening(self, work_id, plan):
+        saved = self.store.get_prefs(self.owner, f"listen:{work_id}")
+        if not saved:
+            return {}
+        chapters = plan["book"]["chapters"]
+        for point in [saved.get("position"), *saved.get("marks", [])]:
+            if point:
+                point["chapter"] = _chapter_at(chapters, point["anchor"])
+        return saved
+
+    def save_listening(self, work_id, patch):
+        with self._lock:
+            if self.store.get_work(self.owner, work_id) is None:
+                raise WorkspaceError("not_found", status=404)
+            plan = self._plan(work_id)
+            for point in [patch.get("position"), *patch.get("marks", [])]:
+                if point is None:
+                    continue
+                ci = point["chapter"]
+                if ci >= len(plan["per"]) or not any(u["start"] == point["anchor"] for u in plan["per"][ci]):
+                    raise WorkspaceError("invalid_request")
+            saved = {**self._listening(work_id, plan), **patch}
+            self.store.set_prefs(self.owner, f"listen:{work_id}", saved)
+            return saved
+
     def script(self, work_id, index):
         gs = self.gen_settings(work_id)
         path = self._chapter_file(work_id, index, gs)
@@ -233,7 +258,7 @@ class Workspace:
                     if frames > 0x10000000:
                         frames = len(clip.readframes(frames)) // (clip.getnchannels() * clip.getsampwidth())
                 vid = generate.voice_of(u, gs)
-                lines.append({"id": u["id"], "text": u["text"], "kind": u["kind"], "start": cursor / rate,
+                lines.append({"id": u["id"], "anchor": u["start"], "text": u["text"], "kind": u["kind"], "start": cursor / rate,
                               "can_correct": u["id"] in names, "speaker": names.get(u["id"]), "voice": voices.get(vid) or "",
                               "edited": u["id"] in gs.takes})
                 cursor += frames + rate * gs.pause_ms // 1000
@@ -439,6 +464,10 @@ class Workspace:
         return self._edit(work_id, change)
 
     def delete_work(self, work_id: str) -> None:
+        with self._lock:
+            self._delete_work(work_id)
+
+    def _delete_work(self, work_id: str) -> None:
         if self.running(work_id):
             raise WorkspaceError("busy", status=409)
         if not self.store.delete_work(self.owner, work_id):
@@ -565,6 +594,7 @@ class Workspace:
                           "utterances": len(per[i]), "state": states[i]} for i, c in enumerate(book["chapters"])],
             "voice_id": gs.narrator_voice_id if gs else "",
             "use_cast": wp["use_cast"],
+            "listening": self._listening(work_id, plan),
             "preview_chapters": len(first_target(per)),
             "voice_pinned": bool(wp["voice_id"]),
             "cast_lines": sum(v != gs.narrator_voice_id for v in gs.voices.values()) if gs else 0,
@@ -587,7 +617,7 @@ class Workspace:
     def summary(self, work_id: str) -> dict:
         d = self.detail(work_id)
         return {k: d[k] for k in ("id", "title", "created", "state", "chars", "chapters_total", "chapters_done",
-                                  "attention", "fake_audio")} | {"progress": d["progress"]}
+                                  "attention", "fake_audio")} | {"progress": d["progress"], "has_position": bool(d["listening"].get("position"))}
 
     def list(self) -> list[dict]:
         out = []

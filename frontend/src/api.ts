@@ -9,7 +9,9 @@ export type ChapterState = "none" | "running" | "done" | "failed" | "empty";
 export interface ChapterInfo { index: number; title: string; part: string | null; chars: number; utterances: number; state: ChapterState }
 export type RunState = "idle" | "running" | "stopping" | "paused" | "failed" | "done";
 export type Scope = "first" | "all" | "chapter";
-export interface ScriptLine { can_correct: boolean; id: string; start: number; kind: string; speaker: string | null; text: string; voice: string; edited: boolean }
+export interface ListeningPoint { chapter: number; anchor: number; seconds: number; offset: number }
+export interface Listening { volume?: number; position?: ListeningPoint; marks?: ListeningPoint[]; size?: number; speed?: number; continuous?: boolean }
+export interface ScriptLine { anchor: number; can_correct: boolean; id: string; start: number; kind: string; speaker: string | null; text: string; voice: string; edited: boolean }
 export interface ChapterScript { revision: string; lines: ScriptLine[] }
 export interface Narration { voice_id?: string; use_cast?: boolean }
 export interface Progress {
@@ -29,12 +31,14 @@ export interface Progress {
 }
 export type WorkState = "imported" | "generating" | "paused" | "partial" | "done" | "failed";
 export interface WorkSummary {
+  has_position?: boolean;
   id: string; title: string; created: number; state: WorkState; chars: number;
   chapters_total: number; chapters_done: number; attention: number; fake_audio: boolean; progress: Progress;
   /** 話者の解析の状態と要対応の数（本の一覧・詳細だけに付く）。 */
   speakers?: SpeakersOverview;
 }
 export interface WorkDetail extends WorkSummary {
+  listening?: Listening;
   format: string;
   ruby_count: number;
   utterances_total: number;
@@ -101,6 +105,7 @@ export interface Backend {
   resolve(id: string, itemId: string, options?: { reading?: string; sameKind?: boolean }): Promise<WorkDetail>;
   renameChapter(id: string, index: number, title: string): Promise<WorkDetail>;
   mergeChapter(id: string, index: number): Promise<WorkDetail>;
+  listen?(id: string, patch: Listening): Promise<Listening>;
   script?(id: string, index: number): Promise<ChapterScript>;
   narration?(id: string, body: Narration): Promise<WorkDetail>;
   generate(id: string, body: GenerateBody): Promise<WorkDetail>;
@@ -142,6 +147,7 @@ export function createRestBackend(): Backend {
     resolve: (id, itemId, options = {}) => api.post(`${work(id)}/attention`, { id: itemId, reading: options.reading ?? null, same_kind: Boolean(options.sameKind) }),
     renameChapter: (id, index, title) => api.put(`${work(id)}/chapters/${index}`, { title }),
     mergeChapter: (id, index) => api.post(`${work(id)}/chapters/${index}/merge`),
+    listen: (id, patch) => api.put(`${work(id)}/listening`, patch),
     script: (id, index) => api.get(`${work(id)}/chapters/${index}/script`),
     narration: (id, body) => api.put(`${work(id)}/narration`, body),
     generate: (id, body) => api.post(`${work(id)}/generate`, body),

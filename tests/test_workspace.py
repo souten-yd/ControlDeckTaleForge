@@ -241,6 +241,30 @@ class Api(unittest.TestCase):
         self.assertEqual(self.c.get("/api/works").json(), [])
         self.assertFalse((self.settings.works_dir / wid).exists())
 
+    def test_listening_location_and_bookmarks_follow_the_text_across_restart_and_merge(self):
+        wid = self.put().json()["id"]
+        path = f"/api/works/{wid}"
+        self.run_to_end(wid, "all")
+        rows = self.c.get(path + "/chapters/2/script").json()["lines"]
+        point = {"chapter": 2, "anchor": rows[-1]["anchor"], "seconds": rows[-1]["start"] + .1, "offset": .1}
+        url = path + "/listening"
+        self.assertEqual(self.c.put(url, json={"position": point, "marks": [point]}).status_code, 200)
+        self.assertEqual(self.c.put(url, json={"speed": 1.5, "size": 26, "continuous": False}).status_code, 200)
+        for invalid in ({"size": 90}, {"speed": -1}, {"position": dict(point, chapter=0)},
+                        {"marks": [dict(point, anchor=-1)]}, {"marks": [point] * 201}):
+            self.assertEqual(self.c.put(url, json=invalid).status_code, 422)
+        other = TestClient(create_app(Settings(data_dir=Path(self.tmp.name), owner="another", fake_sonic=True),
+                                      Store(self.settings.db_path), self.fake))
+        self.assertEqual(other.put(url, json={"speed": 2}).status_code, 404)
+        reopened = TestClient(create_app(self.settings, Store(self.settings.db_path), self.fake))
+        self.assertEqual(reopened.get(path).json()["listening"],
+                         {"speed": 1.5, "size": 26, "continuous": False, "position": point, "marks": [point]})
+        saved = reopened.post(path + "/chapters/2/merge").json()["listening"]
+        self.assertEqual(saved["position"], dict(point, chapter=1))
+        self.assertEqual(saved["marks"], [saved["position"]])
+        self.assertEqual(reopened.delete(path).status_code, 200)
+        self.assertEqual(self.ws.store.get_prefs(self.ws.owner, f"listen:{wid}"), {})
+
     def test_preferences_live_on_the_server(self):
         self.assertEqual(self.c.get("/api/ui/preferences").json()["expert"], False)
         self.c.put("/api/ui/preferences", json={"expert": True, "locale": "en"})
