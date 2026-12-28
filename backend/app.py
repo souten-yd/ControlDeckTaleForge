@@ -19,7 +19,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.2.8"
+VERSION = "0.3.0"
 GRACE_SEC = 0.8     # a start request may wait this long for a quick finish; the work never depends on the request
 
 
@@ -38,11 +38,43 @@ class AttentionIn(BaseModel):
     same_kind: bool = False
 
 
+class NarrationIn(BaseModel):
+    voice_id: str | None = Field(default=None, min_length=1, max_length=200)
+    use_cast: bool | None = None
+
+
+class LineEdit(BaseModel):
+    chapter: int = Field(ge=0)
+    revision: str = Field(max_length=120)
+    line: str = Field(max_length=120)
+    voice_id: str | None = Field(default=None, max_length=200)
+    reset: bool = False
+
+
 class GenerateIn(BaseModel):
+    edit: LineEdit | None = None
+    rebuild_line: str | None = Field(default=None, min_length=1, max_length=120)
     scope: str = "first"                       # "first" (default: one chapter) | "all"
     voice_id: str | None = Field(default=None, max_length=200)
     batch_size: int | None = Field(default=None, ge=1, le=50)
     pause_ms: int | None = Field(default=None, ge=0, le=3000)
+
+
+class ListeningPoint(BaseModel):
+    book_end: bool | None = None
+    anchor: int = Field(ge=0)
+    chapter: int = Field(ge=0)
+    offset: float = Field(ge=0, le=86400, allow_inf_nan=False)
+    seconds: float = Field(ge=0, le=86400, allow_inf_nan=False)
+
+
+class ListeningIn(BaseModel):
+    position: ListeningPoint | None = None
+    marks: list[ListeningPoint] | None = Field(default=None, max_length=200)
+    volume: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    speed: float | None = Field(default=None, ge=.5, le=3, allow_inf_nan=False)
+    size: int | None = Field(default=None, ge=14, le=36)
+    continuous: bool | None = None
 
 
 class PrefsIn(BaseModel):
@@ -87,8 +119,19 @@ def create_app(settings: Settings, store: Store | None = None,
             return host, lambda status, error: job.finish(status, error=error)
         return factory
     speaker_routes.add(app, speakers, host_ai)
-    cv = CvService(settings, store, delegation, speakers, rate_fn=ws._rate)
+    def cast_narrator(target, voice_id):
+        try:
+            if target == "default":
+                ws.set_ui_prefs({"narrator_voice_id": voice_id})
+            else:
+                ws.set_narration(target, voice_id, None)
+        except WorkspaceError as exc:
+            return exc.code
+        return None
+
+    cv = CvService(settings, store, delegation, speakers, rate_fn=ws._rate, effective_cast=ws.effective_cast, cast_narrator=cast_narrator)
     app.state.cv = cv
+    ws.speaker_names_fn = speakers.chapter_names
     ws.voice_map_fn, ws.cv_voices_fn = cv.voice_map, cv.shelves
     cv_routes.add(app, cv)
     ws.resume_after_restart()               # imports that were being read are read again from the kept file
@@ -229,6 +272,10 @@ def create_app(settings: Settings, store: Store | None = None,
     def merge_chapter(work_id: str, index: int):
         return ws.merge_chapter(work_id, index)
 
+    @app.put("/api/works/{work_id}/narration")
+    def narration(work_id: str, body: NarrationIn):
+        return ws.set_narration(work_id, body.voice_id, body.use_cast)
+
     @app.post("/api/works/{work_id}/generate")
     def generate_work(work_id: str, body: GenerateIn, request: Request):
         # The Host proxy puts a short-lived service token on every request it forwards. It is used only to
@@ -236,6 +283,12 @@ def create_app(settings: Settings, store: Store | None = None,
         auth = request.headers.get("authorization")
         if request.headers.get("x-control-deck-addon-id") != "tale-forge":
             auth = None
+        if body.rebuild_line is not None:
+            if body.edit or body.scope != "chapter":
+                raise WorkspaceError("invalid_request")
+            return ws.start(work_id, "chapter", rebuild_line=body.rebuild_line, host_auth=auth)
+        if body.edit:
+            return ws.start(work_id, "chapter", edit=body.edit.model_dump(), host_auth=auth)
         return ws.start(work_id, body.scope, voice_id=body.voice_id, batch_size=body.batch_size,
                         pause_ms=body.pause_ms, host_auth=auth)
 
@@ -243,9 +296,20 @@ def create_app(settings: Settings, store: Store | None = None,
     def stop_work(work_id: str):
         return ws.stop(work_id)
 
+    @app.put("/api/works/{work_id}/listening")
+    def listening(work_id: str, body: ListeningIn):
+        return ws.save_listening(work_id, body.model_dump(exclude_none=True))
+
+    @app.get("/api/works/{work_id}/chapters/{index}/script")
+    def chapter_script(work_id: str, index: int):
+        return JSONResponse(ws.script(work_id, index), headers={"Cache-Control": "private, no-store"})
+
     @app.get("/api/works/{work_id}/chapters/{index}/audio")
-    def chapter_audio(work_id: str, index: int):
-        return FileResponse(ws.chapter_audio(work_id, index), media_type="audio/wav",
+    def chapter_audio(work_id: str, index: int, rev: str | None = None):
+        path = ws.chapter_audio(work_id, index)
+        if rev is not None and rev != path.stem:
+            raise WorkspaceError("cast_conflict", status=409)
+        return FileResponse(path, media_type="audio/wav",
                             headers={"Cache-Control": "private, no-store"})
 
     @app.post("/api/works/{work_id}/m4b")

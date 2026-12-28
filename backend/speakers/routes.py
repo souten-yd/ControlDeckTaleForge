@@ -71,9 +71,9 @@ def add(app: FastAPI, sv, host_ai=None):
         return sv.stop(work_id)
 
     @app.get(base + "/lines")
-    def lines(work_id: str, chapter: int | None = None, attention: bool | None = None, speaker: str | None = None,
+    def lines(work_id: str, quote_utt: str | None = None, chapter: int | None = None, attention: bool | None = None, speaker: str | None = None,
               human: bool | None = None, offset: int = 0, limit: int = 200):
-        return sv.lines(work_id, chapter=chapter, attention=attention, speaker=speaker, human=human, offset=offset, limit=limit)
+        return sv.lines(work_id, quote_utt=quote_utt, chapter=chapter, attention=attention, speaker=speaker, human=human, offset=offset, limit=limit)
 
     @app.get(base + "/attention")
     def attention(work_id: str, limit: int = 200):

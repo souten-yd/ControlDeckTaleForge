@@ -125,7 +125,7 @@ class Store:
         with self.engine.begin() as c:
             for table in (t.calls, t.characters, t.labels, t.corrections, t.runs, t.series_works):
                 c.execute(sa.delete(table).where(table.c.owner == owner, table.c.work_id == work_id))
-            c.execute(sa.delete(prefs).where(prefs.c.owner == owner, prefs.c.scope == f"work:{work_id}"))
+            c.execute(sa.delete(prefs).where(prefs.c.owner == owner, prefs.c.scope.in_([f"work:{work_id}", f"listen:{work_id}"])))
             c.execute(sa.delete(books).where(books.c.owner == owner, books.c.work_id == work_id))
             # children before parents (batch -> chapter -> book)
             c.execute(sa.delete(imports).where(imports.c.owner == owner, imports.c.work_id == work_id))

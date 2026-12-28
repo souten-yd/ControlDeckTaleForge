@@ -75,6 +75,9 @@ registerMessages({
     "cast.done.clean": "話者を調べ終わりました",
     "cast.done.failed": "話者の解析が止まりました",
 
+    "cast.guide": "LLM はヒントブックを参照し、呼び名の重複、発言と反応、会話の割り込み、変装の範囲を確認します。",
+    "cast.guideUsed": "話者判定ヒントブック {version} を判定指示に使用しました。",
+    "cast.guideOld": "以前の判定です。ヒントブックは新しく判定するときに使います。手直しした台詞は残ります。",
     "cast.summary": "台詞 {lines} 件・人物 {people} 人",
     "cast.attention.count": "話者の要対応 {n} 件",
     "cast.attention.notGate": "直さなくても作れます（不明な台詞はナレーターが読みます）。",
@@ -179,6 +182,9 @@ registerMessages({
     "cast.fix.noteRebuild": "別の声で読み直すのは {lines} 行",
     "cast.fix.noteSuspects": "周りの {n} 件を候補に足しました（自動では変えていません）。",
     "cast.fix.keys": "キーボード: 1〜6 で選ぶ・← → で前後へ",
+    "cast.fix.listen": "訂正箇所を聴く",
+    "cast.fix.rebuild": "作り直して聴く",
+    "cast.fix.keepTake": "この行の個別収録は残ります。配役の声に戻すには台本で個別収録を解除してください。",
     "cast.fix.onlyThis": "決まるのはこの台詞だけです。出来上がった後でも直せ、直した所だけ作り直します。",
     "cast.fix.cleared": "話者の要対応はすべて済みました",
 
@@ -308,6 +314,9 @@ registerMessages({
     "cast.done.clean": "Speaker analysis finished",
     "cast.done.failed": "The speaker analysis stopped",
 
+    "cast.guide": "The model gets guidance on shared names, listeners’ reactions, interruptions and disguises.",
+    "cast.guideUsed": "Speaker guide {version} was included in the model instructions.",
+    "cast.guideOld": "Earlier analysis. A new analysis will include the speaker guide and keep your corrections.",
     "cast.summary": "{lines} lines · {people} characters",
     "cast.attention.count": "{n} speakers to check",
     "cast.attention.notGate": "You can create without fixing them (unknown lines are read by the narrator).",
@@ -412,6 +421,9 @@ registerMessages({
     "cast.fix.noteRebuild": "Lines re-read by a different voice: {lines}",
     "cast.fix.noteSuspects": "{n} nearby lines were added as candidates (not changed automatically).",
     "cast.fix.keys": "Keyboard: 1–6 to choose · ← → to move",
+    "cast.fix.listen": "Listen here",
+    "cast.fix.rebuild": "Rebuild and listen",
+    "cast.fix.keepTake": "This line keeps its custom take. Reset the take in the script to use the assigned voice.",
     "cast.fix.onlyThis": "Only this line changes. You can fix lines after the audiobook is made; only what you fixed is created again.",
     "cast.fix.cleared": "No speakers left to check",
 

@@ -15,7 +15,7 @@ import uuid
 
 from .. import jobs, utterances as utt
 from ..store import Store
-from . import cast as C, doc as D, pipeline, progress as P, repo as R, voice
+from . import cast as C, doc as D, hintbook, pipeline, progress as P, repo as R, voice
 from .ai import AI, AIError
 from .llm import WAIT_LIMIT, Caller, Stopped
 
@@ -97,6 +97,9 @@ class SpeakerService:
                     return self.status(work_id)          # already analysed: only `fresh` runs it again
                 if job and job["state"] in ("interrupted", "failed"):
                     run = runs[0]
+                    if run["config"].get("hintbook") and run["config"]["hintbook"] != hintbook.VERSION:
+                        run = {**run, "config": {**run["config"], "hintbook": hintbook.VERSION}}
+                        self.repo.update_run(run["id"], config=run["config"])
                     if config and config.get("parallel") is not None:
                         # How many calls run at once is a speed knob, not part of the answer: a resume may change it
                         # (the model or the machine may have changed since the run began).
@@ -109,7 +112,7 @@ class SpeakerService:
                 cfg = pipeline.Config.from_dict(config)
                 job = jobs.create(self.store, self.owner, work_id, "analysis", f"analysis:{work_id}:{uuid.uuid4().hex}",
                                   rev, total=len(pipeline.STAGES))
-                run = self.repo.create_run(work_id, job["id"], cfg.__dict__, rev)
+                run = self.repo.create_run(work_id, job["id"], {**cfg.__dict__, "hintbook": hintbook.VERSION}, rev)
             jobs.transition(self.store, self.owner, run["job_id"], "running")
             stop = threading.Event()
             t = threading.Thread(target=self._run, args=(work_id, run, stop, ai, finish), daemon=True,
@@ -133,7 +136,7 @@ class SpeakerService:
     def _run(self, work_id, run, stop, ai=None, finish=None):
         job_id = run["job_id"]
         call = Caller(self.repo, ai or self.ai, self.owner, work_id, run["id"], stop=stop, backoff=self.backoff,
-                      wait_limit=self.wait_limit)
+                      wait_limit=self.wait_limit, use_hintbook=bool(run["config"].get("hintbook")))
         self._runs[work_id]["call"] = call
         outcome = ["failed", "speaker analysis failed"]
 
@@ -145,6 +148,8 @@ class SpeakerService:
             cfg = pipeline.Config.from_dict(run["config"])
             seeds, fixed, human_lines = self._seeds(work_id, doc)
             result = pipeline.analyze(call, doc, cfg, seeds, fixed, progress, human_lines)
+            if call.use_hintbook:
+                result["stats"]["hintbook"] = hintbook.VERSION
             if call.any_degraded():
                 result["stats"]["degraded"] = call.degraded()      # what was done to keep the run going (counts and stage names only)
             self._persist(work_id, run, doc, cfg, result)
@@ -394,6 +399,12 @@ class SpeakerService:
         c = chars.get(voice.resolve_id(chars, cid)) if cid else None
         return {"id": c["id"], "name": c["name"]} if c else None
 
+    def chapter_names(self, work_id, index):
+        utts, _, chars, labels, _ = self._state(work_id)
+        ids = {u["id"] for u in utts if u["chapter"] == index}
+        return {lb["utt_id"]: (ref["name"] if lb["speaker"] not in ("_unknown", "_none") else None)
+                for lb in labels if lb["utt_id"] in ids and (ref := self._ref(chars, lb["speaker"]))}
+
     def _line(self, u, lb, chars, order):
         return {"utt_id": u["id"], "qid": lb["qid"], "idx": lb["idx"], "chapter": u["chapter"], "text": u["text"],
                 "speaker": self._ref(chars, lb["speaker"]), "persona": self._ref(chars, lb.get("persona")),
@@ -401,11 +412,16 @@ class SpeakerService:
                 "needs_attention": lb["attention"], "suspect_from": lb.get("suspect_from"), "evidence": lb["evidence"],
                 "voice_subject": voice.subject(lb, chars, order)}
 
-    def lines(self, work_id, *, chapter=None, attention=None, speaker=None, human=None, offset=0, limit=200) -> dict:
+    def lines(self, work_id, *, quote_utt=None, chapter=None, attention=None, speaker=None, human=None, offset=0, limit=200) -> dict:
         utts, doc, chars, labels, order = self._state(work_id)
+        quote = doc.by_utt.get(quote_utt)
+        if quote_utt is not None and quote is None:
+            raise SpeakerError("not_a_line", status=404)
         by = {u["id"]: u for u in utts}
         out = []
         for lb in labels:
+            if quote and lb["utt_id"] not in quote.utt_ids:
+                continue
             u = by.get(lb["utt_id"])
             if u is None:
                 continue

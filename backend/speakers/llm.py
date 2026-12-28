@@ -12,6 +12,7 @@ import json
 import threading
 import time
 
+from . import hintbook
 from .ai import AI, AIContextExceeded, AIEmptyAnswer, AIError, AIUnavailable, NeedsSplit
 
 MAX_TOKENS = 8192
@@ -31,8 +32,9 @@ class Stopped(Exception):
 
 class Caller:
     def __init__(self, repo, ai: AI, owner: str, work_id: str, run_id: str, *, stop: threading.Event | None = None,
-                 backoff: float = 3.0, on_call=None, wait_limit: float = WAIT_LIMIT):
+                 backoff: float = 3.0, on_call=None, wait_limit: float = WAIT_LIMIT, use_hintbook: bool = True):
         self.repo, self.ai, self.owner, self.work_id, self.run_id = repo, ai, owner, work_id, run_id
+        self.use_hintbook = use_hintbook
         self.stop, self.backoff, self.on_call = stop or threading.Event(), backoff, on_call
         self.wait_limit = wait_limit
         self._waits: dict[int, dict] = {}     # thread id -> the wait in progress
@@ -104,7 +106,9 @@ class Caller:
         context, or empty) raises NeedsSplit for it to divide. Otherwise such a request is left "not judged": it returns
         an empty answer (never sent again, never cached) and is counted, so one chunk never stops the whole run."""
         try:
-            return self._call(stage, system, user, max_tokens=max_tokens, thinking=thinking, label=label)
+            reply = self._call(stage, system, user, max_tokens=max_tokens, thinking=thinking, label=label)
+            # Some models echo the schema separator literally. Preserve the raw reply in the cache.
+            return reply.replace("<TAB>", "\t")
         except NeedsSplit as e:
             if isinstance(e, AIContextExceeded):
                 self.note("too_long")
@@ -117,6 +121,8 @@ class Caller:
     def _call(self, stage: str, system: str, user: str, *, max_tokens: int, thinking: bool, label: str) -> str:
         if self.stop.is_set():
             raise Stopped()
+        if not self.use_hintbook:
+            system = hintbook.original(system)
         max_tokens = min(max_tokens, MAX_TOKENS)
         key = hashlib.sha256(json.dumps([system, user, max_tokens, thinking], ensure_ascii=False).encode()).hexdigest()
         hit = self.repo.get_call(self.run_id, key)

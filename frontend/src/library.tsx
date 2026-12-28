@@ -1,12 +1,13 @@
-import { Badge, Button, Card, Chips, EmptyState, ErrorNotice, ExpertHint, ExpertOnly, Facts, Field, List, ListItem, MenuButton, Notice, Progress, Row, Section, Select, Stack, Tabs, TextInput, describeError, setLocale, t, useExpert, useLocale } from "@forge/kit";
-import { useEffect, useState } from "react";
+import { Narrator } from "./narrator";
+import { Badge, Button, Card, Chips, EmptyState, ErrorNotice, ExpertHint, ExpertOnly, Facts, Field, List, ListItem, MenuButton, Notice, Progress, Row, Section, Select, Stack, Tabs, describeError, setLocale, t, useExpert, useLocale } from "@forge/kit";
+import { useEffect } from "react";
 import { backend, type ActivityItem, type WorkState, type WorkSummary } from "./api";
 import { openCast } from "./cast/state";
 import { openStudio } from "./cv/state";
 import { ShelfView } from "./cv/shelf";
 import { cv, loadShelves } from "./cv/state";
 import { count, formatRest } from "./format";
-import { app, chooseLlm, deleteWork, dismissImport, isRunning, navigate, newBook, openWork, reloadLlm } from "./state";
+import { app, chooseLlm, deleteWork, dismissImport, isRunning, navigate, newBook, openWork, play, reloadLlm } from "./state";
 
 const TONE: Record<WorkState, "ok" | "warn" | "danger" | "accent" | undefined> = {
   imported: undefined, generating: "accent", paused: "warn", partial: "accent", done: "ok", failed: "danger",
@@ -14,6 +15,17 @@ const TONE: Record<WorkState, "ok" | "warn" | "danger" | "accent" | undefined> =
 
 function WorkRow({ work }: { work: WorkSummary }) {
   const p = work.progress;
+  async function listen() {
+    await openWork(work.id);
+    const current = app.get().work;
+    if (current?.id !== work.id) return;
+    const point = current.listening?.position;
+    if (point && current.chapters[point.chapter]?.state === "done") play(point.chapter, point);
+    else if (!point) {
+      const first = current.chapters.find(c => c.state !== "empty");
+      if (first?.state === "done") play(first.index);
+    }
+  }
   return (
     <ListItem stack={false}
       title={<button type="button" className="tf-link" data-tf-work={work.id} onClick={() => void openWork(work.id)}>{work.title}</button>}
@@ -30,6 +42,9 @@ function WorkRow({ work }: { work: WorkSummary }) {
           { id: "delete", label: t("fk.delete"), icon: "trash", tone: "danger", disabled: isRunning(work), onSelect: () => void deleteWork(work) },
         ]} />
       </Row>}>
+      {backend().script && work.playable && <Button icon="play" size="sm" data-tf-library-play onClick={() => void listen()}>
+        {t(work.finished ? "read.again" : work.has_position ? "read.resume" : "read.play")}
+      </Button>}
       {isRunning(work) && <Progress value={p.utterances_target ? p.utterances_done / p.utterances_target : null} />}
     </ListItem>
   );
@@ -145,14 +160,6 @@ export function SettingsView() {
   const prefs = api.prefs.use((state) => state);
   const voices = app.use((state) => state.voices);
   const expert = useExpert();
-  const [voice, setVoice] = useState(prefs.narrator_voice_id);
-  useEffect(() => setVoice(prefs.narrator_voice_id), [prefs.narrator_voice_id]);
-  const needsVoice = !api.demo && voices !== null && voices.source === "default";
-  const saveVoice = () => {
-    api.prefs.set({ narrator_voice_id: voice.trim() });
-    // 保存が届いてから声の一覧を読み直す。
-    setTimeout(() => { void api.voices().then((list) => app.set({ voices: list })).catch(() => {}); }, 900);
-  };
   return (
     <div className="tf-page tf-narrow" data-tf-view="settings">
       <Section title={t("fk.settings")}>
@@ -163,15 +170,8 @@ export function SettingsView() {
                 choices={[{ value: "auto", label: t("fk.auto") }, { value: "ja", label: "日本語" }, { value: "en", label: "English" }]}
                 onChange={(value) => { api.prefs.set({ locale: value === "auto" ? "" : value }); if (value !== "auto") setLocale(value); }} />
             </Field>
-            {needsVoice && (
-              <Field label={t("settings.voice")} hint={t("settings.voiceHint")}>
-                <Row>
-                  <TextInput value={voice} placeholder="voice id" onChange={(event) => setVoice(event.target.value)} />
-                  <Button disabled={voice.trim() === prefs.narrator_voice_id} onClick={saveVoice}>{t("fk.save")}</Button>
-                </Row>
-              </Field>
-            )}
-            {needsVoice && voices.voices.length === 0 && <Notice tone="warn">{t("voice.none")}</Notice>}
+            {!api.demo && <Narrator settings value={prefs.narrator_voice_id || voices?.default || ""}
+              onChange={id => api.prefs.set({ narrator_voice_id: id })} />}
             <LlmField />
             {!api.prefs.persistent() && !api.demo && <Notice tone="info">{t("fk.prefsNotSaved")}</Notice>}
           </Stack>

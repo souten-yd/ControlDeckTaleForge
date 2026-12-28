@@ -25,7 +25,7 @@ def listing(cast: list) -> str:
 # A model sometimes copies a whole line of the cast listing ("- 壮一君（別名: ぼく、壮一）note") instead of the name.
 _LISTING_ECHO = re.compile(r"\s*[（(]\s*別名\s*[:：].*$", re.S)
 _CONF = r"(?:0?\.\d+|[01](?:\.\d+)?)"
-_NAME_CONF = re.compile(rf"^(?P<name>.+?)[\s|,\t]+(?P<conf>{_CONF})\s*$")
+_NAME_CONF = re.compile(rf"^(?P<name>.+?)[\s|,\t<]+(?P<conf>{_CONF})\s*$")
 
 
 def clean_name(sp: str) -> str:
@@ -48,12 +48,19 @@ def split_name_conf(text: str) -> tuple[str, float | None]:
         return clean_name(text), None
 
 
+def _matches(cast, sp):
+    name = clean_name(sp)
+    exact = {c["name"] for c in cast if c["name"] == name}
+    return exact or {c["name"] for c in cast if name in c.get("aliases", [])}
+
+
+def ambiguous(cast, sp):
+    return len(_matches(cast, sp)) > 1
+
+
 def resolve(cast: list, sp: str) -> str | None:
-    for probe in (sp, clean_name(sp)):
-        for c in cast:
-            if probe == c["name"] or probe in c.get("aliases", []):
-                return c["name"]
-    return None
+    matches = _matches(cast, sp)
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def resolve_loose(cast: list, n: str) -> str | None:
@@ -64,10 +71,11 @@ def resolve_loose(cast: list, n: str) -> str | None:
         r = resolve(cast, x)
         if r:
             return r
-        for c in cast:
-            if any(len(y) >= 2 and (y in x or x in y) for y in [c["name"], *c.get("aliases", [])]):
-                return c["name"]
-        return None
+        if len(x) < 2 or ambiguous(cast, x):
+            return None
+        matches = {c["name"] for c in cast
+                   if any(len(y) >= 2 and (y in x or x in y) for y in [c["name"], *c.get("aliases", [])])}
+        return next(iter(matches)) if len(matches) == 1 else None
     r = one(n)
     if r:
         return r

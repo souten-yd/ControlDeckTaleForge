@@ -21,6 +21,31 @@ CAST = [{"name": "壮一君", "aliases": ["ぼく", "壮一", "長男"], "note":
 
 
 class Names(unittest.TestCase):
+    def test_tabs_copied_literally_or_missing_before_a_japanese_name(self):
+        self.assertEqual(attrib.parse_lines("q0001<TAB>蓮<TAB>1.0\nq0002琴 0.95\nq0003蓮<1.0"),
+                         {"q0001": ("蓮", 1.), "q0002": ("琴", .95), "q0003": ("蓮", 1.)})
+
+    def test_explicit_chorus_marker_after_the_names(self):
+        self.assertEqual(attrib.parse_lines("q0001美緒と蓮 MULTI 1.0\nq0002 美緒と蓮 0.8"),
+                         {"q0001": ("MULTI", 1.), "q0002": ("美緒と蓮", .8)})
+
+    def test_shared_alias_does_not_depend_on_cast_order(self):
+        people = [{"name": "東山", "aliases": ["先生", "西田"]}, {"name": "西田", "aliases": ["先生"]}]
+        for order in (people, people[::-1]):
+            self.assertEqual(C.resolve(order, "西田"), "西田")
+            self.assertIsNone(C.resolve(order, "先生"))
+            self.assertIsNone(C.resolve_loose(order, "先生"))
+
+    def test_guide_does_not_reuse_a_pre_guide_response(self):
+        from backend.speakers import prompts, hintbook
+        repo = MemCalls()
+        old = Caller(repo, Scripted(["旧"]), "o", "w", "r", use_hintbook=False)
+        self.assertEqual(old("K1", prompts.K1, "本文"), "旧")
+        fresh = caller(Scripted(["新"]), repo)
+        self.assertEqual(fresh("K1", prompts.K1, "本文"), "新")
+        self.assertEqual(fresh("K1", hintbook.original(prompts.K1), "本文"), "旧")
+        self.assertEqual(fresh.cached_calls, 1)
+
     def test_a_copied_listing_line_is_cut_to_the_name_and_resolves(self):
         self.assertEqual(C.clean_name(ECHO), "壮一君")
         self.assertEqual(C.clean_name("- 二十面相（別名: 賊）怪人"), "二十面相")

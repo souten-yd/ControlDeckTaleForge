@@ -7,6 +7,7 @@ import type { Capabilities, CastRow, CastVoices, Cv, CvList, CvMethod, Draft, Dr
 /** 声を作った後に割り当てる人物（「人物と声」から来たとき）。 */
 export interface ForPerson { workId: string; id: string; name: string; seriesId: string | null }
 export interface StudioState {
+  narrator?: string;
   open: boolean;
   forPerson: ForPerson | null;
   /** この CV の声を作り直す（名前と配役はそのまま）。 */
@@ -60,11 +61,11 @@ export async function loadShelves(): Promise<void> {
 /* ── スタジオ（作る・試聴・保存） ─────────────────────────────────────────
    作るのも、登録して配役するのも、サーバーのジョブ。画面は「始める・選ぶ・状態を読む」だけで、
    閉じても・移っても・読み直しても、作りかけはサーバーに残り、開き直すと続きが出る。 */
-const sameContext = (draft: Draft, options: { forPerson?: ForPerson; replace?: Cv }): boolean =>
-  (draft.context.for_person?.id ?? "") === (options.forPerson?.id ?? "") && (draft.context.for_person?.work_id ?? "") === (options.forPerson?.workId ?? "")
+const sameContext = (draft: Draft, options: { narrator?: string; forPerson?: ForPerson; replace?: Cv }): boolean =>
+  draft.context.narrator === options.narrator && (draft.context.for_person?.id ?? "") === (options.forPerson?.id ?? "") && (draft.context.for_person?.work_id ?? "") === (options.forPerson?.workId ?? "")
   && (draft.context.replace ?? "") === (options.replace?.id ?? "");
 
-export async function openStudio(options: { forPerson?: ForPerson; replace?: Cv; method?: CvMethod; description?: string; resume?: string } = {}): Promise<void> {
+export async function openStudio(options: { narrator?: string; forPerson?: ForPerson; replace?: Cv; method?: CvMethod; description?: string; resume?: string } = {}): Promise<void> {
   cv.set({ detailId: "", picker: null });
   await loadShelves();
   // 作りかけ（作っている・選択待ち・登録中・失敗）があれば、その続きを出す。
@@ -76,13 +77,13 @@ export async function openStudio(options: { forPerson?: ForPerson; replace?: Cv;
   if (draft) {
     const person = draft.context.for_person;
     const replace = draft.context.replace ? cv.get().list?.voices.find((item) => item.id === draft!.context.replace) ?? null : null;
-    cv.set({ studio: { ...blankStudio(), open: true, draft, method: draft.method, seedDescription: draft.input.description ?? "",
+    cv.set({ studio: { ...blankStudio(), open: true, narrator: draft.context.narrator, draft, method: draft.method, seedDescription: draft.input.description ?? "",
       seedName: draft.input.name ?? "", seedSample: draft.input.sample_text ?? "", saving: draft.state === "saving", replace,
       forPerson: person ? { workId: person.work_id, id: person.id, name: person.name, seriesId: person.series_id } : null } });
     watch();
     return;
   }
-  cv.set({ studio: { ...blankStudio(), open: true, forPerson: options.forPerson ?? null, replace: options.replace ?? null,
+  cv.set({ studio: { ...blankStudio(), open: true, narrator: options.narrator, forPerson: options.forPerson ?? null, replace: options.replace ?? null,
     method: options.method ?? "description", seedDescription: options.description ?? options.replace?.description ?? "" } });
 }
 
@@ -124,6 +125,7 @@ export async function startDraft(body: DraftBody): Promise<void> {
   const { draft: old, forPerson, replace } = cv.get().studio;
   patchStudio({ starting: true, error: null });
   const context = {
+    narrator: cv.get().studio.narrator,
     ...(forPerson ? { for_person: { work_id: forPerson.workId, id: forPerson.id, name: forPerson.name, series_id: forPerson.seriesId } } : {}),
     ...(replace ? { replace: replace.id } : {}),
   };
@@ -154,7 +156,7 @@ export async function saveDraft(body: SaveBody): Promise<void> {
   patchStudio({ saving: true, error: null });
   try {
     const next = await api().saveDraft(draft.id, {
-      ...body, ...(replace ? { replace: replace.id } : {}),
+      ...body, narrator: cv.get().studio.narrator, ...(replace ? { replace: replace.id } : {}),
       ...(forPerson ? { assign_to: { work_id: forPerson.workId, character_id: forPerson.id } } : {}),
     });
     if (next.state === "saved") { await finishSaved(next); return; }
@@ -173,7 +175,8 @@ async function finishSaved(draft: Draft): Promise<void> {
   const name = saved?.name ?? "";
   if (forPerson && !draft.assign_error) toast(t("cv.assign.done", { who: forPerson.name, name }));
   else toast(t(replace ? "cv.saved.replaced" : "cv.saved", { name }));
-  if (forPerson && draft.assign_error) toast(describeError({ code: draft.assign_error }), "danger");
+  if (draft.context.narrator === "default" && !draft.assign_error) await backend().prefs.reload();
+  if (draft.assign_error) toast(describeError({ code: draft.assign_error }), "danger");
   if (forPerson) await loadCastVoices(forPerson.workId);
   else if (replace && saved) cv.set({ detailId: saved.id });
   onCastChanged?.();
@@ -185,7 +188,7 @@ export const openDetail = (id: string): void => cv.set({ detailId: id });
 export const closeDetail = (): void => cv.set({ detailId: "" });
 
 export async function updateCv(id: string, body: Parameters<ReturnType<typeof api>["update"]>[1]): Promise<boolean> {
-  try { await api().update(id, body); await loadShelves(); return true; }
+  try { await api().update(id, body); await loadShelves(); onCastChanged?.(); return true; }
   catch (error) { toast(describeError(error), "danger"); return false; }
 }
 
@@ -197,6 +200,7 @@ export async function deleteCv(target: Cv): Promise<void> {
     await api().remove(target.id, false);
     cv.set({ detailId: "" });
     toast(t("cv.deleted"));
+    onCastChanged?.();
     await loadShelves();
     if (cv.get().castWorkId) void loadCastVoices(cv.get().castWorkId);
   } catch (error) { toast(describeError(error), "danger"); }

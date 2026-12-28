@@ -21,6 +21,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 import uuid
 import wave
 from pathlib import Path
@@ -34,6 +35,7 @@ from ..host import HostError, HostRuntime
 from ..speakers import voice
 from ..store import Store
 from . import tables as t
+from .direction import directions
 
 log = logging.getLogger("taleforge.cv")
 
@@ -71,6 +73,8 @@ def _context(value) -> dict:
     """What the screen was doing when it began (kept with the draft so a reopened page continues): small and plain."""
     out = {}
     if isinstance(value, dict):
+        if value.get("narrator"):
+            out["narrator"] = str(value["narrator"])[:64]
         fp = value.get("for_person")
         if isinstance(fp, dict):
             out["for_person"] = {"work_id": str(fp.get("work_id") or "")[:64], "id": str(fp.get("id") or "")[:64],
@@ -105,13 +109,15 @@ class _Session:
 
 
 class CvService:
-    def __init__(self, settings: Settings, store: Store, delegation, speakers, *, rate_fn=None, default_voice=None):
+    def __init__(self, settings: Settings, store: Store, delegation, speakers, *, rate_fn=None, effective_cast=None, default_voice=None, cast_narrator=None):
         self.settings, self.store, self.owner = settings, store, settings.owner
         self.engine = store.engine
         self.fake = settings.fake_sonic
         self.delegation = delegation
         self.speakers = speakers
+        self.effective_cast = effective_cast or (lambda work_id, voices: voices)
         self.rate_fn = rate_fn or (lambda work_id: None)
+        self.cast_narrator = cast_narrator
         self.default_voice = default_voice or (lambda work_id: "")
         self.root = settings.data_dir / "cv"
         self._threads: dict[str, threading.Thread] = {}
@@ -566,9 +572,15 @@ class CvService:
         if cand is None or not (self._draft_dir(draft_id) / f"cand-{cand['index']}.wav").exists():
             raise CvError("unknown_candidate", status=404)
         to = body.get("assign_to") if isinstance(body.get("assign_to"), dict) else None
+        narrator = body.get("narrator")
+        if narrator:
+            if to or replace or narrator != (inp.get("context") or {}).get("narrator") or not self.cast_narrator:
+                raise CvError("invalid_request")
+            if narrator != "default":
+                self.speakers._work(narrator)
         if to:
             self.speakers._work(str(to.get("work_id") or ""))     # 404 now, not after the voice is registered
-        plan = {"name": name, "shelf": shelf, "series_id": series_id, "candidate": cand["index"], "replace": old["id"] if old else None,
+        plan = {"narrator": narrator, "name": name, "shelf": shelf, "series_id": series_id, "candidate": cand["index"], "replace": old["id"] if old else None,
                 "note": _clean(body.get("note"), NOTE_MAX) if body.get("note") is not None else (old["note"] if old else ""),
                 "assign_to": {"work_id": str(to["work_id"]), "character_id": str(to.get("character_id") or "")} if to else None}
         # The Host Job for registering is opened with this request's credential; from here on only the job's own is used.
@@ -617,6 +629,8 @@ class CvService:
                 else:
                     c.execute(sa.insert(t.voices).values(id=cv_id, owner=self.owner, rev=1, created=now, **values))
             done = {**inp, "cv_id": cv_id}
+            if plan.get("narrator"):
+                done["assign_error"] = self.cast_narrator(plan["narrator"], voice_id)
             if plan.get("assign_to"):      # "save and use for this person": the server casts it, not the page
                 try:
                     self.assign(plan["assign_to"]["work_id"], plan["assign_to"]["character_id"], cv_id)
@@ -758,34 +772,67 @@ class CvService:
     def _names(self, chars: dict, cid: str) -> list[str]:
         """The names a character goes by: its own, its aliases, and the people merged into it."""
         c = chars[cid]
-        members = [k for k in chars.values() if k.get("merged_into") == cid]
+        members = [k for k in chars.values() if k.get("merged_into") and voice.resolve_id(chars, k["id"]) == cid]
         out = [c["name"], *c["aliases"], *(m["name"] for m in members), *(a for m in members for a in m["aliases"])]
         return list(dict.fromkeys(n for n in out if n))
 
-    def _resolve(self, work_id: str, chars: dict) -> dict:
-        """character id -> {cv_id, scope, name, by}. The series is asked first, then the book's own cast. A name in the
-        ledger's aliases counts, so the next volume finds the voice under another spelling of the same person."""
+    @staticmethod
+    def _name_key(name):
+        return unicodedata.normalize("NFKC", name).strip().casefold()
+
+    def _resolve(self, work_id: str, chars: dict, conflicts=None, local_only=None) -> dict:
+        """A shared alias must never transfer another character's voice or overwrite their binding."""
         scopes = self._scopes(work_id)
         bind = self._bindings(scopes)
-        if not bind:
+        if not bind and conflicts is None and local_only is None:
             return {}
-        ledger = {}
+        names = {cid: self._names(chars, cid) for cid, c in chars.items() if not c.get("merged_into")}
+        owners, ledger, exact = {}, {}, {}
+        primary_ids = {}
+        for cid, variants in names.items():
+            primary_ids.setdefault(chars[cid]["name"], set()).add(cid)
+            for n in variants:
+                owners.setdefault(self._name_key(n), set()).add(cid)
         if scopes[0].startswith("series:"):
             for e in self.speakers.repo.ledger(scopes[0][7:]):
                 for n in (e["name"], *e["aliases"]):
-                    ledger.setdefault(n, e["name"])
+                    ledger.setdefault(self._name_key(n), set()).add(e["name"])
+                    exact.setdefault(n, set()).add(e["name"])
         out = {}
-        for cid, c in chars.items():
-            if c.get("merged_into"):
+        for cid, variants in names.items():
+            primary = chars[cid]["name"]
+            shared = [n for n in variants if len(owners[self._name_key(n)]) > 1
+                      or len(ledger.get(self._name_key(n), ())) > 1]
+            if conflicts is not None and shared:
+                conflicts[cid] = shared
+            if len(primary_ids[primary]) != 1:
                 continue
-            names = self._names(chars, cid)
-            for scope in scopes:
-                hit = next(((n, "name" if n == c["name"] else "alias") for n in names if (scope, n) in bind), None)
-                if hit is None and scope.startswith("series:"):
-                    hit = next(((ledger[n], "ledger") for n in names if n in ledger and (scope, ledger[n]) in bind), None)
-                if hit:
-                    out[cid] = {"cv_id": bind[(scope, hit[0])], "scope": scope, "name": hit[0], "by": hit[1]}
-                    break
+            ambiguous = len(ledger.get(self._name_key(primary), ())) > 1
+            if ambiguous and local_only is not None:
+                local_only.add(cid)
+            for scope in (scopes[-1:] if ambiguous else scopes):
+                if (scope, primary) in bind:
+                    target, via = primary, "name"
+                else:
+                    possible = {}
+                    for n in variants:
+                        if n in shared:
+                            continue
+                        if (scope, n) in bind:
+                            possible[n] = "alias"
+                        if scope.startswith("series:"):
+                            for key in exact.get(n, ()):
+                                if len(ledger[self._name_key(key)]) == 1 and (scope, key) in bind and not (owners.get(self._name_key(key), set()) - {cid}):
+                                    possible.setdefault(key, "ledger")
+                    if not possible:
+                        continue
+                    if len(possible) != 1:
+                        if conflicts is not None:
+                            conflicts[cid] = list(possible)
+                        break
+                    target, via = next(iter(possible.items()))
+                out[cid] = {"cv_id": bind[(scope, target)], "scope": scope, "name": target, "by": via}
+                break
         return out
 
     def _cvs(self) -> dict:
@@ -813,11 +860,20 @@ class CvService:
 
     def cast_voices(self, work_id: str) -> dict:
         utts, _doc, chars, labels, order = self.speakers._state(work_id)
-        resolved = self._resolve(work_id, chars)
+        conflicts, local_only = {}, set()
+        resolved = self._resolve(work_id, chars, conflicts, local_only)
         cvs, lines = self._cvs(), {}
         for lb in labels:
             s = voice.subject(lb, chars, order)
             lines[s] = lines.get(s, 0) + 1
+        def examples():
+            for lb in labels:
+                if lb["utt_id"] in order:
+                    u = utts[order[lb["utt_id"]]]
+                    person = voice.subject(lb, chars, order)
+                    yield (person if person in chars else None, lb["qid"], u["text"],
+                           lb["human"] or not lb["attention"], u["chapter"])
+        advice, _ = directions(examples())
         sid = self.speakers.repo.series_of(work_id)
         series = self.speakers.repo.get_series(sid) if sid else None
         rows = []
@@ -826,7 +882,8 @@ class CvService:
                 continue
             hit = resolved.get(cid)
             cv = cvs.get(hit["cv_id"]) if hit else None
-            rows.append({"id": cid, "name": c["name"], "lines": lines.get(cid, 0),
+            rows.append({"id": cid, "name": c["name"], "lines": lines.get(cid, 0), "shared_names": conflicts.get(cid, []),
+                         "direction": advice.get(cid), "book_only": cid in local_only or bool(hit and hit["scope"].startswith("work:")),
                          "cv": {"id": cv["id"], "name": cv["name"], "rev": cv["rev"], "shelf": cv["shelf"],
                                 "series_id": cv["series_id"]} if cv else None,
                          "via": (hit["scope"].split(":")[0] if cv else None), "matched_by": hit["by"] if cv else None})
@@ -842,14 +899,17 @@ class CvService:
         utts, _doc, chars, labels, order = self.speakers._state(work_id)
         if cid not in chars or chars[cid].get("merged_into"):
             raise CvError("unknown_character", status=404)
+        if any(k != cid and not c.get("merged_into") and c["name"] == chars[cid]["name"] for k, c in chars.items()):
+            raise CvError("cast_conflict", status=409)
         if cv_id is not None:
             self._row(cv_id)
-        resolved = self._resolve(work_id, chars)
+        local_only = set()
+        resolved = self._resolve(work_id, chars, local_only=local_only)
         cur = resolved.get(cid)
         if expected != "__any__" and (cur["cv_id"] if cur else None) != expected:
             raise CvError("cast_conflict", status=409)     # somebody changed it since the screen read it
-        before = self.voice_map(work_id, {})
-        after = self.voice_map(work_id, {cid: {"cv_id": cv_id}})
+        before = self.effective_cast(work_id, self.voice_map(work_id, {}))
+        after = self.effective_cast(work_id, self.voice_map(work_id, {cid: {"cv_id": cv_id}}))
         by = {u["id"]: u for u in utts}
         changed = [i for i in set(before) | set(after) if before.get(i) != after.get(i)]
         rate = self.rate_fn(work_id)
@@ -863,7 +923,7 @@ class CvService:
             if cur:   # the row that answered (it may be under an alias, or in the book's own cast) is the one changed
                 c.execute(sa.delete(t.cast).where(t.cast.c.owner == self.owner, t.cast.c.scope == cur["scope"],
                                                   t.cast.c.name == cur["name"]))
-            scope, name = (cur["scope"], cur["name"]) if cur else (scopes[0], chars[cid]["name"])
+            scope, name = (cur["scope"], cur["name"]) if cur else (scopes[-1 if cid in local_only else 0], chars[cid]["name"])
             if cv_id is not None:
                 c.execute(sa.insert(t.cast).values(owner=self.owner, scope=scope, name=name, cv_id=cv_id, updated=now))
             c.execute(sa.insert(t.cast_history).values(owner=self.owner, scope=scope, name=name,

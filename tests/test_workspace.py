@@ -4,6 +4,8 @@ Purpose: the two-step path to sound works end to end over HTTP with the fake Son
 nothing in it is a gate (marks never block narration). Basis: docs/04-workspace-ux.md, AGENTS "UI".
 Fixture text is self-written (Aozora notation); no real work is used.
 """
+import json
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -124,6 +126,38 @@ class Api(unittest.TestCase):
         self.assertIn("attachment", m4b.headers["content-disposition"])
         self.assertTrue(all(c["local_only"] for c in self.fake.calls))
 
+    def test_export_protects_its_inputs_until_finished(self):
+        from unittest.mock import patch
+        wid = self.put().json()["id"]
+        self.run_to_end(wid)
+        path = f"/api/works/{wid}"
+        gate = threading.Event()
+        with patch("backend.generate.export_m4b", side_effect=lambda *args: gate.wait(10)):
+            self.ws.start_m4b(wid)
+            try:
+                self.assertEqual(self.c.put(path + "/chapters/1", json={"title": "変更"}).status_code, 409)
+                self.assertEqual(self.c.post(path + "/generate", json={"scope": "all"}).status_code, 409)
+                self.assertEqual(self.c.delete(path).status_code, 409)
+            finally:
+                gate.set()
+                self.ws.wait_m4b(wid)
+        self.assertEqual(self.c.delete(path).status_code, 200)
+
+    def test_renamed_chapter_repackages_metadata_without_resynthesis(self):
+        wid = self.put().json()["id"]
+        self.run_to_end(wid, "all")
+        path = f"/api/works/{wid}"
+        sent = len(self.fake.calls)
+        self.ws.start_m4b(wid)
+        self.ws.wait_m4b(wid)
+        self.assertEqual(self.c.put(path + "/chapters/1", json={"title": "新しい章題"}).status_code, 200)
+        self.assertEqual(self.c.get(path + "/m4b").json()["detail"]["code"], "m4b_not_ready")
+        self.ws.start_m4b(wid)
+        self.ws.wait_m4b(wid)
+        data = subprocess.check_output(["ffprobe", "-v", "error", "-show_chapters", "-of", "json", self.ws.m4b(wid)[0]])
+        self.assertEqual(json.loads(data)["chapters"][1]["tags"]["title"], "新しい章題")
+        self.assertEqual(len(self.fake.calls), sent)
+
     def test_stop_keeps_finished_batches_and_continue_skips_them(self):
         gate = Gate()
         app = create_app(self.settings, Store(self.settings.db_path), gate)
@@ -240,6 +274,30 @@ class Api(unittest.TestCase):
         self.assertEqual(self.c.delete(f"/api/works/{wid}").status_code, 200)
         self.assertEqual(self.c.get("/api/works").json(), [])
         self.assertFalse((self.settings.works_dir / wid).exists())
+
+    def test_listening_location_and_bookmarks_follow_the_text_across_restart_and_merge(self):
+        wid = self.put().json()["id"]
+        path = f"/api/works/{wid}"
+        self.run_to_end(wid, "all")
+        rows = self.c.get(path + "/chapters/2/script").json()["lines"]
+        point = {"chapter": 2, "anchor": rows[-1]["anchor"], "seconds": rows[-1]["start"] + .1, "offset": .1}
+        url = path + "/listening"
+        self.assertEqual(self.c.put(url, json={"position": point, "marks": [point]}).status_code, 200)
+        self.assertEqual(self.c.put(url, json={"speed": 1.5, "size": 26, "continuous": False}).status_code, 200)
+        for invalid in ({"size": 90}, {"speed": -1}, {"position": dict(point, chapter=0)},
+                        {"marks": [dict(point, anchor=-1)]}, {"marks": [point] * 201}):
+            self.assertEqual(self.c.put(url, json=invalid).status_code, 422)
+        other = TestClient(create_app(Settings(data_dir=Path(self.tmp.name), owner="another", fake_sonic=True),
+                                      Store(self.settings.db_path), self.fake))
+        self.assertEqual(other.put(url, json={"speed": 2}).status_code, 404)
+        reopened = TestClient(create_app(self.settings, Store(self.settings.db_path), self.fake))
+        self.assertEqual(reopened.get(path).json()["listening"],
+                         {"speed": 1.5, "size": 26, "continuous": False, "position": point, "marks": [point]})
+        saved = reopened.post(path + "/chapters/2/merge").json()["listening"]
+        self.assertEqual(saved["position"], dict(point, chapter=1))
+        self.assertEqual(saved["marks"], [saved["position"]])
+        self.assertEqual(reopened.delete(path).status_code, 200)
+        self.assertEqual(self.ws.store.get_prefs(self.ws.owner, f"listen:{wid}"), {})
 
     def test_preferences_live_on_the_server(self):
         self.assertEqual(self.c.get("/api/ui/preferences").json()["expert"], False)

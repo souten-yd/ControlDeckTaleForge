@@ -34,7 +34,7 @@ export interface AnalysisStatus {
   /** 解析を止めないためにしたこと（件数と段の名前だけ）。空なら出さない。 */
   degraded?: { no_think_resends: number; split: number; too_long: number; unjudged: number; unjudged_items?: { stage: string; label: string; reason: string }[] } | null;
   llm?: { alias: string; display_name: string; removed: string | null; thinking: boolean | null; waking: boolean };
-  summary?: { degraded?: AnalysisStatus["degraded"]; lines?: number; attention?: number; attention_quotes?: number; calls?: number; sec?: number } | null;
+  summary?: { hintbook?: string; degraded?: AnalysisStatus["degraded"]; lines?: number; attention?: number; attention_quotes?: number; calls?: number; sec?: number } | null;
 }
 export interface StageEstimate { stage: Stage; calls: number; seconds: number | null; basis: string | null }
 export interface Estimate {
@@ -60,7 +60,7 @@ export interface RawLine {
 }
 /** `total` は発話の数、`quotes` は台詞（括弧 1 つ）の数。 */
 export interface LineList { total: number; quotes: number; offset?: number; lines: RawLine[] }
-export interface LineQuery { chapter?: number; attention?: boolean; speaker?: string; human?: boolean; offset?: number; limit?: number }
+export interface LineQuery { quote_utt?: string; chapter?: number; attention?: boolean; speaker?: string; human?: boolean; offset?: number; limit?: number }
 
 export type VoicePolicy = "identity" | "appearance_then_identity" | "per_persona";
 export interface Fingerprint { first_person: string[]; endings: string[]; example: string; lines: number }

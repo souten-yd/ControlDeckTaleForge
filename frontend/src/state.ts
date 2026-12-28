@@ -30,6 +30,11 @@ interface AppState {
   playing: number | null;
   /** この画面で選び直した声（空なら本に保存されている声）。 */
   voiceChoice: string;
+  seekLine?: string;
+  seekPoint?: import("./api").ListeningPoint;
+  immersive?: boolean;
+  sleepUntil?: number;
+  savingVoice?: boolean;
 }
 
 export const app = createStore<AppState>({
@@ -38,7 +43,18 @@ export const app = createStore<AppState>({
 });
 
 // 配役が変わると、できた章が作り直しになる。開いている本の状態を読み直す。
-setCastChanged(() => { const id = app.get().workId; if (id) void backend().detail(id).then((work) => app.set({ work })).catch(() => {}); void reloadWorks(); });
+export async function reloadVoices(): Promise<void> {
+  try { app.set({ voices: await backend().voices() }); }
+  catch (error) { app.set({ actionError: error }); }
+}
+setCastChanged(() => {
+  void reloadVoices();
+  const id = app.get().workId;
+  if (id) void backend().detail(id).then(work => {
+    if (id === app.get().workId) setWork(work);
+  }).catch(error => app.set({ actionError: error }));
+  void reloadWorks();
+});
 
 export const isRunning = (work: Pick<WorkSummary, "progress"> | null): boolean =>
   work?.progress.state === "running" || work?.progress.state === "stopping";
@@ -53,7 +69,7 @@ export function navigate(view: View): void {
 
 function setWork(work: WorkDetail): void {
   const before = app.get().work;
-  app.set({ work, workId: work.id, ...(before && before.id !== work.id ? { voiceChoice: "", playing: null } : {}) });
+  app.set({ work, workId: work.id, ...(before && before.id !== work.id ? { voiceChoice: "", playing: null, sleepUntil: 0, immersive: false, seekPoint: undefined, seekLine: undefined } : {}) });
   // 終わりの知らせは 1 回だけ（進み具合には使わない）。
   if (before && before.id === work.id && isRunning(before) && !isRunning(work)) {
     const state = work.progress.state;
@@ -84,7 +100,10 @@ function schedule(): void {
 async function poll(): Promise<void> {
   const state = app.get();
   try {
-    if (state.workId && (isRunning(state.work) || state.work?.m4b?.state === "building")) setWork(await backend().detail(state.workId));
+    if (state.workId && (isRunning(state.work) || state.work?.m4b?.state === "building")) {
+      const work = await backend().detail(state.workId);
+      if (app.get().work === state.work) setWork(work);
+    }
     if ((state.view === "library" || state.view === "activity") && state.works.some(isRunning)) app.set({ works: await backend().list() });
   } catch { /* 次の回でもう一度読む（切れている間も画面は残す） */ }
   schedule();
@@ -119,7 +138,7 @@ export async function reloadWorks(): Promise<void> {
 
 /** 最初の読み込み・橋がつながり直したとき。開いていた本はサーバーの状態から戻す。 */
 export async function reloadAll(): Promise<void> {
-  void backend().voices().then((voices) => app.set({ voices })).catch(() => app.set({ voices: { source: "default", voices: [], default: "" } }));
+  void reloadVoices();
   void reloadLlm();
   void reloadActivity();
   await reloadWorks();
@@ -130,17 +149,31 @@ export async function reloadAll(): Promise<void> {
   if (app.get().workId) void loadCast(app.get().workId);
 }
 
+export async function refreshAfterCorrection(id: string): Promise<void> {
+  const work = await backend().detail(id);
+  if (app.get().workId !== id) return;
+  if (app.get().playing !== null) play(null);
+  setWork(work);
+  void reloadWorks();
+}
+
+let opening = 0;
 export async function openWork(id: string, show = true): Promise<void> {
+  const request = ++opening;
   try {
-    setWork(await backend().detail(id));
-    app.set({ actionError: null, importError: null, playing: null });
+    const work = await backend().detail(id);
+    if (request !== opening) return;
+    setWork(work);
+    app.set({ actionError: null, importError: null, playing: null, immersive: false, sleepUntil: 0, seekPoint: undefined, seekLine: undefined });
     if (show) navigate("create");
   } catch (error) {
+    if (request !== opening) return;
     app.set({ workId: "", work: null, actionError: show ? error : null });
   }
 }
 
 export function newBook(): void {
+  opening++;
   backend().speaker?.stop();
   app.set({ workId: "", work: null, importError: null, actionError: null, playing: null, voiceChoice: "" });
   void loadCast("");
@@ -222,20 +255,42 @@ export async function importSample(): Promise<void> {
 
 /** 画面の操作 1 つ。失敗はその場に 1 文で出す。 */
 async function act(run: () => Promise<WorkDetail>): Promise<boolean> {
-  try { setWork(await run()); app.set({ actionError: null }); return true; }
-  catch (error) { app.set({ actionError: error }); return false; }
+  const id = app.get().workId;
+  try {
+    const work = await run();
+    if (work.id !== app.get().workId) return false;
+    setWork(work);
+    app.set({ actionError: null });
+    return true;
+  } catch (error) {
+    if (id === app.get().workId) app.set({ actionError: error });
+    return false;
+  }
 }
 
 export function generate(scope: Scope, extra: Omit<GenerateBody, "scope"> = {}): Promise<boolean> {
-  const { workId, voiceChoice } = app.get();
+  const { workId, voiceChoice, work } = app.get();
+  const selected = voiceChoice || (!work?.voice_pinned && backend().prefs.get().narrator_voice_id);
   backend().speaker?.stop();
   app.set({ playing: null });
-  return act(() => backend().generate(workId, { scope, ...(voiceChoice ? { voice_id: voiceChoice } : {}), ...extra }))
+  return act(() => backend().generate(workId, { scope, ...(selected ? { voice_id: selected } : {}), ...extra }))
     .then((ok) => { if (ok && !backend().demo) app.set({ voiceChoice: "" }); void reloadActivity(); return ok; });
 }
 export const stop = (): Promise<boolean> => act(() => backend().stop(app.get().workId));
 
-/** 選んだ声は、次に「作る」を押したときに一緒に送る（選んだだけでは何も作り直さない）。 */
+export async function changeNarration(body: { voice_id?: string; use_cast?: boolean }): Promise<void> {
+  const { workId, savingVoice } = app.get();
+  const save = backend().narration;
+  if (!save || savingVoice) return;
+  app.set({ savingVoice: true, playing: null });
+  try {
+    const work = await save(workId, body);
+    if (workId === app.get().workId) { setWork(work); app.set({ actionError: null }); }
+    void reloadWorks();
+  } catch (error) { app.set({ actionError: error }); }
+  finally { app.set({ savingVoice: false }); }
+}
+
 export async function chooseVoice(voiceId: string): Promise<void> {
   const work = app.get().work;
   if (!work || voiceId === (app.get().voiceChoice || work.voice_id)) return;
@@ -243,7 +298,8 @@ export async function chooseVoice(voiceId: string): Promise<void> {
   if (!backend().demo && work.chapters_done > 0 && voiceId !== work.voice_id
     && !(await confirmDialog({ title: t("voice.changeTitle"), body: t("voice.changeBody", { n: work.chapters_done }), confirmLabel: t("voice.changeConfirm") }))) return;
   backend().speaker?.stop();
-  app.set({ voiceChoice: voiceId, playing: null });
+  if (backend().demo) app.set({ voiceChoice: voiceId, playing: null });
+  else if (work.id === app.get().workId) await changeNarration({ voice_id: voiceId });
 }
 
 export async function resolveAttention(itemId: string, options?: { reading?: string; sameKind?: boolean }): Promise<boolean> {
@@ -278,7 +334,7 @@ export async function deleteWork(work: Pick<WorkSummary, "id" | "title">): Promi
   void reloadWorks();
 }
 
-export function play(index: number | null): void {
+export function play(index: number | null, point?: import("./api").ListeningPoint): void {
   backend().speaker?.stop();
-  app.set({ playing: index });
+  app.set({ playing: index, seekLine: undefined, seekPoint: point, ...(index === null ? { immersive: false, sleepUntil: 0 } : {}) });
 }

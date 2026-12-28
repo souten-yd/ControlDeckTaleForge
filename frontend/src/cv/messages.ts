@@ -5,6 +5,7 @@ import { registerMessages } from "@forge/kit";
  *  「候補」＝保存する前に聞き比べる声、「参照音声」＝声の元にする録音、「読み直し」＝別の声で作り直しになる台詞。 */
 registerMessages({
   ja: {
+    "cv.direction": "{n} 件の台詞の長さ・句読点・語尾から作った話し方の案です。年齢・性別は初期値です。人物に合わせて調整してください。",
     "cv.studio.title": "CV スタジオ",
     "cv.studio.for": "「{name}」の声",
     "cv.studio.replacing": "「{name}」を作り直す",
@@ -90,6 +91,8 @@ registerMessages({
     "cv.save.shelf": "置く棚",
     "cv.save.note": "メモ",
     "cv.save.do": "保存する",
+    "cv.save.narrator": "保存してこの本のナレーターにする",
+    "cv.save.default": "保存して既定のナレーターにする",
     "cv.save.andAssign": "保存して「{name}」の声にする",
     "cv.save.replace": "この声に差し替える",
     "cv.save.replaceBody": "「{name}」の声を、選んだ候補に差し替えます。名前・棚・配役（{n} 人）はそのままで、その人物の台詞は新しい声で読み直しになります。",
@@ -157,7 +160,7 @@ registerMessages({
     "library.tab.voices": "声 {n}",
     "library.tab.voicesPlain": "声",
     "voice.castNone": "人物の声は「人物と声」で決められます。決めた人物の台詞は、その声で読みます。",
-    "voice.castSome": "{n} 人の人物に声を決めてあります。その人物の台詞は、決めた声で読みます。",
+    "voice.castSome": "{n} 人の人物に声を決めてあります。",
     "error.voice_rights_required": "先に、音声の種類を選んで「権利を確かめました」にチェックを入れてください。",
     "error.reference_too_large": "音声ファイルが大きすぎます（20 MB まで）。",
     "error.reference_unreadable": "この音声は読み取れませんでした。WAV・MP3・M4A などで試してください。",
@@ -187,6 +190,7 @@ registerMessages({
     "error.cast_conflict": "ほかの画面で配役が変わっていました。読み直してから、もう一度選んでください。",
   },
   en: {
+    "cv.direction": "Suggested delivery from the length, punctuation and endings of {n} quotes. Age and gender are defaults. Adjust them for this character.",
     "cv.studio.title": "CV studio",
     "cv.studio.for": "Voice for {name}",
     "cv.studio.replacing": "Remaking “{name}”",
@@ -272,6 +276,8 @@ registerMessages({
     "cv.save.shelf": "Shelf",
     "cv.save.note": "Note",
     "cv.save.do": "Save",
+    "cv.save.narrator": "Save as this book’s narrator",
+    "cv.save.default": "Save as the default narrator",
     "cv.save.andAssign": "Save and use for {name}",
     "cv.save.replace": "Replace with this voice",
     "cv.save.replaceBody": "“{name}” gets the chosen candidate. Its name, shelf and cast ({n}) stay; those characters' lines are read again in the new voice.",
@@ -339,7 +345,7 @@ registerMessages({
     "library.tab.voices": "Voices {n}",
     "library.tab.voicesPlain": "Voices",
     "voice.castNone": "Choose character voices in People & voices; their lines are then read in those voices.",
-    "voice.castSome": "{n} character(s) have their own voice and are read in it.",
+    "voice.castSome": "{n} character(s) have their own voice.",
     "error.voice_rights_required": "Choose what the recording is and confirm the rights first.",
     "error.reference_too_large": "The audio file is too large (up to 20 MB).",
     "error.reference_unreadable": "This audio could not be read. Try WAV, MP3 or M4A.",

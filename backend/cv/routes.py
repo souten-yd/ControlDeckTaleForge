@@ -26,6 +26,7 @@ class DraftIn(BaseModel):
 
 
 class SaveIn(BaseModel):
+    narrator: str | None = Field(default=None, max_length=64)
     name: str | None = Field(default=None, max_length=120)
     shelf: str | None = Field(default=None, max_length=20)   # library | series
     series_id: str | None = Field(default=None, max_length=64)

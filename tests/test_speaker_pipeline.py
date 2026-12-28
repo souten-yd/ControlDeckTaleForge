@@ -78,6 +78,21 @@ class Analysis(Base):
         self.assertTrue(all(l["reveal_utt"] for l in old))
         self.assertEqual(st["summary"]["provenance"], {"fake": True})
 
+    def test_guide_reaches_the_model_by_stage_and_is_recorded(self):
+        from backend.speakers import hintbook
+        st = self.analyse()
+        self.assertEqual(st["summary"]["hintbook"], hintbook.VERSION)
+        self.assertEqual(st["config"]["hintbook"], hintbook.VERSION)
+        systems = []
+        for request in self.ai.calls:
+            system, user = request["messages"]
+            self.assertEqual((system["role"], user["role"]), ("system", "user"))
+            self.assertEqual(system["content"].count("【話者判定ヒントブック】"), 1)
+            self.assertNotIn("【話者判定ヒントブック】", user["content"])
+            systems.append(system["content"])
+        for task in ("K1", "K3_MERGE", "QL2_NEW", "D_SCAN", "T_TRACK"):
+            self.assertTrue(any(s.endswith(hintbook.SUFFIXES[task]) for s in systems), task)
+
     def test_unsure_lines_become_attention_lowest_first(self):
         self.analyse()
         att = self.c.get(self.base() + "/attention").json()

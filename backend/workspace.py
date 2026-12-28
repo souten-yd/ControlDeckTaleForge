@@ -161,9 +161,7 @@ class Workspace:
                 or (FAKE_VOICES[0]["id"] if self.fake else ""))
 
     def voices(self) -> dict:
-        """The narrator choices. SonicForge's voice list is not a declared delegation yet
-        (`sonic.voice.list` is absent from addon.json and a delegation needs a Host Job), so the
-        real answer is the one configured default voice; the fake offers two to exercise the picker."""
+        """Saved CVs plus any legacy default. Importing a SonicForge voice runs in CV Studio."""
         saved = [{"id": v["voice_id"], "name": v["name"], "cv_id": v["id"]} for v in self.cv_voices_fn()["voices"]] if self.cv_voices_fn else []
         if self.fake:
             return {"source": "fake", "voices": FAKE_VOICES + saved, "default": self.default_voice()}
@@ -173,17 +171,121 @@ class Workspace:
 
     def work_prefs(self, work_id: str) -> dict:
         saved = self.store.get_prefs(self.owner, f"work:{work_id}")
-        return {"voice_id": str(saved.get("voice_id") or ""), "batch_size": int(saved.get("batch_size") or 50),
+        return {"edits": saved.get("edits", {}), "chapter": saved.get("chapter"),
+                "use_cast": saved.get("use_cast"), "voice_id": str(saved.get("voice_id") or ""), "batch_size": int(saved.get("batch_size") or 50),
                 "pause_ms": int(saved.get("pause_ms") if saved.get("pause_ms") is not None else 350),
-                "scope": saved.get("scope") if saved.get("scope") in ("first", "all") else "first"}
+                "scope": saved.get("scope") if saved.get("scope") in ("first", "all", "chapter") else "first"}
 
-    def gen_settings(self, work_id: str) -> generate.GenerateSettings | None:
+    def set_narration(self, work_id: str, voice_id: str | None, use_cast: bool | None) -> dict:
+        """Change the render plan without altering character bindings or deleting cached audio."""
+        self._book(work_id)
+        with self._lock:
+            self._require_idle(work_id)
+            wp = self.work_prefs(work_id)
+            if voice_id is not None:
+                if not any(v["id"] == voice_id for v in self.voices()["voices"]):
+                    raise WorkspaceError("voice_required")
+                wp["voice_id"] = voice_id
+            if use_cast is not None:
+                wp["use_cast"] = use_cast
+            self.store.set_prefs(self.owner, f"work:{work_id}", wp)
+        return self.detail(work_id)
+
+    def effective_cast(self, work_id: str, voices: dict) -> dict:
+        gs = self.gen_settings(work_id, cast_voices=voices)
+        if gs is None:
+            return {} if self.work_prefs(work_id)["use_cast"] is False else voices
+        return {i: v for i, v in gs.voices.items() if v != gs.narrator_voice_id}
+
+    def gen_settings(self, work_id: str, *, cast_voices=None) -> generate.GenerateSettings | None:
         wp = self.work_prefs(work_id)
         voice = wp["voice_id"] or self.default_voice()
         if not voice:
             return None
+        voices = {} if wp["use_cast"] is False else (self.voice_map_fn(work_id) if cast_voices is None else dict(cast_voices))
+        takes = {}
+        if wp["edits"]:
+            for chapter in self._plan(work_id)["per"]:
+                for u in chapter:
+                    edit = wp["edits"].get(self._span(u))
+                    if edit:
+                        takes[u["id"]] = edit["take"]
+                        if edit["voice"]:
+                            voices[u["id"]] = edit["voice"]
         return generate.GenerateSettings(narrator_voice_id=voice, batch_size=wp["batch_size"], pause_ms=wp["pause_ms"],
-                                         voices=self.voice_map_fn(work_id))
+                                         voices=voices, takes=takes)
+
+    @staticmethod
+    def _span(u):
+        return f"{u['start']}:{u['end']}"
+
+    speaker_names_fn = staticmethod(lambda work_id, index: {})
+
+    def _listening(self, work_id, plan):
+        saved = self.store.get_prefs(self.owner, f"listen:{work_id}")
+        if not saved:
+            return {}
+        chapters = plan["book"]["chapters"]
+        for point in [saved.get("position"), *saved.get("marks", [])]:
+            if point:
+                point["chapter"] = _chapter_at(chapters, point["anchor"])
+        return saved
+
+    def save_listening(self, work_id, patch):
+        with self._lock:
+            if self.store.get_work(self.owner, work_id) is None:
+                raise WorkspaceError("not_found", status=404)
+            plan = self._plan(work_id)
+            for point in [patch.get("position"), *patch.get("marks", [])]:
+                if point is None:
+                    continue
+                ci = point["chapter"]
+                if ci >= len(plan["per"]) or not any(u["start"] == point["anchor"] for u in plan["per"][ci]):
+                    raise WorkspaceError("invalid_request")
+            saved = {**self._listening(work_id, plan), **patch}
+            self.store.set_prefs(self.owner, f"listen:{work_id}", saved)
+            return saved
+
+    def script(self, work_id, index):
+        gs = self.gen_settings(work_id)
+        path = self._chapter_file(work_id, index, gs)
+        us = self._plan(work_id)["per"][index]
+        names = self.speaker_names_fn(work_id, index)
+        voices = {v["id"]: v["name"] for v in self.voices()["voices"]}
+        lines, cursor = [], 0
+        try:
+            for u in us:
+                with wave.open(str(generate.audio_path(self.root, work_id, u, gs)), "rb") as clip:
+                    rate = clip.getframerate()
+                    frames = clip.getnframes()
+                    # ffmpeg can write an unknown length to a non-seekable WAV stream.
+                    if frames > 0x10000000:
+                        frames = len(clip.readframes(frames)) // (clip.getnchannels() * clip.getsampwidth())
+                vid = generate.voice_of(u, gs)
+                lines.append({"id": u["id"], "anchor": u["start"], "text": u["text"], "kind": u["kind"], "start": cursor / rate,
+                              "can_correct": u["id"] in names, "speaker": names.get(u["id"]), "voice": voices.get(vid) or "",
+                              "edited": u["id"] in gs.takes})
+                cursor += frames + rate * gs.pause_ms // 1000
+        except (OSError, EOFError, wave.Error):
+            raise WorkspaceError("chapter_failed", status=409)
+        return {"revision": path.stem, "lines": lines}
+
+    def _retake(self, work_id, wp, edit):
+        ci = edit["chapter"]
+        if edit["revision"] != self.chapter_audio(work_id, ci).stem:
+            raise WorkspaceError("cast_conflict", status=409)
+        u = next((u for u in self._plan(work_id)["per"][ci] if u["id"] == edit["line"]), None)
+        if not u:
+            raise WorkspaceError("not_found", status=404)
+        key = self._span(u)
+        if edit["reset"]:
+            wp["edits"].pop(key, None)
+        else:
+            vid = edit["voice_id"]
+            if vid and not any(v["id"] == vid for v in self.voices()["voices"]):
+                raise WorkspaceError("voice_required")
+            wp["edits"][key] = {"take": uuid.uuid4().hex, "voice": vid or wp["edits"].get(key, {}).get("voice")}
+        wp["chapter"] = ci
 
     voice_map_fn = staticmethod(lambda work_id: {})   # CV studio: utterance id -> voice id of the cast (set by the app)
     cv_voices_fn = None                                # CV studio: the saved voices, offered to the narrator as well
@@ -306,12 +408,12 @@ class Workspace:
 
     def _edit(self, work_id: str, change) -> dict:
         """Apply `change(book)` and save. Refused while narration is running (ids would shift under it)."""
-        if self.running(work_id):
-            raise WorkspaceError("busy", status=409)
-        book = self._book(work_id)
-        change(book)
-        self.store.save_book(self.owner, work_id, book)
-        self._plans.pop(work_id, None)
+        with self._lock:
+            self._require_idle(work_id)
+            book = self._book(work_id)
+            change(book)
+            self.store.save_book(self.owner, work_id, book)
+            self._plans.pop(work_id, None)
         return self.detail(work_id)
 
     def resolve_attention(self, work_id: str, item_id: str, *, reading: str | None = None,
@@ -366,8 +468,17 @@ class Workspace:
         return self._edit(work_id, change)
 
     def delete_work(self, work_id: str) -> None:
-        if self.running(work_id):
+        with self._lock:
+            self._delete_work(work_id)
+
+    def _require_idle(self, work_id: str) -> None:
+        """Called under _lock before changing the audio or removing an export's inputs."""
+        export = self._exports.get(work_id)
+        if self.running(work_id) or (export and export.is_alive()):
             raise WorkspaceError("busy", status=409)
+
+    def _delete_work(self, work_id: str) -> None:
+        self._require_idle(work_id)
         if not self.store.delete_work(self.owner, work_id):
             raise WorkspaceError("not_found", status=404)
         self._plans.pop(work_id, None)
@@ -449,6 +560,8 @@ class Workspace:
         scope = run["scope"] if alive else wp["scope"]
         real = [i for i, us in enumerate(per) if us]
         target = first_target(per) if scope == "first" else real
+        if scope == "chapter" and wp["chapter"] in real:
+            target = [wp["chapter"]]
         pending = [i for i in target if states[i] != "done"]
         if alive and pending:
             states[pending[0]] = "running"
@@ -487,8 +600,14 @@ class Workspace:
             "attention": sum(not it["resolved"] for it in items),
             "attention_items": [{k: v for k, v in it.items() if k != "pos"} for it in items],
             "chapters": [{"index": i, "title": c["title"], "part": c.get("part"), "chars": c["end"] - c["start"],
+                          "anchor": per[i][0]["start"] if per[i] else None,
                           "utterances": len(per[i]), "state": states[i]} for i, c in enumerate(book["chapters"])],
             "voice_id": gs.narrator_voice_id if gs else "",
+            "use_cast": wp["use_cast"],
+            "listening": self._listening(work_id, plan),
+            "preview_chapters": len(first_target(per)),
+            "voice_pinned": bool(wp["voice_id"]),
+            "cast_lines": sum(v != gs.narrator_voice_id for v in gs.voices.values()) if gs else 0,
             "settings": {"batch_size": wp["batch_size"], "pause_ms": wp["pause_ms"]},
             "progress": {
                 "state": state, "scope": scope,
@@ -507,8 +626,12 @@ class Workspace:
 
     def summary(self, work_id: str) -> dict:
         d = self.detail(work_id)
+        position = d["listening"].get("position")
+        target = position["chapter"] if position else next((ch["index"] for ch in d["chapters"] if ch["utterances"]), None)
+        playable = target is not None and d["chapters"][target]["state"] == "done"
         return {k: d[k] for k in ("id", "title", "created", "state", "chars", "chapters_total", "chapters_done",
-                                  "attention", "fake_audio")} | {"progress": d["progress"]}
+                                  "attention", "fake_audio")} | {"progress": d["progress"], "has_position": bool(position),
+                                                              "playable": playable, "finished": bool(position and position.get("book_end"))}
 
     def list(self) -> list[dict]:
         out = []
@@ -520,16 +643,27 @@ class Workspace:
     # ------------------------------------------------------------ narration runner
 
     def start(self, work_id: str, scope: str, *, voice_id: str | None = None, batch_size: int | None = None,
-              pause_ms: int | None = None, host_auth: str | None = None) -> dict:
+              pause_ms: int | None = None, host_auth: str | None = None, edit: dict | None = None,
+              rebuild_line: str | None = None) -> dict:
         """`host_auth`: the Authorization value the Host put on this request (short-lived). It is used once,
         to open the Host Job; the run then holds only that job's own credential (memory only)."""
-        if scope not in ("first", "all"):
+        if scope not in ("first", "all", "chapter"):
             raise WorkspaceError("invalid_request")
         self._book(work_id)
         with self._lock:
-            if self.running(work_id):
-                raise WorkspaceError("busy", status=409)
+            self._require_idle(work_id)
             wp = self.work_prefs(work_id)
+            if scope == "chapter":
+                if rebuild_line is not None:
+                    ci = next((i for i, rows in enumerate(self._plan(work_id)["per"])
+                               if any(u["id"] == rebuild_line and u["kind"] == "dialogue" for u in rows)), None)
+                    if ci is None:
+                        raise WorkspaceError("not_found", status=404)
+                    wp["chapter"] = ci
+                elif edit:
+                    self._retake(work_id, wp, edit)
+                elif wp["scope"] != "chapter" or wp["chapter"] not in range(len(self._plan(work_id)["per"])):
+                    raise WorkspaceError("invalid_request")
             wp["scope"] = scope
             if voice_id is not None:
                 wp["voice_id"] = voice_id.strip()[:200]
@@ -537,12 +671,16 @@ class Workspace:
                 wp["batch_size"] = max(1, min(int(batch_size), generate.BATCH_MAX))
             if pause_ms is not None:
                 wp["pause_ms"] = max(0, min(int(pause_ms), 3000))
+            if not wp["voice_id"]:
+                wp["voice_id"] = self.default_voice()
+            if not wp["voice_id"]:
+                raise WorkspaceError("voice_required")
+            host_job = None if self.fake else self._open_host_job(work_id, host_auth)
             self.store.set_prefs(self.owner, f"work:{work_id}", wp)
             gs = self.gen_settings(work_id)
             if gs is None:
                 raise WorkspaceError("voice_required")
             stop = threading.Event()
-            host_job = None if self.fake else self._open_host_job(work_id, host_auth)
             thread = threading.Thread(target=self._run, args=(work_id, scope, gs, stop, host_job), daemon=True,
                                       name=f"taleforge-narrate-{work_id[:8]}")
             self._runs[work_id] = {"thread": thread, "stop": stop, "scope": scope}
@@ -609,8 +747,11 @@ class Workspace:
             job_id = ""
         status, error, result = "failed", "narration failed", None
         try:
+            chapters = first_target(self._plan(work_id)["per"]) if scope == "first" else "all"
+            if scope == "chapter":
+                chapters = [self.work_prefs(work_id)["chapter"]]
             r = generate.run(self.store, self.owner, work_id, delegation, fetch_audio, gs, self.root, job_id,
-                             chapters=first_target(self._plan(work_id)["per"]) if scope == "first" else "all",
+                             chapters=chapters,
                              should_stop=should_stop, progress=progress)
             ok = all(c["ok"] for c in r["chapters"]) and not r["aborted"]
             status = "canceled" if r["stopped"] else "succeeded" if ok else "failed"
@@ -632,8 +773,10 @@ class Workspace:
     # ------------------------------------------------------------ results
 
     def chapter_audio(self, work_id: str, index: int) -> Path:
+        return self._chapter_file(work_id, index, self.gen_settings(work_id))
+
+    def _chapter_file(self, work_id, index, gs):
         plan = self._plan(work_id)
-        gs = self.gen_settings(work_id)
         if gs is None or not 0 <= index < len(plan["per"]):
             raise WorkspaceError("not_found", status=404)
         path = generate.chapter_path(self.root, work_id, index, plan["per"][index], gs)
@@ -650,7 +793,8 @@ class Workspace:
         if work is None or gs is None:
             raise WorkspaceError("not_found", status=404)
         parts = [generate.chapter_path(self.root, work_id, ci, us, gs) for ci, us in enumerate(plan["per"])]
-        ready = [p.name for p in parts if p.exists()]
+        ready = [item for ch, p in zip(plan["book"]["chapters"], parts, strict=True) if p.exists()
+                 for item in (p.name, ch["title"])]
         if not ready:
             raise WorkspaceError("nothing_to_export", status=409)
         title = clean_title(work["title"])
@@ -680,10 +824,10 @@ class Workspace:
         return {"state": "interrupted" if job["state"] == "interrupted" else "none", "error": None}
 
     def start_m4b(self, work_id: str) -> dict:
-        if self.running(work_id):
-            raise WorkspaceError("busy", status=409)
-        out, title, gs, key = self._m4b_target(work_id)
         with self._lock:
+            if self.running(work_id):
+                raise WorkspaceError("busy", status=409)
+            out, title, gs, key = self._m4b_target(work_id)
             t = self._exports.get(work_id)
             if not out.exists() and not (t and t.is_alive()):
                 job = jobs.create(self.store, self.owner, work_id, "export", f"export:{work_id}:{key}", key, total=1)

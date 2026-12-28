@@ -1,7 +1,7 @@
 /** 「人物と声」（M1）の状態と操作。サーバーが正で、ここは写しを持つだけ（操作のたびに読み直す）。 */
 import { createStore, describeError, t, toast } from "@forge/kit";
 import { backend } from "../api";
-import { app, isRunning } from "../state";
+import { app, isRunning, refreshAfterCorrection } from "../state";
 import { computeProgress } from "./progress";
 import type {
   AnalysisProgress, AnalysisStatus, AttentionKind, Character, ContextPiece, CorrectBody, Estimate, Evidence, Impact, LedgerEntry, RawLine, Ref, Series, Stage,
@@ -39,7 +39,7 @@ export type Undo =
   | { kind: "split"; who: Ref; parent: Ref }
   | { kind: "policy"; who: Ref; policy: VoicePolicy; before: VoicePolicy };
 export interface FixNote { qid: string; name: string; rebuild: Impact; suspects: number; reverted?: boolean }
-export interface FixState { items: Line[]; at: number; note: FixNote | null; fromQueue: boolean; done: number }
+export interface FixState { fromScript?: { id: string; edited: boolean }; items: Line[]; at: number; note: FixNote | null; fromQueue: boolean; done: number }
 export interface SeriesState { open: boolean; list: Series[]; currentId: string | null | undefined; ledger: LedgerEntry[] | null; busy: boolean }
 
 interface CastState {
@@ -262,9 +262,9 @@ async function loadContext(line: Line): Promise<void> {
   if (cast.get().workId === workId) cast.set((s) => ({ context: { ...s.context, [line.qid]: pieces } }));
 }
 
-export function openFix(items: Line[], at: number, fromQueue: boolean): void {
+export function openFix(items: Line[], at: number, fromQueue: boolean, fromScript?: FixState["fromScript"]): void {
   if (!items.length) return;
-  cast.set({ fix: { items, at: Math.max(0, Math.min(at, items.length - 1)), note: null, fromQueue, done: 0 }, error: null });
+  cast.set({ fix: { fromScript, items, at: Math.max(0, Math.min(at, items.length - 1)), note: null, fromQueue, done: 0 }, error: null });
   void loadContext(items[cast.get().fix!.at]);
 }
 /** 要対応を、確信度の低い順に 1 件ずつ。 */
@@ -279,7 +279,7 @@ export function moveFix(at: number): void {
 
 async function afterChange(): Promise<void> {
   cast.set({ context: {} });
-  try { await refreshResults(); } catch (error) { cast.set({ error }); }
+  try { await Promise.all([refreshResults(), refreshAfterCorrection(cast.get().workId)]); } catch (error) { cast.set({ error }); }
   const fix = cast.get().fix;
   if (fix) void loadContext(fix.items[fix.at]);
 }

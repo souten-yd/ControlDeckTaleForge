@@ -181,6 +181,38 @@ class Import(Base):
 class Narration(Base):
     hold = ("sonic.generate.batch",)
 
+    def test_retake_survives_disconnect_restart_and_refreshes_only_this_chapter(self):
+        self.fake.hold.clear()
+        wid = self.book()
+        path = f"/api/works/{wid}"
+        self.c.post(path + "/generate", json={"scope": "all"})
+        self.ws.wait(wid)
+        self.c.post(path + "/m4b")
+        self.ws.wait_m4b(wid)
+        self.assertEqual(self.c.get(path + "/m4b").status_code, 200)
+        first = self.ws.chapter_audio(wid, 0)
+        script = self.c.get(path + "/chapters/1/script").json()
+        edit = {"chapter": 1, "line": script["lines"][1]["id"], "revision": script["revision"], "voice_id": "fake-narrator-2"}
+        self.fake.hold.add("sonic.generate.batch")
+        self.cut_off("POST", path + "/generate", json.dumps({"edit": edit}).encode(), headers=[(b"content-type", b"application/json")])
+        self.assertTrue(self.fake.entered.wait(5))
+        self.assertIn(("narration", "running"), self.kinds())
+        self.assertEqual(self.c.put(path + "/narration", json={"use_cast": False}).status_code, 409)
+        old = self.fake
+        self.fake = Gate()
+        self.fakes.append(self.fake)
+        self.boot()
+        self.assertEqual(self.c.get(path).json()["progress"]["scope"], "chapter")
+        self.assertEqual(self.c.get(path).json()["progress"]["state"], "paused")
+        self.c.post(path + "/generate", json={"scope": "chapter"})
+        self.ws.wait(wid)
+        old.release.set()
+        self.assertEqual(self.ws.chapter_audio(wid, 0), first)
+        self.assertEqual(self.c.get(path).json()["m4b"]["state"], "none")
+        self.assertEqual(self.c.get(path + "/chapters/1/script").json()["lines"][1]["voice"], "偽の声 B（試験用）")
+        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(len(self.fake.calls[0]["body"]["items"]), 1)
+
     def test_narration_and_m4b_run_without_the_page_and_survive_a_cut_request_and_a_restart(self):
         wid = self.book()
         self.cut_off("POST", f"/api/works/{wid}/generate", json.dumps({"scope": "all"}).encode(), headers=[(b"content-type", b"application/json")])

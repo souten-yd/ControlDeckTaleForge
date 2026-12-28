@@ -2,6 +2,8 @@
 changes accuracy, so re-measure on a real model first (docs/06 §3). Output formats are tab-separated lines.
 """
 
+from .hintbook import SUFFIXES
+
 QL2 = 'あなたは日本語小説の台詞の話者を判定する。与えられた「本文」の中の、対象の台詞（⟦q0001⟧ の印が付いた「」『』の中身）それぞれについて、誰が言ったかを人物一覧から選ぶ。\n手がかり: 地の文の「と○○は言った」型、直前直後の主語、会話の交互（二人の会話は話者が入れ替わる）、呼びかけ（「○○さん」と呼ばれた人は話し手ではなく相手）、一人称・口調・敬語、場面にいる人物。\n決まり:\n- speaker は人物一覧の name のどれかをそのまま書く。大勢が同時に言ったなら MULTI、台詞でなく語句や書名の引用なら NONE、どうしても決められないなら UNKNOWN。\n- 一覧にない人物が話している場合は、本文の呼び名を書く。\n- 自信は 0〜1（明示された所は高く、推測は低く）。\n出力は対象の台詞ごとに 1 行、タブ区切りで `q0001<TAB>人物名<TAB>0.9`。対象の台詞を順にすべて。説明は書かない。'
 
 C5_WIDE = 'あなたは日本語小説の台詞の話者を決める。「本文」は広い範囲で、判定の対象の台詞には ⟦TARGET⟧ の印が付いている（他の台詞の印は消してある）。人物一覧と、近くの台詞の現在の割り当て（参考。誤りもある）を見て、対象の台詞を言った人物を決める。\n手がかり: 地の文の「と○○は言った」、会話の交互、呼びかけ（呼ばれた人は話者でない）、一人称・口調、場面にいる人物。\n出力は 1 行だけ、タブ区切りで `人物名<TAB>自信(0〜1)`。人物名は一覧の name をそのまま。一覧に無い人物なら `NEW:本文での呼び名`、どうしても決められなければ `UNKNOWN`。説明は書かない。'
@@ -29,3 +31,19 @@ T_REJUDGE = 'あなたは日本語小説の台詞の話者を決める。「本�
 # C5 round 0 uses QL2 with its "not in the list" rule replaced (a new person is written `NEW:name`).
 QL2_NEW = QL2.replace(QL2[QL2.index("- 一覧に"):].split("\n")[0], "- 一覧に無い人物が話している場合は `NEW:本文での呼び名` と書く（一覧の人物の別の呼び方かもしれないときは一覧の name を選ぶ）。決められない台詞は UNKNOWN。")
 assert "NEW:" in QL2_NEW
+
+# Keep the evaluated base instructions intact. The guide is part of the actual system message,
+# including its cache key, token estimate and all retries, before the user's book is appended.
+
+K1 += SUFFIXES["K1"]
+K3_MERGE += SUFFIXES["K3_MERGE"]
+K3_DISGUISE += SUFFIXES["K3_DISGUISE"]
+K3_DIS_MERGE += SUFFIXES["K3_DIS_MERGE"]
+QL2_NEW += SUFFIXES["QL2_NEW"]
+C5_WIDE += SUFFIXES["C5_WIDE"]
+C5_NEW += SUFFIXES["C5_NEW"]
+D_SCAN += SUFFIXES["D_SCAN"]
+D_MERGE += SUFFIXES["D_MERGE"]
+D_JUDGE += SUFFIXES["D_JUDGE"]
+T_TRACK += SUFFIXES["T_TRACK"]
+T_REJUDGE += SUFFIXES["T_REJUDGE"]

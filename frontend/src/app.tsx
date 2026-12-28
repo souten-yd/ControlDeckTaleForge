@@ -28,7 +28,7 @@ function App() {
   const castOpen = cast.use((state) => state.open);
   const stopAsked = cast.use((state) => state.stopAsked);
   // CV スタジオは、どこから開いても同じ 1 枚（戻るで元の画面へ）。
-  const studioOpen = cv.use((state) => state.studio.open) && view !== "settings";
+  const studioOpen = cv.use((state) => state.studio.open);
   const activity = app.use((state) => state.activity);
   // ナビの数は、サーバーで動いている作業と、利用者を待っている作業（どの画面にいても分かる）。
   const active = activity ? activity.running + activity.attention : works.filter(isRunning).length || (isRunning(work) ? 1 : 0);
@@ -56,7 +56,7 @@ function App() {
       {!studioOpen && view === "create" && <CreateView />}
       {!studioOpen && view === "library" && <LibraryView />}
       {!studioOpen && view === "activity" && (statusView ? statusView() : <ActivityView />)}
-      {view === "settings" && <SettingsView />}
+      {!studioOpen && view === "settings" && <SettingsView />}
       <AttentionSheet />
       <RenameSheet />
       <FixSheet work={work} />
