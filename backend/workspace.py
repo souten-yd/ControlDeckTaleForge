@@ -591,6 +591,7 @@ class Workspace:
             "attention": sum(not it["resolved"] for it in items),
             "attention_items": [{k: v for k, v in it.items() if k != "pos"} for it in items],
             "chapters": [{"index": i, "title": c["title"], "part": c.get("part"), "chars": c["end"] - c["start"],
+                          "anchor": per[i][0]["start"] if per[i] else None,
                           "utterances": len(per[i]), "state": states[i]} for i, c in enumerate(book["chapters"])],
             "voice_id": gs.narrator_voice_id if gs else "",
             "use_cast": wp["use_cast"],
@@ -616,8 +617,12 @@ class Workspace:
 
     def summary(self, work_id: str) -> dict:
         d = self.detail(work_id)
+        position = d["listening"].get("position")
+        target = position["chapter"] if position else next((ch["index"] for ch in d["chapters"] if ch["utterances"]), None)
+        playable = target is not None and d["chapters"][target]["state"] == "done"
         return {k: d[k] for k in ("id", "title", "created", "state", "chars", "chapters_total", "chapters_done",
-                                  "attention", "fake_audio")} | {"progress": d["progress"], "has_position": bool(d["listening"].get("position"))}
+                                  "attention", "fake_audio")} | {"progress": d["progress"], "has_position": bool(position),
+                                                              "playable": playable, "finished": bool(position and position.get("book_end"))}
 
     def list(self) -> list[dict]:
         out = []

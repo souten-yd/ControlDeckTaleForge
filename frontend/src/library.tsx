@@ -42,8 +42,8 @@ function WorkRow({ work }: { work: WorkSummary }) {
           { id: "delete", label: t("fk.delete"), icon: "trash", tone: "danger", disabled: isRunning(work), onSelect: () => void deleteWork(work) },
         ]} />
       </Row>}>
-      {backend().script && work.chapters_done > 0 && <Button icon="play" size="sm" data-tf-library-play onClick={() => void listen()}>
-        {t(work.has_position ? "read.resume" : "read.play")}
+      {backend().script && work.playable && <Button icon="play" size="sm" data-tf-library-play onClick={() => void listen()}>
+        {t(work.finished ? "read.again" : work.has_position ? "read.resume" : "read.play")}
       </Button>}
       {isRunning(work) && <Progress value={p.utterances_target ? p.utterances_done / p.utterances_target : null} />}
     </ListItem>

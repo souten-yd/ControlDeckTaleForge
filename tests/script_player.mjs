@@ -1,3 +1,4 @@
+import { embedded } from "./script_embedded.mjs";
 // Companion to script_player.py. A fresh browser context never opens the installed application.
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
@@ -38,8 +39,11 @@ try {
   await page.locator("[data-tf-add-mark]").click();
   assert.equal((await saved).status(), 200);
   await closePanel();
+  const atChapterEnd = page.waitForResponse(r => r.url().endsWith("/listening") &&
+    r.request().postDataJSON()?.position?.chapter === 2 && r.request().postDataJSON()?.position?.seconds === 0);
   await audio.evaluate(a => { a.currentTime = a.duration - .15; return a.play(); });
   await page.waitForFunction(() => document.querySelector("[data-tf-audio]")?.ended);
+  assert.equal((await atChapterEnd).status(), 200);
   assert.match(await page.locator("h2").innerText(), /星を渡る夜/);
   await page.locator("[data-tf-tool=marks]").click();
   await page.locator(".tf-mark button").first().click();
@@ -75,9 +79,18 @@ try {
   await line.filter({ hasText: "個別収録" }).waitFor();
   assert.match(await line.innerText(), /澪[\s\S]*千景/);
   await audio.evaluate(a => { a.currentTime = a.duration - 0.18; return a.play(); });
+  const finished = page.waitForResponse(r => r.url().endsWith("/listening") &&
+    r.request().postDataJSON()?.position?.book_end === true);
   await page.locator("h2").filter({ hasText: "夜明け" }).waitFor();
+  const point = (await (await finished).json()).position;
+  assert.equal(point.seconds, 0);
+  assert.equal(point.chapter, 0);
+  await page.getByRole("button", { name: /章一覧/ }).click();
+  await page.locator("[data-tf-resume]").filter({hasText:"もう一度聴く"}).click();
+  await page.locator("h2").filter({hasText:"冒頭"}).waitFor();
   assert.deepEqual(errors, []);
   console.log("PASS script player: correction, chapter rebuild, custom CV, 320px, next chapter");
+  await embedded(browser, process.argv[2]);
 } finally {
   await browser.close();
 }

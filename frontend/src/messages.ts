@@ -5,6 +5,7 @@ import { registerMessages } from "@forge/kit";
 registerMessages({
   ja: {
     "read.follow": "再生中の行に戻る",
+    "read.again": "もう一度聴く",
     "read.resume": "続きから聴く",
     "read.full": "全画面",
     "read.exit": "縮小",
@@ -281,6 +282,7 @@ registerMessages({
   },
   en: {
     "read.follow": "Follow playback",
+    "read.again": "Listen again",
     "read.resume": "Resume",
     "read.full": "Full screen",
     "read.exit": "Exit full screen",

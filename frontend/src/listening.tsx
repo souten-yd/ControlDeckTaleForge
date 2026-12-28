@@ -22,7 +22,7 @@ export function Resume({ work }: { work: WorkDetail }) {
   const p = work.listening?.position;
   if (!p || !backend().script || work.chapters[p.chapter]?.state !== "done") return null;
   return <button className="tf-resume" data-tf-resume onClick={() => play(p.chapter, p)}>
-    <b>▶　{t("read.resume")}</b><span>{work.chapters[p.chapter].title} · {clock(p.seconds)}</span>
+    <b>▶　{t(p.book_end ? "read.again" : "read.resume")}</b><span>{work.chapters[p.chapter].title} · {clock(p.seconds)}</span>
   </button>;
 }
 
@@ -123,6 +123,13 @@ export function Controls({ work, index, audio, script, next, autoStart }: {
     }
     function pause() { update(); remember(); }
     function end() {
+      // Even when the sleep timer stops playback, resume at the next text, never the final syllable.
+      const following = work.chapters.find(c => c.index > index && c.state !== "empty");
+      const target = following ?? first;
+      if (target?.anchor != null) {
+        last = el.currentTime;
+        save({ position: { chapter: target.index, anchor: target.anchor, seconds: 0, offset: 0, book_end: !following } });
+      }
       const opts = latest.current;
       if (opts.until === -1) { app.set({ sleepUntil: 0 }); return; }
       if (opts.until > 0 && Date.now() >= opts.until) { app.set({ sleepUntil: 0 }); return; }

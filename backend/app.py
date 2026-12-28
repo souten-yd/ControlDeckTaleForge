@@ -61,6 +61,7 @@ class GenerateIn(BaseModel):
 
 
 class ListeningPoint(BaseModel):
+    book_end: bool | None = None
     anchor: int = Field(ge=0)
     chapter: int = Field(ge=0)
     offset: float = Field(ge=0, le=86400, allow_inf_nan=False)

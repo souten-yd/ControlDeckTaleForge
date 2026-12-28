@@ -6,10 +6,10 @@ import { createRestCv, type CvApi } from "./cv/api";
 export type { AttentionItem };
 
 export type ChapterState = "none" | "running" | "done" | "failed" | "empty";
-export interface ChapterInfo { index: number; title: string; part: string | null; chars: number; utterances: number; state: ChapterState }
+export interface ChapterInfo { anchor?: number | null; index: number; title: string; part: string | null; chars: number; utterances: number; state: ChapterState }
 export type RunState = "idle" | "running" | "stopping" | "paused" | "failed" | "done";
 export type Scope = "first" | "all" | "chapter";
-export interface ListeningPoint { chapter: number; anchor: number; seconds: number; offset: number }
+export interface ListeningPoint { book_end?: boolean; chapter: number; anchor: number; seconds: number; offset: number }
 export interface Listening { volume?: number; position?: ListeningPoint; marks?: ListeningPoint[]; size?: number; speed?: number; continuous?: boolean }
 export interface ScriptLine { anchor: number; can_correct: boolean; id: string; start: number; kind: string; speaker: string | null; text: string; voice: string; edited: boolean }
 export interface ChapterScript { revision: string; lines: ScriptLine[] }
@@ -32,6 +32,8 @@ export interface Progress {
 export type WorkState = "imported" | "generating" | "paused" | "partial" | "done" | "failed";
 export interface WorkSummary {
   has_position?: boolean;
+  playable?: boolean;
+  finished?: boolean;
   id: string; title: string; created: number; state: WorkState; chars: number;
   chapters_total: number; chapters_done: number; attention: number; fake_audio: boolean; progress: Progress;
   /** 話者の解析の状態と要対応の数（本の一覧・詳細だけに付く）。 */
