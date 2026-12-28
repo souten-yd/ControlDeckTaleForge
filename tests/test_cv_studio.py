@@ -115,11 +115,24 @@ class Making(Base):
         from backend.cv.direction import directions
         sample = [("c1", str(i), "秘密です！", True) for i in range(4)]
         sample += [("c2", "1", "秘密です！", True)] * 5 + [("c2", str(i), "未確認", False) for i in range(8)]
-        advice = directions(sample)
+        advice, _ = directions((*row, 0) for row in sample)
         self.assertEqual(set(advice), {"c1"})
         self.assertEqual(advice["c1"]["quotes"], 4)
         self.assertIn("丁寧", advice["c1"]["caption"])
         self.assertNotIn("秘密", advice["c1"]["caption"])
+
+    def test_matching_directions_diverge_only_across_reliable_adjacent_turns(self):
+        from backend.cv.direction import directions
+        rows = [(person, str(i), "架空の台詞。", True, 1) for i, person in enumerate("abababab")]
+        rows += [("c", str(i), "架空の台詞。", True, 2) for i in range(4)]
+        rows += [("b", "x", "前", True, 2), ("b", "x", "後", False, 2), ("a", "y", "声", True, 2)]
+        rows += [("a", "z", "前", True, 2), ("b", "z", "後", True, 2)]
+        advice, pairs = directions(rows)
+        self.assertEqual(pairs, {("a", "b"): 7})
+        self.assertEqual(advice["a"], dict(caption=advice["c"]["caption"], quotes=5))
+        self.assertEqual(advice["b"]["quotes"], 4)
+        self.assertNotEqual(advice["a"]["caption"], advice["b"]["caption"])
+        self.assertEqual(directions(rows), (advice, pairs))
 
     def test_save_narrator_from_studio_without_browser_followup(self):
         work = self.book()

@@ -866,9 +866,14 @@ class CvService:
         for lb in labels:
             s = voice.subject(lb, chars, order)
             lines[s] = lines.get(s, 0) + 1
-        text = {u["id"]: u["text"] for u in utts}
-        advice = directions((voice.subject(lb, chars, order), lb["qid"], text[lb["utt_id"]],
-                             lb["human"] or not lb["attention"]) for lb in labels if lb["utt_id"] in text)
+        def examples():
+            for lb in labels:
+                if lb["utt_id"] in order:
+                    u = utts[order[lb["utt_id"]]]
+                    person = voice.subject(lb, chars, order)
+                    yield (person if person in chars else None, lb["qid"], u["text"],
+                           lb["human"] or not lb["attention"], u["chapter"])
+        advice, _ = directions(examples())
         sid = self.speakers.repo.series_of(work_id)
         series = self.speakers.repo.get_series(sid) if sid else None
         rows = []

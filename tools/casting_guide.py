@@ -38,6 +38,7 @@ def work_section(work, number):
     voices = {r["id"]: html.escape(r["cv"]["name"]) for r in roles if r["cv"]}
     by_quote = {}
     examples = []
+    role_quotes = collections.defaultdict(set)
     offset = 0
     while True:
         page = read(base + f"lines?offset={offset}&limit=1000")
@@ -45,14 +46,19 @@ def work_section(work, number):
             key = row["qid"]
             item = by_quote.setdefault(key, [row["chapter"] + 1, (row["speaker"] or {}).get("id"), False])
             item[2] |= bool(row["needs_attention"])
-            examples.append((row["voice_subject"], key, row["text"], row["human"] or not row["needs_attention"]))
+            subject = row["voice_subject"]
+            if subject in by_id:
+                role_quotes[subject].add(key)
+            examples.append((subject if subject in by_id else None, key, row["text"],
+                             row["human"] or not row["needs_attention"], row["chapter"]))
         offset += len(page["lines"])
         if offset >= page["total"]:
             break
         if not page["lines"]:
             raise RuntimeError("incomplete speaker page")
-    advice = directions(examples)
-    count = collections.Counter(s for _, s, _ in by_quote.values() if s in by_id)
+    advice, pairs = directions(examples)
+    count = collections.Counter({s: len(qids) for s, qids in role_quotes.items()})
+    anchors = {s: f"role-{number}-{i}" for i, s in enumerate(count)}
     pending = collections.Counter(ch for ch, _, flag in by_quote.values() if flag)
     unknown = sum(s == "_unknown" for _, s, _ in by_quote.values())
     where = collections.defaultdict(list)
@@ -63,22 +69,27 @@ def work_section(work, number):
     top = sum(n for _, n in count.most_common(5))
     def names(ids):
         return " ／ ".join(sorted(by_id[i] for i in ids))
+    def links(pair):
+        return " ／ ".join(f'<a href="#{anchors[s]}">{by_id[s]}</a>' for s in pair)
     def role(s, n):
         conflicts = [html.escape(k) for k, v in shared.items() if s in v]
         tip = advice.get(s)
         hint = f'<details><summary>演技案 · {tip["quotes"]} 件</summary>{tip["caption"]}</details>' if tip else ""
-        return (f'<tr><td>{by_id[s]}</td><td>{n:,}</td><td>{voices.get(s,"未配役")}{hint}</td>'
+        return (f'<tr id="{anchors[s]}"><td>{by_id[s]}</td><td>{n:,}</td><td>{voices.get(s,"未配役")}{hint}</td>'
                 f'<td>{"、".join(conflicts) or "―"}</td></tr>')
     return f"""
 <section><small>BOOK {number:02d}　/　{work['chapters_total']} 区分</small>
 <h2>{html.escape(work['title'])}</h2>
 <p class="stat">台詞 {total:,}　·　要確認 {sum(pending.values()):,}　·　話者不明 {unknown:,}</p>
-<p>個人に割り当てた台詞は {sum(count.values()):,} 件、発話する人物は {len(count)} 人。上位 5 人で {top:,} 件を占めます。
+<p>配役対象の台詞は延べ {sum(count.values()):,} 件、声を割り当てる人物は {len(count)} 人。上位 5 人で {top:,} 件を占めます。
 まずナレーターと上位の人物を聞き比べ、次に掛け合いの相手を追加します。1 件だけの人物は {sum(n == 1 for n in count.values())} 人です。</p>
 <h3>ナレーターと人物の声</h3>
 <p>ナレーター案は、声量を一定に保ち、語尾を落ち着かせた明瞭な語り。台詞に入る前に短く間を取ります。
 配役表の演技案は要確認を除いた台詞または手直し済みの台詞が 4 件以上ある場合に、その長さ・句読点・語尾から作りました。
 声質・年齢・性別を推定したものではありません。掛け合う二人が似ていれば、片方の話速や響きを変えて聴き比べます。</p>
+<h3>先に聴き比べる組み合わせ</h3>
+<p>同じ章で別の人物の台詞が続いた回数です。要確認の発言を挟む場合は除きます。直接の会話とは限りません。演技案が重なる場合は響きの違いを提案しています。声を採用する前に実際の音で確認してください。</p>
+<ol>{''.join(f'<li>{links(pair)}　·　{n:,} 回</li>' for pair,n in pairs.most_common(10))}</ol>
 <h3>確認する順番</h3>
 <p>要確認が多い章から並べました。章番号は冒頭を含む章一覧の位置、通番は本全体の台詞の順番です。分割された長台詞は 1 件として数えます。</p>
 {''.join(f'<details><summary>章一覧の {ch} 番目　·　{n} 件</summary><p>' + '<br>'.join(where[ch]) + '</p></details>' for ch,n in pending.most_common()) or '<p>要確認なし。高確信の行も抽出して聴きます。</p>'}
@@ -96,7 +107,7 @@ GUIDE = """<!doctype html><html lang="ja"><meta charset="utf-8">
 <style>
 *{box-sizing:border-box}body{margin:auto;background:#f5f2ec;color:#242933;font:16px/1.85 system-ui,sans-serif;max-width:860px;padding:clamp(10px,3vw,36px)}
 header,section{padding:clamp(16px,4vw,44px);border:1px solid #dcd6ca;border-radius:14px;margin-bottom:20px;background:#fffefa;overflow-wrap:anywhere}
-header{background:#151f30;color:#f4eee3}h1,h2,h3{font-family:"Noto Serif CJK JP",serif;font-weight:500;line-height:1.5}
+a{color:#785221}tr:target{background:#faebcb;scroll-margin-top:25vh}header{background:#151f30;color:#f4eee3}h1,h2,h3{font-family:"Noto Serif CJK JP",serif;font-weight:500;line-height:1.5}
 h1{font-size:clamp(23px,5vw,40px)}h2{margin-top:6px}h3{border-left:3px solid #ae8750;padding-left:12px;margin-top:1.6em}
 small,.stat,b{color:#795624}small{letter-spacing:.14em}header small{color:#ebcd96}
 details{padding:10px 0;border-top:1px solid #ded8ca}summary{cursor:pointer;font-weight:600}
@@ -113,7 +124,7 @@ th:nth-child(2){width:17%}tr:nth-child(even){background:#f8f5ed}a{color:#f2d9a7}
 <h3>読む声は合っていて、発音や間がおかしい</h3><p>アクセントや息継ぎの崩れは同じ声で再収録。固有名詞の読みが繰り返し違うならルビと読み辞書を確認します。「生」のような多義語を本全体で一律に置き換えないでください。聞き比べは同じ音量で、直前の行から始めます。</p>
 <h3>一人が二役に聞こえる</h3><p>本名、名字、愛称、役職を並べ、同じ場面に別人として出てこないか確認します。「先生」「兄さん」は複数人を指します。重複表は調査の入口です。呼び名だけで統合しません。変装は正体の声、見かけ別、正体判明後に切り替える方法から選び、判明の前後を聴きます。</p>
 <h3>短い応酬と地の文</h3><p>「うん」「えっ」の往復で、途中の独白、第三者の割り込み、同じ人の連続発言を探します。会話の始まりと終わり、章境界、長い台詞を分けた継ぎ目も確認します。看板や手紙の引用には無理に個人を割り当てません。</p>
-<h3>確信度の落とし穴</h3><p>青空文庫 3 作の保存応答をヒント導入前の処理で再生すると 967 件中 900 件が正解。確信度 0.9 以上で話者を判定した 921 件にも誤りが 53 件ありました。各主要人物について、最初の発言・短い返事・長台詞・終盤の発言を一つずつ聴きます。この評価を手元の作品の正解率には使えません。</p>
+<h3>確信度の落とし穴</h3><p>青空文庫 3 作の旧モデルの保存結果では、名前の表記を変えると 967 件のうち正解から誤りに変わったものが 83 件、逆に正解になったものが 25 件ありました。83 件のうち 59 件は話者が明示されない台詞です。表記変更後は確信度 0.9 以上でも話者を判定した 885 件中 91 件が誤りでした。呼び名が切り替わった直後は、前後の発言に戻って、誰が何に答えたかを確認します。各主要人物について、最初の発言・短い返事・長台詞・終盤の発言を一つずつ聴きます。この評価を手元の作品の正解率には使えません。</p>
 <h3>書き出し前の最終確認</h3><p>冒頭で声と間を確認し、残りの章を作ります。全章がそろってから M4B を作成。再収録後は改めて書き出し、章数、頭切れ、末尾の欠け、声量の差、章送り、修正行を再生して確認します。</p></section>"""
 
 
