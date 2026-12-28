@@ -53,6 +53,7 @@ class LineEdit(BaseModel):
 
 class GenerateIn(BaseModel):
     edit: LineEdit | None = None
+    rebuild_line: str | None = Field(default=None, min_length=1, max_length=120)
     scope: str = "first"                       # "first" (default: one chapter) | "all"
     voice_id: str | None = Field(default=None, max_length=200)
     batch_size: int | None = Field(default=None, ge=1, le=50)
@@ -265,6 +266,10 @@ def create_app(settings: Settings, store: Store | None = None,
         auth = request.headers.get("authorization")
         if request.headers.get("x-control-deck-addon-id") != "tale-forge":
             auth = None
+        if body.rebuild_line is not None:
+            if body.edit or body.scope != "chapter":
+                raise WorkspaceError("invalid_request")
+            return ws.start(work_id, "chapter", rebuild_line=body.rebuild_line, host_auth=auth)
         if body.edit:
             return ws.start(work_id, "chapter", edit=body.edit.model_dump(), host_auth=auth)
         return ws.start(work_id, body.scope, voice_id=body.voice_id, batch_size=body.batch_size,
@@ -279,8 +284,11 @@ def create_app(settings: Settings, store: Store | None = None,
         return JSONResponse(ws.script(work_id, index), headers={"Cache-Control": "private, no-store"})
 
     @app.get("/api/works/{work_id}/chapters/{index}/audio")
-    def chapter_audio(work_id: str, index: int):
-        return FileResponse(ws.chapter_audio(work_id, index), media_type="audio/wav",
+    def chapter_audio(work_id: str, index: int, rev: str | None = None):
+        path = ws.chapter_audio(work_id, index)
+        if rev is not None and rev != path.stem:
+            raise WorkspaceError("cast_conflict", status=409)
+        return FileResponse(path, media_type="audio/wav",
                             headers={"Cache-Control": "private, no-store"})
 
     @app.post("/api/works/{work_id}/m4b")

@@ -143,6 +143,14 @@ export async function reloadAll(): Promise<void> {
   if (app.get().workId) void loadCast(app.get().workId);
 }
 
+export async function refreshAfterCorrection(id: string): Promise<void> {
+  const work = await backend().detail(id);
+  if (app.get().workId !== id) return;
+  if (app.get().playing !== null) play(null);
+  setWork(work);
+  void reloadWorks();
+}
+
 export async function openWork(id: string, show = true): Promise<void> {
   try {
     setWork(await backend().detail(id));

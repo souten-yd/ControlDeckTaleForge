@@ -9,7 +9,7 @@ export type ChapterState = "none" | "running" | "done" | "failed" | "empty";
 export interface ChapterInfo { index: number; title: string; part: string | null; chars: number; utterances: number; state: ChapterState }
 export type RunState = "idle" | "running" | "stopping" | "paused" | "failed" | "done";
 export type Scope = "first" | "all" | "chapter";
-export interface ScriptLine { id: string; start: number; kind: string; speaker: string | null; text: string; voice: string; edited: boolean }
+export interface ScriptLine { can_correct: boolean; id: string; start: number; kind: string; speaker: string | null; text: string; voice: string; edited: boolean }
 export interface ChapterScript { revision: string; lines: ScriptLine[] }
 export interface Narration { voice_id?: string; use_cast?: boolean }
 export interface Progress {
@@ -60,7 +60,7 @@ export interface ActivityItem {
 }
 export interface Activity { items: ActivityItem[]; running: number; attention: number }
 export interface VoiceList { source: "fake" | "default" | "browser"; voices: { id: string; name: string; cv_id?: string }[]; default: string }
-export interface GenerateBody { scope: Scope; edit?: { chapter: number; revision: string; line: string; voice_id?: string; reset?: boolean }; voice_id?: string; batch_size?: number; pause_ms?: number }
+export interface GenerateBody { scope: Scope; rebuild_line?: string; edit?: { chapter: number; revision: string; line: string; voice_id?: string; reset?: boolean }; voice_id?: string; batch_size?: number; pause_ms?: number }
 export interface UiPrefs { expert: boolean; locale: string; narrator_voice_id: string; /** 話者の判定に使う LLM の alias。空なら ControlDeck の既定。 */ llm_model: string }
 /** ControlDeck に登録された手元の LLM。 */
 export interface LlmModel { alias: string; display_name: string; runtime: string; loaded: boolean; thinking: boolean; vision: boolean; context_tokens: number | null }

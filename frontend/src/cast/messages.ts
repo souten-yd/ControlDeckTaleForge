@@ -182,6 +182,9 @@ registerMessages({
     "cast.fix.noteRebuild": "別の声で読み直すのは {lines} 行",
     "cast.fix.noteSuspects": "周りの {n} 件を候補に足しました（自動では変えていません）。",
     "cast.fix.keys": "キーボード: 1〜6 で選ぶ・← → で前後へ",
+    "cast.fix.listen": "訂正箇所を聴く",
+    "cast.fix.rebuild": "作り直して聴く",
+    "cast.fix.keepTake": "この行の個別収録は残ります。配役の声に戻すには台本で個別収録を解除してください。",
     "cast.fix.onlyThis": "決まるのはこの台詞だけです。出来上がった後でも直せ、直した所だけ作り直します。",
     "cast.fix.cleared": "話者の要対応はすべて済みました",
 
@@ -418,6 +421,9 @@ registerMessages({
     "cast.fix.noteRebuild": "Lines re-read by a different voice: {lines}",
     "cast.fix.noteSuspects": "{n} nearby lines were added as candidates (not changed automatically).",
     "cast.fix.keys": "Keyboard: 1–6 to choose · ← → to move",
+    "cast.fix.listen": "Listen here",
+    "cast.fix.rebuild": "Rebuild and listen",
+    "cast.fix.keepTake": "This line keeps its custom take. Reset the take in the script to use the assigned voice.",
     "cast.fix.onlyThis": "Only this line changes. You can fix lines after the audiobook is made; only what you fixed is created again.",
     "cast.fix.cleared": "No speakers left to check",
 

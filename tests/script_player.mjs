@@ -1,0 +1,43 @@
+// Companion to script_player.py. A fresh browser context never opens the installed application.
+import assert from "node:assert/strict";
+import { chromium } from "playwright";
+import { existsSync } from "node:fs";
+
+const browser = await chromium.launch({
+  executablePath: process.env.TF_CHROME || (existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : undefined),
+  args: ["--disable-gpu"],
+});
+try {
+  const page = await browser.newPage({ locale: "ja-JP", viewport: { width: 320, height: 844 } });
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto("http://127.0.0.1:" + Number(process.argv[2]) + "/");
+  await page.getByText("ライブラリ", { exact: true }).first().click();
+  await page.getByText("月白の航路", { exact: true }).first().click();
+  await page.locator('[data-tf-play="1"]').click();
+  const line = page.locator('[data-tf-line="4"]');
+  const audio = page.locator("audio[data-tf-audio]");
+  await line.click();
+  await audio.evaluate(a => a.pause());
+  assert.match(await line.innerText(), /遥人[\s\S]*千景/);
+  await page.locator("[data-tf-correct]").click();
+  assert.equal(await page.locator("mark").innerText(), "「あの星が消える前に、港へ帰ろう」");
+  await page.locator('[data-tf-pick="澪"]').click();
+  await page.locator("[data-tf-correct-listen]").click();
+  await page.locator('[data-tf-line="4"][aria-current=true]').waitFor();
+  await audio.evaluate(a => a.pause());
+  assert.match(await line.innerText(), /澪[\s\S]*花音/);
+  await page.locator("[data-tf-retake]").click();
+  await page.locator("[data-tf-line-voice]").selectOption({ label: "千景" });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await page.locator("[data-tf-record]").click();
+  await line.filter({ hasText: "個別収録" }).waitFor();
+  assert.match(await line.innerText(), /澪[\s\S]*千景/);
+  await audio.evaluate(a => { a.currentTime = a.duration - 0.18; return a.play(); });
+  await page.locator("h2").filter({ hasText: "夜明け" }).waitFor();
+  assert.deepEqual(errors, []);
+  console.log("PASS script player: correction, chapter rebuild, custom CV, 320px, next chapter");
+} finally {
+  await browser.close();
+}

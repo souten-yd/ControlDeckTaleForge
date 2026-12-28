@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Badge, Button, Chips, EmptyState, ErrorNotice, ExpertOnly, Field, Progress, Row, Select, Sheet, Stack, TextInput, t, useLocale } from "@forge/kit";
+import { app, generate, isRunning } from "../state";
 import type { WorkDetail } from "../api";
 import type { Character, ContextPiece, Ref } from "./api";
 import {
@@ -217,10 +218,22 @@ export function FixSheet({ work }: { work: WorkDetail | null }) {
   if (!fix || !line || !work) return null;
   const left = fix.items.filter((item) => item.attention && !item.human).length;
   const note = fix.note;
+  const origin = fix.fromScript;
+  const ready = work.chapters[line.chapter]?.state === "done";
+  const listen = async () => {
+    if (!origin || busy) return;
+    closeFix();
+    const ok = ready || await generate("chapter", { rebuild_line: origin.id });
+    if (ok && app.get().workId === work.id) app.set({ playing: line.chapter, seekLine: origin.id });
+  };
   return (
     <Sheet open onClose={closeFix} title={t(fix.fromQueue ? "cast.fix.titleQueue" : "cast.fix.title", { i: fix.at + 1, n: fix.items.length })}
       footer={
-        <Row justify="between">
+        origin ? <Row justify="end" wrap>
+          <Button disabled={busy} onClick={closeFix}>{t("fk.close")}</Button>
+          {note && <Button variant="primary" data-tf-correct-listen disabled={busy || !!error || isRunning(work) || work.m4b?.state === "building"}
+            onClick={() => void listen()}>{t(ready ? "cast.fix.listen" : "cast.fix.rebuild")}</Button>}
+        </Row> : <Row justify="between">
           <Button icon="back" disabled={fix.at === 0} data-tf-fix-prev onClick={() => moveFix(fix.at - 1)}>{t("attention.prev")}</Button>
           <span className="fk-hint" data-tf-fix-left>{t("attention.left", { n: left })}</span>
           {fix.at < fix.items.length - 1
@@ -235,6 +248,7 @@ export function FixSheet({ work }: { work: WorkDetail | null }) {
           {note.suspects > 0 && ` ${t("cast.fix.noteSuspects", { n: note.suspects })}`}
         </p>
       )}
+      {origin?.edited && <p className="fk-hint">{t("cast.fix.keepTake")}</p>}
       <FixBody line={line} work={work} busy={busy} choose={choose} />
       {error ? <ErrorNotice error={error} /> : null}
       <p className="fk-hint tf-keys">{t("cast.fix.keys")}</p>

@@ -218,8 +218,8 @@ class Workspace:
     speaker_names_fn = staticmethod(lambda work_id, index: {})
 
     def script(self, work_id, index):
-        path = self.chapter_audio(work_id, index)
         gs = self.gen_settings(work_id)
+        path = self._chapter_file(work_id, index, gs)
         us = self._plan(work_id)["per"][index]
         names = self.speaker_names_fn(work_id, index)
         voices = {v["id"]: v["name"] for v in self.voices()["voices"]}
@@ -234,7 +234,7 @@ class Workspace:
                         frames = len(clip.readframes(frames)) // (clip.getnchannels() * clip.getsampwidth())
                 vid = generate.voice_of(u, gs)
                 lines.append({"id": u["id"], "text": u["text"], "kind": u["kind"], "start": cursor / rate,
-                              "speaker": names.get(u["id"]), "voice": voices.get(vid) or "",
+                              "can_correct": u["id"] in names, "speaker": names.get(u["id"]), "voice": voices.get(vid) or "",
                               "edited": u["id"] in gs.takes})
                 cursor += frames + rate * gs.pause_ms // 1000
         except (OSError, EOFError, wave.Error):
@@ -599,7 +599,8 @@ class Workspace:
     # ------------------------------------------------------------ narration runner
 
     def start(self, work_id: str, scope: str, *, voice_id: str | None = None, batch_size: int | None = None,
-              pause_ms: int | None = None, host_auth: str | None = None, edit: dict | None = None) -> dict:
+              pause_ms: int | None = None, host_auth: str | None = None, edit: dict | None = None,
+              rebuild_line: str | None = None) -> dict:
         """`host_auth`: the Authorization value the Host put on this request (short-lived). It is used once,
         to open the Host Job; the run then holds only that job's own credential (memory only)."""
         if scope not in ("first", "all", "chapter"):
@@ -610,10 +611,16 @@ class Workspace:
                 raise WorkspaceError("busy", status=409)
             wp = self.work_prefs(work_id)
             if scope == "chapter":
-                if edit:
-                    export = self._exports.get(work_id)
-                    if export and export.is_alive():
-                        raise WorkspaceError("busy", status=409)
+                export = self._exports.get(work_id)
+                if export and export.is_alive():
+                    raise WorkspaceError("busy", status=409)
+                if rebuild_line is not None:
+                    ci = next((i for i, rows in enumerate(self._plan(work_id)["per"])
+                               if any(u["id"] == rebuild_line and u["kind"] == "dialogue" for u in rows)), None)
+                    if ci is None:
+                        raise WorkspaceError("not_found", status=404)
+                    wp["chapter"] = ci
+                elif edit:
                     self._retake(work_id, wp, edit)
                 elif wp["scope"] != "chapter" or wp["chapter"] not in range(len(self._plan(work_id)["per"])):
                     raise WorkspaceError("invalid_request")
@@ -726,8 +733,10 @@ class Workspace:
     # ------------------------------------------------------------ results
 
     def chapter_audio(self, work_id: str, index: int) -> Path:
+        return self._chapter_file(work_id, index, self.gen_settings(work_id))
+
+    def _chapter_file(self, work_id, index, gs):
         plan = self._plan(work_id)
-        gs = self.gen_settings(work_id)
         if gs is None or not 0 <= index < len(plan["per"]):
             raise WorkspaceError("not_found", status=404)
         path = generate.chapter_path(self.root, work_id, index, plan["per"][index], gs)

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Badge, Button, ErrorNotice, Field, LazyAudio, Row, Select, Stack, t } from "@forge/kit";
+import { Badge, Button, describeError, Notice, toast, ErrorNotice, Field, LazyAudio, Row, Select, Stack, t } from "@forge/kit";
 import { backend, type ChapterScript, type WorkDetail } from "./api";
+import { cast, castRunning, groupLines, openFix, refreshResults } from "./cast/state";
 import { cv, loadShelves } from "./cv/state";
 import { app, generate, isRunning, play } from "./state";
 
@@ -19,7 +20,11 @@ export function ScriptPlayer({ work, index }: { work: WorkDetail; index: number 
   const shelf = cv.use(s => s.list);
   const sample = shelf?.voices.find(v => v.voice_id === voice);
   const line = script?.lines[active];
-  const next = work.chapters.find(c => c.index > index && c.state === "done");
+  const ahead = work.chapters.find(c => c.index > index && c.state !== "empty");
+  const next = ahead?.state === "done" ? ahead : undefined;
+  const [audioError, setAudioError] = useState(false);
+  const busy = isRunning(work) || work.m4b?.state === "building" || pending;
+  const analyzing = cast.use(s => castRunning(s.status));
   const seek = app.use(s => s.seekLine);
   useEffect(() => {
     let alive = true;
@@ -54,6 +59,22 @@ export function ScriptPlayer({ work, index }: { work: WorkDetail; index: number 
     start();
     return () => { cancelAnimationFrame(frame); el.removeEventListener("play", start); el.removeEventListener("seeked", sync); };
   }, [script]);
+  async function correct() {
+    if (!line || busy) return;
+    audio.current?.pause();
+    setPending(true);
+    try {
+      const [rows] = await Promise.all([backend().cast.lines(work.id, { quote_utt: line.id, limit: 1000 }), refreshResults()]);
+      if (app.get().workId !== work.id || app.get().playing !== index || cast.get().workId !== work.id) return;
+      const items = groupLines(rows.lines);
+      if (items.length !== 1 || rows.total !== rows.lines.length || !rows.lines.some(r => r.utt_id === line.id)) {
+        toast(t("script.audioError"), "danger");
+        return;
+      }
+      openFix(items, 0, false, { id: line.id, edited: line.edited });
+    } catch (e) { toast(describeError(e), "danger"); }
+    finally { setPending(false); }
+  }
   async function record(reset = false) {
     if (!script || !line || pending) return;
     setPending(true);
@@ -86,11 +107,16 @@ export function ScriptPlayer({ work, index }: { work: WorkDetail; index: number 
           </div>
           <audio className="fk-audio" ref={audio} controls autoPlay data-tf-audio
             onLoadedMetadata={e => { if (seek) e.currentTarget.currentTime = script.lines.find(l => l.id === seek)?.start ?? 0; }}
+            onEnded={() => { if (next && !cast.get().fix && !editing && !pending) play(next.index); }}
+            onError={() => setAudioError(true)}
             onPlay={() => setEditing(false)} src={backend().audioUrl!(work.id, index) + "?rev=" + encodeURIComponent(script.revision)} />
         </article>
+        {audioError && <Notice tone="warn">{t("script.audioError")}</Notice>}
         {line && !editing && <Row justify="between" wrap>
           <span className="fk-hint">{t("player.line", { i: active + 1, n: script.lines.length })}</span>
-          <Button icon="edit" data-tf-retake disabled={isRunning(work) || work.m4b?.state === "building"}
+          {line.can_correct && <Button size="sm" data-tf-correct disabled={busy || analyzing}
+            onClick={() => void correct()}>{t("script.correct")}</Button>}
+          <Button icon="edit" data-tf-retake disabled={busy}
             onClick={() => { audio.current?.pause(); setVoice(""); setEditing(true); }}>{t("script.edit")}</Button>
         </Row>}
         {line && editing && <Stack gap={2}>

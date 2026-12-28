@@ -134,6 +134,7 @@ function VoiceCard({ work }: { work: WorkDetail }) {
               </button>
             ))}
           </div>}
+          {!multi && !!work.cast_lines && <Notice tone="info">{t("voice.exceptions", { n: work.cast_lines })}</Notice>}
           {multi && !backend().demo && value && <Notice tone={work.cast_lines ? "info" : "warn"}>
             {t(work.cast_lines ? "voice.coverage" : "voice.noCast", { n: work.cast_lines ?? 0, total: work.utterances_total })}
           </Notice>}

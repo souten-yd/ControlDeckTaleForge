@@ -459,6 +459,35 @@ class Casting(Base):
         self.code(self.assign(self.w1, self.shiori, "nope"), 404, "unknown_cv")
         self.code(self.assign(self.w1, self.shiori, self.cv2["id"], expected_cv_id=None), 409, "cast_conflict")
 
+    def test_script_correction_loads_whole_quote_and_only_rebuilds_its_pieces(self):
+        long_text = "海から風が吹いている。" * 60
+        wid = self.book(BOOK1.replace("おはよう、父さん", long_text))
+        path = f"/api/works/{wid}"
+        one = self.person(wid, "汐里", [0, 2])
+        two = self.person(wid, "父", [1])
+        for cid, cv in [(one, self.cv1), (two, self.cv2)]:
+            self.ok(self.assign(wid, cid, cv["id"]))
+        def render(**extra):
+            self.ok(self.c.post(path + "/generate", json={"scope": "all", **extra}))
+            self.ws.wait(wid)
+            return self.ok(self.c.get(path + "/chapters/1/script"))["lines"]
+        lines = render()
+        parts = [ln for ln in lines if ln["speaker"] == "汐里"][:-1]
+        self.assertGreater(len(parts), 1)
+        last = parts[-1]["id"]
+        quote = self.ok(self.c.get(path + "/speakers/lines", params={"quote_utt": last}))
+        self.assertEqual("".join(r["text"] for r in quote["lines"]), long_text)
+        self.ok(self.c.put(path + "/speakers/lines/" + last, json={"speaker": two}))
+        self.assertNotEqual(self.ok(self.c.get(path))["chapters"][1]["state"], "done")
+        before = len(self.batches())
+        self.code(self.c.post(path + "/generate", json={"scope": "chapter", "rebuild_line": "missing"}), 404, "not_found")
+        updated = render(scope="chapter", rebuild_line=last)
+        self.assertEqual(self.ok(self.c.get(path))["progress"]["chapters_target"], 1)
+        self.assertEqual([ln["id"] for ln in updated if ln["speaker"] == "汐里"],
+                         [ln["id"] for ln in lines if ln["speaker"] == "汐里"][-1:])
+        calls = [i["input"] for b in self.batches()[before:] for i in b["body"]["items"]]
+        self.assertEqual(calls, [{"voice_id": self.cv2["voice_id"], "text": ln["text"]} for ln in parts])
+
     def test_script_sync_and_line_retakes(self):
         path = f"/api/works/{self.w1}"
         self.ok(self.assign(self.w1, self.shiori, self.cv1["id"]))
@@ -478,6 +507,14 @@ class Casting(Base):
         self.assertAlmostEqual(duration, cursor - .35, places=5)
         roles = [ln for ln in lines if ln["speaker"] == "汐里"]
         self.assertEqual(len(roles), 2)
+        self.assertTrue(all(ln["can_correct"] for ln in roles))
+        self.assertFalse(any(ln["can_correct"] for ln in lines if ln["kind"] == "narration"))
+        url = path + "/speakers/lines"
+        quote = self.ok(self.c.get(url, params={"quote_utt": roles[0]["id"]}))
+        self.assertEqual([row["utt_id"] for row in quote["lines"]], [roles[0]["id"]])
+        self.code(self.c.get(url, params={"quote_utt": "missing"}), 404, "not_a_line")
+        audio = path + "/chapters/1/audio?rev=" + first["revision"]
+        self.assertEqual(self.c.get(audio).status_code, 200)
         edit = {"chapter": 1, "line": roles[0]["id"], "revision": first["revision"], "voice_id": self.cv2["voice_id"]}
         for i in range(2):
             before = len(self.batches())
@@ -486,6 +523,7 @@ class Casting(Base):
             self.assertEqual([it["input"] for b in self.batches()[before:] for it in b["body"]["items"]],
                              [{"text": "おはよう、父さん", "voice_id": self.cv2["voice_id"]}])
             self.code(self.c.post(path + "/generate", json={"edit": edit}), 409, "cast_conflict")
+            self.code(self.c.get(audio), 409, "cast_conflict")
             current = self.ok(self.c.get(script))
             self.assertEqual([ln["id"] for ln in current["lines"] if ln["edited"]], [edit["line"]])
             edit.update(revision=current["revision"], voice_id=None)

@@ -402,8 +402,8 @@ class SpeakerService:
     def chapter_names(self, work_id, index):
         utts, _, chars, labels, _ = self._state(work_id)
         ids = {u["id"] for u in utts if u["chapter"] == index}
-        return {lb["utt_id"]: ref["name"] for lb in labels if lb["utt_id"] in ids
-                and lb["speaker"] not in ("_unknown", "_none") and (ref := self._ref(chars, lb["speaker"]))}
+        return {lb["utt_id"]: (ref["name"] if lb["speaker"] not in ("_unknown", "_none") else None)
+                for lb in labels if lb["utt_id"] in ids and (ref := self._ref(chars, lb["speaker"]))}
 
     def _line(self, u, lb, chars, order):
         return {"utt_id": u["id"], "qid": lb["qid"], "idx": lb["idx"], "chapter": u["chapter"], "text": u["text"],
@@ -412,11 +412,16 @@ class SpeakerService:
                 "needs_attention": lb["attention"], "suspect_from": lb.get("suspect_from"), "evidence": lb["evidence"],
                 "voice_subject": voice.subject(lb, chars, order)}
 
-    def lines(self, work_id, *, chapter=None, attention=None, speaker=None, human=None, offset=0, limit=200) -> dict:
+    def lines(self, work_id, *, quote_utt=None, chapter=None, attention=None, speaker=None, human=None, offset=0, limit=200) -> dict:
         utts, doc, chars, labels, order = self._state(work_id)
+        quote = doc.by_utt.get(quote_utt)
+        if quote_utt is not None and quote is None:
+            raise SpeakerError("not_a_line", status=404)
         by = {u["id"]: u for u in utts}
         out = []
         for lb in labels:
+            if quote and lb["utt_id"] not in quote.utt_ids:
+                continue
             u = by.get(lb["utt_id"])
             if u is None:
                 continue

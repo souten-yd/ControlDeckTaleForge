@@ -60,7 +60,7 @@ export interface RawLine {
 }
 /** `total` は発話の数、`quotes` は台詞（括弧 1 つ）の数。 */
 export interface LineList { total: number; quotes: number; offset?: number; lines: RawLine[] }
-export interface LineQuery { chapter?: number; attention?: boolean; speaker?: string; human?: boolean; offset?: number; limit?: number }
+export interface LineQuery { quote_utt?: string; chapter?: number; attention?: boolean; speaker?: string; human?: boolean; offset?: number; limit?: number }
 
 export type VoicePolicy = "identity" | "appearance_then_identity" | "per_persona";
 export interface Fingerprint { first_person: string[]; endings: string[]; example: string; lines: number }
