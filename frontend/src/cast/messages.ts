@@ -75,6 +75,9 @@ registerMessages({
     "cast.done.clean": "話者を調べ終わりました",
     "cast.done.failed": "話者の解析が止まりました",
 
+    "cast.guide": "LLM はヒントブックを参照し、呼び名の重複、発言と反応、会話の割り込み、変装の範囲を確認します。",
+    "cast.guideUsed": "話者判定ヒントブック {version} を判定指示に使用しました。",
+    "cast.guideOld": "以前の判定です。ヒントブックは新しく判定するときに使います。手直しした台詞は残ります。",
     "cast.summary": "台詞 {lines} 件・人物 {people} 人",
     "cast.attention.count": "話者の要対応 {n} 件",
     "cast.attention.notGate": "直さなくても作れます（不明な台詞はナレーターが読みます）。",
@@ -308,6 +311,9 @@ registerMessages({
     "cast.done.clean": "Speaker analysis finished",
     "cast.done.failed": "The speaker analysis stopped",
 
+    "cast.guide": "The model gets guidance on shared names, listeners’ reactions, interruptions and disguises.",
+    "cast.guideUsed": "Speaker guide {version} was included in the model instructions.",
+    "cast.guideOld": "Earlier analysis. A new analysis will include the speaker guide and keep your corrections.",
     "cast.summary": "{lines} lines · {people} characters",
     "cast.attention.count": "{n} speakers to check",
     "cast.attention.notGate": "You can create without fixing them (unknown lines are read by the narrator).",

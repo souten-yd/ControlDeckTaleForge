@@ -157,6 +157,7 @@ export function CvStudio() {
   const [base, setBase] = useState("");
   const [pick, setPick] = useState(0);
   const [name, setName] = useState(studio.replace?.name ?? (studio.seedName || studio.forPerson?.name) ?? "");
+  const advice = cv.use(s => s.castVoices?.characters.find(row => row.id === studio.forPerson?.id)?.direction);
   const personLines = cv.use((state) => state.castVoices?.characters.find((row) => row.id === state.studio.forPerson?.id)?.lines);
   const series = list?.series ?? [];
   const homeSeries = studio.replace?.series_id ?? studio.forPerson?.seriesId ?? "";
@@ -214,6 +215,7 @@ export function CvStudio() {
 
             {method === "description" && !blocked && (
               <>
+                {studio.forPerson && advice && <Notice tone="info">{t("cv.direction", { n: advice.quotes })}</Notice>}
                 <div className="tf-pair">
                   <Field label={t("cv.desc.gender")}>
                     <Chips label={t("cv.desc.gender")} value={gender} disabled={running}
@@ -242,7 +244,7 @@ export function CvStudio() {
                     <div className="tf-rows tf-scroll" role="listbox" aria-label={t("cv.existing.title")}>
                       {studio.sonic.map((item) => (
                         <button key={item.voice_id} type="button" role="option" aria-selected={base === item.voice_id} aria-pressed={base === item.voice_id} className="tf-rowbtn"
-                          disabled={!item.available || running} data-tf-cv-sonic={item.name} onClick={() => setBase(item.voice_id)}>
+                          disabled={!item.available || running} data-tf-cv-sonic={item.name} onClick={() => { setBase(item.voice_id); if (!studio.forPerson && !studio.replace) setName(item.name); }}>
                           <span className="tf-rowbtn-main"><b>{item.name || t("cv.existing.unnamed")}</b>{item.description && <small className="tf-clamp">{item.description}</small>}</span>
                           <span className="tf-rowbtn-side">
                             {item.on_shelf && <Badge>{t("cv.existing.onShelf")}</Badge>}
@@ -332,7 +334,7 @@ export function CvStudio() {
               {draft?.state === "ready" && draft.error && <ErrorNotice error={{ code: draft.error.code === "interrupted" ? "save_interrupted" : draft.error.code }} />}
               {saving && <div className="tf-pending" data-tf-cv-saving><p className="tf-text"><b>{t("cv.save.saving")}</b></p><Progress value={null} /><p className="fk-hint">{t("cv.run.leave")}</p></div>}
               <Button variant="primary" block disabled={!canSave} data-tf-cv-save onClick={save}>
-                {t(studio.replace ? "cv.save.replace" : studio.forPerson ? "cv.save.andAssign" : "cv.save.do", { name: studio.forPerson?.name ?? "" })}
+                {t(studio.narrator ? (studio.narrator === "default" ? "cv.save.default" : "cv.save.narrator") : studio.replace ? "cv.save.replace" : studio.forPerson ? "cv.save.andAssign" : "cv.save.do", { name: studio.forPerson?.name ?? "" })}
               </Button>
             </Stack>
           </Card>

@@ -34,7 +34,7 @@ export interface Candidate {
 /** ready ＝ 候補ができて利用者の選択を待っている。saving ＝ 選んだ後、サーバーが登録（と配役）を進めている。 */
 export type DraftState = "running" | "ready" | "saving" | "saved" | "failed" | "canceled";
 /** 作り始めたときの画面の文脈（割り当てる人物・作り直す声）。下書きと一緒にサーバーが持ち、開き直した画面が続きを出す。 */
-export interface DraftContext { for_person?: { work_id: string; id: string; name: string; series_id: string | null }; replace?: string }
+export interface DraftContext { narrator?: string; for_person?: { work_id: string; id: string; name: string; series_id: string | null }; replace?: string }
 export interface Draft {
   id: string; state: DraftState; method: CvMethod;
   input: { name?: string | null; description?: string | null; sample_text?: string | null; candidates?: number | null; variation?: number | null };
@@ -56,6 +56,7 @@ export interface DraftBody {
 export interface SaveBody {
   name?: string; shelf?: Shelf; series_id?: string | null; candidate?: number; note?: string; replace?: string;
   /** 保存に続けて、この人物に割り当てる（サーバーが続けて行う）。 */
+  narrator?: string;
   assign_to?: { work_id: string; character_id: string };
 }
 export interface PreviewState { state: "none" | "running" | "ready" | "failed"; error: { code: string } | null }
@@ -63,6 +64,8 @@ export interface Reference { upload_id: string; seconds: number; rights_basis: R
 /** SonicForge に既にある声。 */
 export interface SonicVoice { voice_id: string; name: string; method: string; description: string; available: boolean; on_shelf: boolean }
 export interface CastRow {
+  shared_names?: string[];
+  direction?: { caption: string; quotes: number };
   id: string; name: string; lines: number;
   cv: { id: string; name: string; rev: number; shelf: Shelf; series_id: string | null } | null;
   /** どこの配役が効いているか（シリーズ／この本だけ）。 */

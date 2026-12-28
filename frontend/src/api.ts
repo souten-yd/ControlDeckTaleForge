@@ -8,7 +8,10 @@ export type { AttentionItem };
 export type ChapterState = "none" | "running" | "done" | "failed" | "empty";
 export interface ChapterInfo { index: number; title: string; part: string | null; chars: number; utterances: number; state: ChapterState }
 export type RunState = "idle" | "running" | "stopping" | "paused" | "failed" | "done";
-export type Scope = "first" | "all";
+export type Scope = "first" | "all" | "chapter";
+export interface ScriptLine { id: string; start: number; kind: string; speaker: string | null; text: string; voice: string; edited: boolean }
+export interface ChapterScript { revision: string; lines: ScriptLine[] }
+export interface Narration { voice_id?: string; use_cast?: boolean }
 export interface Progress {
   state: RunState;
   scope: Scope;
@@ -38,6 +41,10 @@ export interface WorkDetail extends WorkSummary {
   attention_items: AttentionItem[];
   chapters: ChapterInfo[];
   voice_id: string;
+  use_cast?: boolean | null;
+  preview_chapters?: number;
+  voice_pinned?: boolean;
+  cast_lines?: number;
   settings: { batch_size: number; pause_ms: number };
   m4b_ready: boolean;
   /** M4B はサーバーのジョブが作る。ready になったら受け取れる。 */
@@ -53,7 +60,7 @@ export interface ActivityItem {
 }
 export interface Activity { items: ActivityItem[]; running: number; attention: number }
 export interface VoiceList { source: "fake" | "default" | "browser"; voices: { id: string; name: string; cv_id?: string }[]; default: string }
-export interface GenerateBody { scope: Scope; voice_id?: string; batch_size?: number; pause_ms?: number }
+export interface GenerateBody { scope: Scope; edit?: { chapter: number; revision: string; line: string; voice_id?: string; reset?: boolean }; voice_id?: string; batch_size?: number; pause_ms?: number }
 export interface UiPrefs { expert: boolean; locale: string; narrator_voice_id: string; /** 話者の判定に使う LLM の alias。空なら ControlDeck の既定。 */ llm_model: string }
 /** ControlDeck に登録された手元の LLM。 */
 export interface LlmModel { alias: string; display_name: string; runtime: string; loaded: boolean; thinking: boolean; vision: boolean; context_tokens: number | null }
@@ -94,6 +101,8 @@ export interface Backend {
   resolve(id: string, itemId: string, options?: { reading?: string; sameKind?: boolean }): Promise<WorkDetail>;
   renameChapter(id: string, index: number, title: string): Promise<WorkDetail>;
   mergeChapter(id: string, index: number): Promise<WorkDetail>;
+  script?(id: string, index: number): Promise<ChapterScript>;
+  narration?(id: string, body: Narration): Promise<WorkDetail>;
   generate(id: string, body: GenerateBody): Promise<WorkDetail>;
   stop(id: string): Promise<WorkDetail>;
   audioUrl?(id: string, index: number): string;
@@ -133,6 +142,8 @@ export function createRestBackend(): Backend {
     resolve: (id, itemId, options = {}) => api.post(`${work(id)}/attention`, { id: itemId, reading: options.reading ?? null, same_kind: Boolean(options.sameKind) }),
     renameChapter: (id, index, title) => api.put(`${work(id)}/chapters/${index}`, { title }),
     mergeChapter: (id, index) => api.post(`${work(id)}/chapters/${index}/merge`),
+    script: (id, index) => api.get(`${work(id)}/chapters/${index}/script`),
+    narration: (id, body) => api.put(`${work(id)}/narration`, body),
     generate: (id, body) => api.post(`${work(id)}/generate`, body),
     stop: (id) => api.post(`${work(id)}/stop`),
     audioUrl: (id, index) => api.url(`${work(id)}/chapters/${index}/audio`),

@@ -111,6 +111,28 @@ class Base(unittest.TestCase):
 
 
 class Making(Base):
+    def test_voice_direction_uses_distinct_trusted_quotes_and_never_copies_text(self):
+        from backend.cv.direction import directions
+        sample = [("c1", str(i), "秘密です！", True) for i in range(4)]
+        sample += [("c2", "1", "秘密です！", True)] * 5 + [("c2", str(i), "未確認", False) for i in range(8)]
+        advice = directions(sample)
+        self.assertEqual(set(advice), {"c1"})
+        self.assertEqual(advice["c1"]["quotes"], 4)
+        self.assertIn("丁寧", advice["c1"]["caption"])
+        self.assertNotIn("秘密", advice["c1"]["caption"])
+
+    def test_save_narrator_from_studio_without_browser_followup(self):
+        work = self.book()
+        for target in ("default", work):
+            d = self.draft(method="description", description="34歳の男性。深い低い声。", context={"narrator": target})
+            self.assertEqual(d["context"]["narrator"], target)
+            path = f"/api/cv/drafts/{d['id']}/save"
+            other = work if target == "default" else "default"
+            self.code(self.c.post(path, json={"name": "語り", "narrator": other}), 422, "invalid_request")
+            saved = self.ok(self.c.post(path, json={"name": "語り", "narrator": target}), 201)
+            self.assertEqual(self.ok(self.c.get("/api/works/" + work))["voice_id"], saved["voice_id"])
+            self.assertEqual(self.ws.work_prefs(work)["voice_id"], saved["voice_id"] if target == work else "")
+
     def test_fake_offers_every_way_and_says_it_is_fake(self):
         caps = self.ok(self.c.get("/api/cv/capabilities"))
         self.assertTrue(caps["fake"])
@@ -437,6 +459,63 @@ class Casting(Base):
         self.code(self.assign(self.w1, self.shiori, "nope"), 404, "unknown_cv")
         self.code(self.assign(self.w1, self.shiori, self.cv2["id"], expected_cv_id=None), 409, "cast_conflict")
 
+    def test_script_sync_and_line_retakes(self):
+        path = f"/api/works/{self.w1}"
+        self.ok(self.assign(self.w1, self.shiori, self.cv1["id"]))
+        self.ok(self.c.post(path + "/generate", json={"scope": "all"}))
+        self.ws.wait(self.w1)
+        script = path + "/chapters/1/script"
+        first = self.ok(self.c.get(script))
+        lines = first["lines"]
+        with wave.open(io.BytesIO(self.c.get(path + "/chapters/1/audio").content)) as wav:
+            duration = wav.getnframes() / wav.getframerate()
+        cursor = 0
+        from backend.generate import audio_path
+        for line, u in zip(lines, self.ws._plan(self.w1)["per"][1], strict=True):
+            self.assertAlmostEqual(line["start"], cursor, places=5)
+            with wave.open(str(audio_path(self.ws.root, self.w1, u, self.ws.gen_settings(self.w1))), "rb") as clip:
+                cursor += clip.getnframes() / clip.getframerate() + .35
+        self.assertAlmostEqual(duration, cursor - .35, places=5)
+        roles = [ln for ln in lines if ln["speaker"] == "汐里"]
+        self.assertEqual(len(roles), 2)
+        edit = {"chapter": 1, "line": roles[0]["id"], "revision": first["revision"], "voice_id": self.cv2["voice_id"]}
+        for i in range(2):
+            before = len(self.batches())
+            self.ok(self.c.post(path + "/generate", json={"edit": edit}))
+            self.ws.wait(self.w1)
+            self.assertEqual([it["input"] for b in self.batches()[before:] for it in b["body"]["items"]],
+                             [{"text": "おはよう、父さん", "voice_id": self.cv2["voice_id"]}])
+            self.code(self.c.post(path + "/generate", json={"edit": edit}), 409, "cast_conflict")
+            current = self.ok(self.c.get(script))
+            self.assertEqual([ln["id"] for ln in current["lines"] if ln["edited"]], [edit["line"]])
+            edit.update(revision=current["revision"], voice_id=None)
+        self.ok(self.c.post(path + "/generate", json={"edit": dict(edit, reset=True)}))
+        self.ws.wait(self.w1)
+        self.assertEqual(self.ok(self.c.get(script)), first)
+
+    def test_book_mode_preserves_two_roles_and_reuses_narration(self):
+        path = f"/api/works/{self.w1}"
+        self.ok(self.assign(self.w1, self.shiori, self.cv1["id"]))
+        self.ok(self.assign(self.w1, self.father, self.cv2["id"]))
+        self.code(self.c.put(path + "/narration", json={"voice_id": "missing"}), 422, "voice_required")
+        def choose(**body):
+            return self.ok(self.c.put(path + "/narration", json=body))
+
+        def render():
+            before = len(self.batches())
+            self.ok(self.c.post(path + "/generate", json={"scope": "all"}))
+            self.ws.wait(self.w1)
+            return [i["input"]["voice_id"] for b in self.batches()[before:] for i in b["body"]["items"]]
+
+        self.assertEqual(choose(use_cast=False)["cast_lines"], 0)
+        self.assertEqual(set(render()), {"voice:narrator"})
+        self.assertEqual(choose(use_cast=True)["cast_lines"], 3)
+        self.assertTrue(self.ok(self.c.get(path))["use_cast"])
+        self.assertCountEqual(render(), [self.cv1["voice_id"]] * 2 + [self.cv2["voice_id"]])
+        self.assertEqual(choose(use_cast=False)["state"], "done")
+        self.assertEqual(choose(voice_id=self.cv1["voice_id"], use_cast=True)["cast_lines"], 1)
+        self.assertEqual(self.ok(self.c.get(path))["voice_id"], self.cv1["voice_id"])
+
     def test_narration_reads_cast_lines_in_their_voice_and_a_change_remakes_only_those(self):
         self.ok(self.assign(self.w1, self.shiori, self.cv1["id"]))
         self.ok(self.c.post(f"/api/works/{self.w1}/generate", json={"scope": "all"}))
@@ -458,6 +537,21 @@ class Casting(Base):
         self.assertEqual([(i["voice_id"], i["text"]) for i in again],
                          [(self.cv2["voice_id"], "おはよう、父さん"), (self.cv2["voice_id"], "うん、とても")])
         self.assertEqual(self.ok(self.c.get(f"/api/works/{self.w1}"))["state"], "done")
+
+    def test_shared_alias_does_not_steal_or_replace_another_voice(self):
+        self.ok(self.assign(self.w1, self.shiori, self.cv1["id"]))
+        self.sv.update_character(self.w1, self.father, aliases=["汐里", "先生"])
+        self.sv.update_character(self.w1, self.shiori, aliases=["先生"])
+        rows = self.cast(self.w1)
+        self.assertIsNone(rows["父"]["cv"])
+        self.assertIn("汐里", rows["父"]["shared_names"])
+        self.ok(self.assign(self.w1, self.father, self.cv2["id"]))
+        self.assertEqual(self.cast(self.w1)["汐里"]["cv"]["id"], self.cv1["id"])
+        self.ok(self.c.post(f"/api/works/{self.w1}/speakers/ledger/sync"))
+        w2 = self.book(BOOK2)
+        self.ok(self.c.put(f"/api/works/{w2}/series", json={"series_id": self.sid}))
+        self.person(w2, "先生", [0])
+        self.assertIsNone(self.cast(w2)["先生"]["cv"])
 
     def test_the_next_volume_of_the_series_is_cast_without_asking(self):
         self.ok(self.assign(self.w1, self.shiori, self.cv1["id"]))

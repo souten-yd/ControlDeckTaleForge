@@ -1,15 +1,17 @@
+import { Narrator } from "./narrator";
+import { ScriptPlayer } from "./script";
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import {
   Badge, Button, Card, Checkbox, ErrorNotice, ExpertHint, ExpertOnly, Field, Icon, List, ListItem, MenuButton, Notice,
-  Progress, Row, Section, Select, Stack, TextInput, WaitNotice, t, useExpert, useLocale, type MenuItem,
+  Progress, Row, Section, Stack, TextInput, WaitNotice, t, useExpert, useLocale, type MenuItem,
 } from "@forge/kit";
 import { backend, type ChapterInfo, type WorkDetail } from "./api";
 import { CastAttention, CastEntry } from "./cast/analysis";
 import { CastPage } from "./cast/page";
 import { cast } from "./cast/state";
-import { cv, loadCastVoices } from "./cv/state";
+import { cv, loadCastVoices, openPicker } from "./cv/state";
 import { count, formatRest } from "./format";
-import { app, chooseVoice, deleteWork, generate, startM4b, importFile, importSample, isRunning, mergeChapter, navigate, newBook, play, stop } from "./state";
+import { app, changeNarration, chooseVoice, deleteWork, generate, startM4b, importFile, importSample, isRunning, mergeChapter, navigate, newBook, play, stop } from "./state";
 
 
 /* ── ① 本を入れる ───────────────────────────────────────────────────────── */
@@ -104,45 +106,49 @@ function BookHead({ work }: { work: WorkDetail }) {
 function VoiceCard({ work }: { work: WorkDetail }) {
   const voices = app.use((state) => state.voices);
   const choice = app.use((state) => state.voiceChoice);
-  const expert = useExpert();
-  const running = isRunning(work);
-  const list = voices?.voices ?? [];
-  const value = choice || work.voice_id || voices?.default || "";
-  const speaker = backend().speaker;
-  const castCount = cv.use((state) => (state.castWorkId === work.id ? state.castVoices?.characters.filter((row) => row.cv && row.lines > 0).length : 0) ?? 0);
+  const busy = app.use(s => s.savingVoice) || isRunning(work) || work.m4b?.state === "building";
+  const preferred = backend().prefs.use(s => s.narrator_voice_id);
+  const value = choice || (!work.voice_pinned && preferred) || work.voice_id || voices?.default || "";
+  const sheet = cv.use(s => s.castWorkId === work.id ? s.castVoices : null);
+  const roles = sheet?.characters.filter(r => r.lines > 0) ?? [];
+  const castCount = roles.filter(r => r.cv).length;
+  const [filter, setFilter] = useState("");
+  const matches = roles.filter(r => [r.name, ...(r.shared_names ?? [])].some(n => n.includes(filter.trim())));
   useEffect(() => { void loadCastVoices(work.id); }, [work.id]);
-  const name = (voice: { id: string; name: string }) => voice.name || t("voice.default");
+  const multi = work.use_cast ?? (castCount > 0);
   return (
     <Section title={t("voice.title")}>
       <Card>
         <Stack>
-          <div className="tf-modes" role="radiogroup" aria-label={t("voice.mode")}>
-            <div className="tf-mode" role="radio" aria-checked="true" tabIndex={0}>
-              <span className="tf-radio" data-on="true" />
-              <span>{t("voice.narrator")}</span>
-            </div>
-            {/* 人物ごとの声は「人物と声」で人物に声を決めると効く（決めた人物の台詞だけ、その声で読む）。
-                ここは状態を見せるだけで、入口はすぐ下に置く。 */}
-            <div className="tf-mode" role="radio" aria-checked={castCount > 0} aria-disabled="true" data-tf-cast-voices={castCount}>
-              <span className="tf-radio" data-on={castCount > 0 ? "true" : undefined} />
-              <span>{t("voice.cast")}<small>{castCount > 0 ? t("voice.castSome", { n: castCount }) : t("voice.castNone")}</small></span>
-            </div>
-          </div>
+          <Narrator value={value} onChange={id => void chooseVoice(id)} disabled={busy} />
+          {!value && <Notice tone="info">{t(backend().demo ? "voice.noneDemo" : "voice.none")}</Notice>}
+          {!backend().demo && <div className="tf-modes" role="group" aria-label={t("voice.mode")}>
+            {[false, true].map(mode => (
+              <button type="button" key={String(mode)} className="tf-mode" aria-pressed={multi === mode}
+                data-tf-mode={mode ? "cast" : "solo"} disabled={busy}
+                onClick={() => void changeNarration({ use_cast: mode })}>
+                <span className="tf-radio" data-on={multi === mode ? "true" : undefined} />
+                <span>{t(mode ? "voice.cast" : "voice.narrator")}
+                  {mode && <small data-tf-cast-voices={castCount}>{castCount ? t("voice.castSome", { n: castCount }) : t("voice.castNone")}</small>}
+                </span>
+              </button>
+            ))}
+          </div>}
+          {multi && !backend().demo && value && <Notice tone={work.cast_lines ? "info" : "warn"}>
+            {t(work.cast_lines ? "voice.coverage" : "voice.noCast", { n: work.cast_lines ?? 0, total: work.utterances_total })}
+          </Notice>}
+          {multi && roles.length > 0 && <Stack gap={2}>
+            {roles.length > 5 && <TextInput value={filter} aria-label={t("voice.search")} placeholder={t("voice.search")} onChange={e => setFilter(e.target.value)} />}
+            {matches.slice(0, 5).map(r => <div key={r.id} className="tf-entry" data-tf-role={r.name}>
+              <span><b>{r.name}</b><small>{t("cast.person.lines", { n: count(r.lines) })}　CV　{r.cv?.name || t("script.narrator")}</small>
+              {r.shared_names?.length ? <small>{t("voice.shared", { names: r.shared_names.join(t("list.sep")) })}</small> : null}</span>
+              <Button size="sm" disabled={busy} onClick={() => openPicker(r, { id: r.id, name: r.name, workId: work.id, seriesId: sheet?.scope.series_id ?? null })}>
+                {t(r.cv ? "cv.person.change" : "cv.person.choose")}
+              </Button>
+            </div>)}
+            {matches.length > 5 && <span className="fk-hint">{t("voice.more", { n: matches.length - 5 })}</span>}
+          </Stack>}
           <CastEntry />
-          {voices && list.length === 0 && !backend().demo && (
-            <Notice tone="warn" actions={<Button size="sm" onClick={() => navigate("settings")}>{t("fk.openSettings")}</Button>}>{t("voice.none")}</Notice>
-          )}
-          {voices && list.length === 0 && backend().demo && <Notice tone="info">{t("voice.noneDemo")}</Notice>}
-          {list.length > 0 && (
-            <Field label={t("voice.pick")} hint={voices?.source === "browser" ? t("voice.trialHint") : voices?.source === "default" ? t("voice.defaultHint") : undefined}>
-              <Row>
-                {list.length > 1
-                  ? <Select aria-label={t("voice.pick")} data-tf-voice options={list.map((voice) => ({ value: voice.id, label: name(voice) }))} value={value} disabled={running} onChange={(id) => void chooseVoice(id)} />
-                  : <span className="tf-static">{name(list[0])}{expert && voices?.source === "default" ? ` (${list[0].id})` : ""}</span>}
-                {speaker?.supported() && <Button icon="play" onClick={() => speaker.preview(value)}>{t("voice.preview")}</Button>}
-              </Row>
-            </Field>
-          )}
           {work.fake_audio && <Row wrap><Badge tone="warn">{t("voice.fake")}</Badge><span className="fk-hint">{t("voice.fakeHint")}</span></Row>}
         </Stack>
       </Card>
@@ -217,7 +223,6 @@ function RunCard({ work }: { work: WorkDetail }) {
 function ActionCard({ work }: { work: WorkDetail }) {
   useLocale();
   const error = app.use((state) => state.actionError);
-  const choice = app.use((state) => state.voiceChoice);
   const voices = app.use((state) => state.voices);
   const expert = useExpert();
   const [batch, setBatch] = useState(String(work.settings.batch_size));
@@ -234,29 +239,29 @@ function ActionCard({ work }: { work: WorkDetail }) {
       ...(Number.isInteger(gap) && gap >= 0 && gap <= 3000 ? { pause_ms: gap } : {}),
     };
   };
-  const make = (scope: "first" | "all") => void generate(scope, extra());
-  const noVoice = !demo && voices !== null && voices.voices.length === 0;
-  const revoiced = !demo && Boolean(choice) && choice !== work.voice_id && work.chapters_done > 0;
+  const make = (scope: "first" | "all" | "chapter") => void generate(scope, extra());
+  const preferred = backend().prefs.use(s => s.narrator_voice_id);
+  const noVoice = app.use(s => s.savingVoice) || (!demo && !(work.voice_id || preferred || voices?.default));
   const left = work.chapters_total - work.chapters_done;
-  const fresh = work.chapters_done === 0 || revoiced;
+  const fresh = work.chapters_done === 0;
 
   let body;
   if (isRunning(work)) {
     body = <RunCard work={work} />;
-  } else if (p.state === "failed" && !revoiced) {
+  } else if (p.state === "failed") {
     body = (
       <ErrorNotice error={p.error || { code: "chapter_failed" }}
-        actions={<><Button variant="primary" size="sm" icon="refresh" data-tf-retry onClick={() => make(p.scope)}>{t("run.retry")}</Button>
+        actions={<><Button variant="primary" size="sm" icon="refresh" disabled={noVoice} data-tf-retry onClick={() => make(p.scope)}>{t("run.retry")}</Button>
           {p.error?.code === "voice_required" && <Button size="sm" onClick={() => navigate("settings")}>{t("fk.openSettings")}</Button>}</>} />
     );
-  } else if (p.state === "paused" && !revoiced) {
+  } else if (p.state === "paused") {
     body = (
       <>
         <Notice tone="info">{t("run.paused", { done: count(p.utterances_done), total: count(p.utterances_target) })}</Notice>
-        <Button variant="primary" block icon="play" data-tf-resume onClick={() => make(p.scope)}>{t("run.resume")}</Button>
+        <Button variant="primary" block icon="play" disabled={noVoice} data-tf-resume onClick={() => make(p.scope)}>{t("run.resume")}</Button>
       </>
     );
-  } else if (p.state === "done" && !revoiced) {
+  } else if (p.state === "done") {
     body = (
       <>
         <Notice tone="ok">{t("run.allDone", { n: work.chapters_total })}</Notice>
@@ -266,19 +271,18 @@ function ActionCard({ work }: { work: WorkDetail }) {
   } else if (fresh) {
     body = (
       <>
-        {revoiced && <Notice tone="warn">{t("voice.changed")}</Notice>}
-        <Button variant="primary" block icon="speak" disabled={noVoice} data-tf-first onClick={() => make("first")}>{t("run.first")}</Button>
-        <Row justify="between" wrap>
-          <span className="fk-hint">{t(demo ? "run.firstHintDemo" : "run.firstHint")}</span>
-          {work.chapters_total > 1 && <Button variant="ghost" size="sm" disabled={noVoice} data-tf-all onClick={() => make("all")}>{t("run.all")}</Button>}
-        </Row>
+        <Button variant="primary" block icon="speak" disabled={noVoice} data-tf-all onClick={() => make("all")}>{t("run.all")}</Button>
+        {(work.preview_chapters ?? 1) < work.chapters_total && <>
+          <Button block disabled={noVoice} data-tf-first onClick={() => make("first")}>{t("run.first")}</Button>
+          <span className="fk-hint">{t(demo ? "run.firstHintDemo" : "run.firstHint", { n: work.preview_chapters ?? 1 })}</span>
+        </>}
       </>
     );
   } else {
     body = (
       <>
         <Notice tone="ok">{t("run.someDone", { n: work.chapters_done })}</Notice>
-        <Button variant="primary" block icon="speak" data-tf-rest onClick={() => make("all")}>
+        <Button variant="primary" block icon="speak" disabled={noVoice} data-tf-rest onClick={() => make("all")}>
           {p.rest_sec !== null ? t("run.restEta", { n: left, eta: formatRest(p.rest_sec) }) : t("run.rest", { n: left })}
         </Button>
         <M4bButton work={work} partial />
@@ -352,9 +356,6 @@ function ChapterRow({ work, chapter, playing }: { work: WorkDetail; chapter: Cha
         )}
         <MenuButton label={t("fk.more")} items={items} />
       </Row>}>
-      {playing && api.audioUrl && (
-        <audio className="fk-audio" controls autoPlay data-tf-audio src={api.audioUrl(work.id, chapter.index)} onEnded={() => play(null)} />
-      )}
       {playing && !api.audioUrl && <SpeechPlayer work={work} index={chapter.index} />}
     </ListItem>
   );
@@ -385,6 +386,9 @@ export function CreateView() {
   const work = app.use((state) => state.work);
   const castOpen = cast.use((state) => state.open);
   const demo = backend().demo;
+  const playing = app.use(s => s.playing);
+  if (work && playing !== null && backend().script && work.chapters[playing]?.state === "done")
+    return <ScriptPlayer key={work.id + playing} work={work} index={playing} />;
   if (work && castOpen) return <CastPage work={work} />;
   return (
     <div className="tf-page" data-tf-view="create">
@@ -394,8 +398,8 @@ export function CreateView() {
           <Stack>
             <BookHead work={work} />
             {/* 主の操作は本のすぐ下（320px でも最初の画面に入る）。声は既定のままでも作れる。 */}
-            <ActionCard work={work} />
             <VoiceCard work={work} />
+            <ActionCard work={work} />
           </Stack>
           <ChapterList work={work} />
         </div>

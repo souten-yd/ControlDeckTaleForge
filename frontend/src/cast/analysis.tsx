@@ -1,3 +1,4 @@
+import { backend } from "../api";
 import { useState } from "react";
 import {
   Badge, Button, Card, Checkbox, ErrorNotice, ExpertHint, ExpertOnly, Field, Icon, MenuButton, Notice, Progress, Row, Stack, TextInput,
@@ -63,6 +64,7 @@ function StartForm({ estimate, again }: { estimate: Estimate | null; again?: boo
       </Checkbox>
       {series.currentId && <p className="fk-hint">{t("cast.series.used")}</p>}
       <LlmLine />
+      {!again && <p className="fk-hint">{t("cast.guide")}</p>}
       <Button variant="primary" block icon="search" data-tf-cast-start onClick={start}>{t(again ? "cast.start.again" : "cast.start")}</Button>
       <p className="fk-hint">{t("cast.start.hint")}</p>
       <ExpertHint items={[t("cast.expert.threshold"), t("cast.expert.parallel")]} />
@@ -142,6 +144,7 @@ function Summary({ status }: { status: AnalysisStatus }) {
         <MenuButton label={t("fk.more")} items={items} />
       </Row>
       <Degraded status={status} />
+      {!backend().demo && <p className="fk-hint" data-tf-hintbook>{status.summary?.hintbook ? t("cast.guideUsed", { version: status.summary.hintbook }) : t("cast.guideOld")}</p>}
       {status.stale && <Notice tone="warn" actions={<Button size="sm" onClick={() => void startAnalysis({ fresh: true })}>{t("cast.start.again")}</Button>}>{t("cast.stale")}</Notice>}
       {attention > 0 ? (
         <>

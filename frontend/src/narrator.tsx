@@ -1,0 +1,36 @@
+import { useEffect } from "react";
+import { Button, Field, LazyAudio, Row, Select, Stack, t } from "@forge/kit";
+import { backend } from "./api";
+import { cv, loadShelves, openStudio } from "./cv/state";
+import { app } from "./state";
+
+export function Narrator({ value, onChange, disabled, settings = false }: {
+  value: string; onChange: (id: string) => void; disabled?: boolean; settings?: boolean;
+}) {
+  const api = backend();
+  const workId = app.use(s => s.workId);
+  const narrator = settings ? "default" : workId;
+  const voices = app.use(s => s.voices);
+  const shelf = cv.use(s => s.list);
+  useEffect(() => { if (!api.demo) void loadShelves(); }, [api]);
+  const selected = shelf?.voices.find(v => v.voice_id === value);
+  const options = (voices?.voices ?? []).map(v => ({ value: v.id, label: v.name || t("voice.default") }));
+  if (!options.some(o => o.value === value)) options.unshift({ value, label: t(value ? "voice.default" : "voice.choose") });
+  const label = t(settings ? "settings.voice" : "voice.pick");
+  return (
+    <Field label={label} hint={settings ? t("settings.voiceHint") : api.demo ? t("voice.trialHint") : undefined}>
+      <Stack gap={2}>
+        <Select aria-label={label} data-tf-voice options={options} value={value} disabled={disabled || options.length < 2}
+          onChange={id => { if (id) onChange(id); }} />
+        {selected?.has_sample && <LazyAudio key={selected.id + selected.rev} src={api.cv.sampleUrl(selected)} label={t("voice.preview")} />}
+        <Row wrap>
+          {api.speaker?.supported() && <Button icon="play" onClick={() => api.speaker?.preview(value)}>{t("voice.preview")}</Button>}
+          {!api.demo && <>
+            <Button size="sm" icon="plus" data-tf-design disabled={disabled} onClick={() => void openStudio({ narrator })}>{t("voice.design")}</Button>
+            <Button size="sm" disabled={disabled} onClick={() => void openStudio({ narrator, method: "existing" })}>{t("cv.method.existing")}</Button>
+          </>}
+        </Row>
+      </Stack>
+    </Field>
+  );
+}

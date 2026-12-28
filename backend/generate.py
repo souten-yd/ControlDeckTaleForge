@@ -34,6 +34,7 @@ class GenerateSettings:
     quality: str = "balanced"
     # utterance id -> voice id for the lines a cast character reads (CV studio). Everything else: the narrator.
     voices: dict = field(default_factory=dict)
+    takes: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if not self.narrator_voice_id:
@@ -49,12 +50,14 @@ def voice_of(u, s: GenerateSettings) -> str:
 def _cast_key(us, s: GenerateSettings) -> str:
     """What the cast adds to a key over these utterances. Empty without a cast, so keys made before stay valid."""
     pairs = [f"{u['id']}={s.voices[u['id']]}" for u in us if s.voices.get(u["id"])]
+    pairs.extend(f"take:{u['id']}={s.takes[u['id']]}" for u in us if u["id"] in s.takes)
     return hashlib.sha256("\0".join(pairs).encode()).hexdigest()[:12] if pairs else ""
 
 
 def _tag(u, s: GenerateSettings):
     # the audio key holds the voice that reads this utterance: a changed cast remakes only the lines it touches
-    return hashlib.sha256(f"{u['speak']}\0{voice_of(u, s)}\0{s.quality}".encode()).hexdigest()[:8]
+    take = s.takes.get(u["id"], "")
+    return hashlib.sha256(f"{u['speak']}\0{voice_of(u, s)}\0{s.quality}{take}".encode()).hexdigest()[:8]
 
 
 def audio_path(root: Path, work_id: str, u, s: GenerateSettings) -> Path:

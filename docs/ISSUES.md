@@ -13,3 +13,7 @@
 | TF-I09 | Medium | 作品・所有者が Host の利用者に結ばれていない（M0 は単一の `local`）。Host 経由なら誰でも同じ本棚。 | Host の `/token/introspect` の `actor_subject`（`user:N`）を owner にし、所有者違いの 404 を試験。複数人で使う前に必須 |
 | TF-I10 | High（残: 実機） | 参照音声から声を作る道。0.2.2 で ControlDeck の「Job に閉じた預かり物」（`PUT …/jobs/{id}/staged`。feat/addon-job-staging）に結んだ: 預ける → `sonic.voice.create`（clone）へ `grant_ids`＋`reference_grant` → 消す。口の無い ControlDeck では理由つきで押せない（06 §4.2）。偽の Host で通し済み | ControlDeck 側のマージと導入後、実機で録音から声を作る正負の試験（権利なし・古い Host・Job 外の grant） |
 | TF-I11 | Medium | `addon.json` に委譲（`sonic.voice.list`・`sonic.voice.create`）と `audio.capture` を足した。Host で許可し直すまで、SonicForge の声の一覧と録音は使えない（名前つきの失敗になる） | 実 Host で許可 → 一覧・録音の実機確認。既存の許可（`voice.cast`・`generate.batch`）が宣言の変更で外れないかも確認 |
+
+### TF-I06 追記（2026-12-28）
+- 同じ姓・役職の先勝ちや、別名からの曖昧な CV 継承を抑制。判定の工程別にヒントを与える。小型モデルが区切りを文字列で返す、区切りを省略する、合唱を人名と MULTI の併記で返す事例は自作例で再現し、回帰試験を追加。
+- 未解決の例は同じ人の連続発言、電話の応答、発声しない題名。確信度が高くても誤る。受入には Host での新旧モデル条件固定の比較、別名・同名異人・場面転換を含む正解付き資料での再評価と、実音声の前後試聴が必要。

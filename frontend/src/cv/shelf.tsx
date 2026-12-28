@@ -151,6 +151,7 @@ export function VoiceField({ workId, personId }: { workId: string; personId: str
   const forPerson: ForPerson = { workId, id: row.id, name: row.name, seriesId };
   return (
     <Field label={t("cv.person.title")} hint={row.cv ? t(row.via === "series" ? "cv.person.viaSeries" : "cv.person.viaWork") : t("cv.person.noneHint")}>
+      {row.shared_names?.length ? <Notice tone="warn">{t("voice.shared", { names: row.shared_names.join(t("list.sep")) })}</Notice> : null}
       <div className="tf-entry" data-tf-cv-person={row.name}>
         <span><b>{row.cv ? row.cv.name : t("cv.person.none")}</b>
           {saved?.has_sample && <span className="tf-cvrow-audio"><LazyAudio src={backend().cv.sampleUrl(saved)} label={t("cv.listen")} /></span>}</span>
@@ -207,7 +208,7 @@ export function CvPicker() {
               </>
             )}
             <Row wrap>
-              <Button variant={voices.length === 0 ? "primary" : "default"} icon="plus" data-tf-cv-make-for onClick={() => void openStudio({ forPerson: forPerson ?? undefined })}>{t("cv.pick.make")}</Button>
+              <Button variant={voices.length === 0 ? "primary" : "default"} icon="plus" data-tf-cv-make-for onClick={() => void openStudio({ forPerson: forPerson ?? undefined, description: person.direction?.caption })}>{t("cv.pick.make")}</Button>
               {person.cv && <Button data-tf-cv-clear disabled={picker.busy} onClick={() => void previewAssign(null)}>{t("cv.pick.clear")}</Button>}
             </Row>
           </>

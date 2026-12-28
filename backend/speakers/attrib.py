@@ -17,9 +17,13 @@ def parse_lines(txt: str) -> dict:
     """`q0001<sep>name<sep>0.9` per line (the separator may be a tab, `|`, `,`, `:` or only blanks). qid -> (name, conf)."""
     got = {}
     for ln in txt.splitlines():
+        # A missing first separator is recoverable for a Japanese name next to a complete numeric id.
+        ln = re.sub(r"^(\s*q\d{4,})(?=[一-龯々ぁ-ゖァ-ヺ])", r"\1\t", ln.replace("<TAB>", "\t"))
         m = re.match(r"\s*⟦?(q\d{4,})⟧?\s*[\t,|:：\s]\s*(.+?)\s*$", ln)
         if m:
             name, conf = C.split_name_conf(m.group(2))
+            if re.fullmatch(r".+(?:と|、|＆|&).+\s+MULTI", name):
+                name = "MULTI"
             if name:
                 got[m.group(1)] = (name, 0.5 if conf is None else conf)
     return got
@@ -131,13 +135,16 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
                 if len(c) < 2 or c[0] not in cands:
                     continue
                 if c[1] == "ALIAS" and len(c) > 2:
+                    target = C.resolve(cast, c[2])
+                    if C.ambiguous(cast, c[0]):
+                        continue
                     for x in cast:
-                        if x["name"] == c[2] or c[2] in x.get("aliases", []):
+                        if x["name"] == target:
                             if c[0] not in x["aliases"]:
                                 x["aliases"].append(c[0])
                                 cast_changed += 1
                             break
-                elif c[1] == "ADD" and not C.resolve(cast, c[0]):
+                elif c[1] == "ADD" and not C.resolve(cast, c[0]) and not C.ambiguous(cast, c[0]):
                     cast.append({"name": c[0], "aliases": [], "note": (c[2] if len(c) > 2 else "")[:40], "style": "",
                                  "speaks": True, "members": []})
                     cast_changed += 1
