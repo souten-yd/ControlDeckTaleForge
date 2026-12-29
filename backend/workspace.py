@@ -111,7 +111,7 @@ def attention_items(book: dict) -> list[dict]:
 FIRST_MIN_UTTERANCES = 5
 
 
-def first_target(per: list) -> list[int]:
+def first_target(per: list, settings: generate.GenerateSettings | None = None) -> list[int]:
     """"First chapter" for the listener: a text often opens with a title block that is cut as its own
     short chapter (冒頭). Those are taken along until the first chapter with a real body."""
     out = []
@@ -121,6 +121,20 @@ def first_target(per: list) -> list[int]:
         out.append(i)
         if len(us) >= FIRST_MIN_UTTERANCES:
             break
+    if not out or not settings or not settings.voices:
+        return out
+
+    def has_cast(i):
+        return any(u["kind"] == "dialogue" and generate.voice_of(u, settings) != settings.narrator_voice_id
+                   for u in per[i])
+
+    # Preview one more chapter only when it adds a character voice. Never
+    # turn a trial into the entire book or chase dialogue through a long prologue.
+    if not any(has_cast(i) for i in out):
+        rest = (i for i in range(out[-1] + 1, len(per)) if per[i])
+        following = next(rest, None)
+        if following is not None and next(rest, None) is not None and has_cast(following):
+            out.append(following)
     return out
 
 
@@ -559,7 +573,8 @@ class Workspace:
         alive = self.running(work_id)
         scope = run["scope"] if alive else wp["scope"]
         real = [i for i, us in enumerate(per) if us]
-        target = first_target(per) if scope == "first" else real
+        preview = first_target(per, gs)
+        target = preview if scope == "first" else real
         if scope == "chapter" and wp["chapter"] in real:
             target = [wp["chapter"]]
         pending = [i for i in target if states[i] != "done"]
@@ -605,7 +620,7 @@ class Workspace:
             "voice_id": gs.narrator_voice_id if gs else "",
             "use_cast": wp["use_cast"],
             "listening": self._listening(work_id, plan),
-            "preview_chapters": len(first_target(per)),
+            "preview_chapters": len(preview),
             "voice_pinned": bool(wp["voice_id"]),
             "cast_lines": sum(v != gs.narrator_voice_id for v in gs.voices.values()) if gs else 0,
             "settings": {"batch_size": wp["batch_size"], "pause_ms": wp["pause_ms"]},
@@ -747,7 +762,7 @@ class Workspace:
             job_id = ""
         status, error, result = "failed", "narration failed", None
         try:
-            chapters = first_target(self._plan(work_id)["per"]) if scope == "first" else "all"
+            chapters = first_target(self._plan(work_id)["per"], gs) if scope == "first" else "all"
             if scope == "chapter":
                 chapters = [self.work_prefs(work_id)["chapter"]]
             r = generate.run(self.store, self.owner, work_id, delegation, fetch_audio, gs, self.root, job_id,

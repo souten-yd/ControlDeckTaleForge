@@ -101,6 +101,37 @@ class Api(unittest.TestCase):
         self.assertEqual(self.put(name="a.pdf").json()["detail"]["code"], "unsupported_format")
         self.assertEqual(self.put(text="\n\n").json()["detail"]["code"], "no_text")
 
+    def test_preview_reaches_next_cast_chapter_and_reuses_it_when_continuing(self):
+        wid = self.put(BOOK.replace("架空 作者", "架空 作者" + "\n海の町。" * 6)).json()["id"]
+        path = f"/api/works/{wid}"
+        per = self.ws._plan(wid)["per"]
+        line = next(u for u in per[1] if u["kind"] == "dialogue")
+        self.assertEqual(self.ws.detail(wid)["preview_chapters"], 1)
+        self.ws.voice_map_fn = lambda _: {line["id"]: "voice:actor"}
+        self.assertEqual(self.ws.detail(wid)["preview_chapters"], 2)
+        self.assertEqual(self.c.put(path + "/narration", json={"use_cast": False}).json()["preview_chapters"], 1)
+        self.c.put(path + "/narration", json={"use_cast": True}).raise_for_status()
+        preview = self.run_to_end(wid)
+        self.assertEqual(preview["progress"]["chapters_target"], 2)
+        self.assertEqual([ch["state"] for ch in preview["chapters"]], ["done", "done", "none"])
+        sent = [item["input"] for call in self.fake.calls for item in call["body"]["items"]]
+        self.assertEqual([x["text"] for x in sent if x["voice_id"] == "voice:actor"], [line["speak"]])
+        self.fake.calls.clear()
+        self.assertEqual(self.run_to_end(wid, "all")["state"], "done")
+        self.assertEqual([it["input"]["text"] for b in self.fake.calls for it in b["body"]["items"]],
+                         [u["speak"] for u in per[2]])
+
+    def test_preview_does_not_expand_to_full_book_or_skip_narrated_chapters(self):
+        from backend.generate import GenerateSettings
+        from backend.workspace import first_target
+        settings = GenerateSettings("voice:n", voices={"a": "voice:actor", "b": "voice:n"})
+        intro = [{"id": "b", "kind": "dialogue"}] * 5
+        scene = [{"id": "a", "kind": "dialogue"}] * 5
+        self.assertEqual(first_target([intro, [], scene, intro], settings), [0, 2])
+        self.assertEqual(first_target([intro, scene, []], settings), [0])
+        self.assertEqual(first_target([intro, intro, scene, intro], settings), [0])
+        self.assertEqual(first_target([scene, scene, scene], settings), [0])
+
     def test_first_chapter_then_the_rest_then_m4b(self):
         wid = self.put().json()["id"]
         d = self.run_to_end(wid)
