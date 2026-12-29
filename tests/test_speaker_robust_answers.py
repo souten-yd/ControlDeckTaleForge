@@ -30,6 +30,20 @@ class Names(unittest.TestCase):
             self.assertEqual({p["name"] for p in result}, {"澪", "船長", "遥", "助手", "空"})
             self.assertEqual(C.resolve(result, "空さん"), "空")
 
+    def test_automatic_merging_keeps_distinct_manual_ids(self):
+        seeds = [{"id": "c1", "name": "東"}, {"id": "c2", "name": "東さん"}]
+        result = C.merge(lambda *a, **kw: "東\t0,1", [], seeds=seeds)
+        self.assertEqual([(p["name"], p["id"]) for p in result], [("東", "c1"), ("東さん", "c2")])
+        result = C.merge(lambda *a, **kw: "東\t0,1", [], seeds=[{"name": "東"}, seeds[1]])
+        self.assertEqual([(p["name"], p["id"]) for p in result], [("東さん", "c2")])
+
+    def test_distinct_components_cannot_claim_the_same_name(self):
+        names = ["空", "澪", "杏", "遥"]
+        rows = [{"n": 1, "P": C.parse_people("\n".join(f"P\t{name}\t-" for name in names))}]
+        for answer in ["空\t1,2", "空\t0,1\n空\t2,3", "船長\t0,1\n船長\t2,3"]:
+            result = C.merge(lambda *a, **kw: answer, rows)
+            self.assertEqual([p["name"] for p in result], names)
+
     def test_bad_indices_cannot_rename_or_merge_people(self):
         rows = [{"n": 1, "P": C.parse_people("P\t遥\t-\nP\t澪\t-")}]
         for idx in ("0,0", "0,1,99", "0歳、1人", "-1,0", "[0,1", "0,1]"):

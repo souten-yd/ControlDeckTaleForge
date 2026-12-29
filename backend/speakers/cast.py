@@ -253,15 +253,25 @@ def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separ
         groups = collections.defaultdict(list)
         for i in range(len(ents)):
             groups[find(i)].append(i)
+        # The service keys character ids by name. Reserve each name for one component only.
+        owners = collections.defaultdict(set)
+        for i, entry in enumerate(ents):
+            owners[entry["name"]].add(find(i))
+        for g in groups:
+            if g in rep:
+                owners[rep[g]].add(g)
         new = []
         for g, mem in groups.items():
             # A repeated index under competing names can connect an entire cast by transitivity.
             # Keep this component intact and still accept unrelated consistent groups.
-            if any(len(proposed_names[i]) > 1 for i in mem):
+            seeds_in = [ents[i]["seed"] for i in mem if ents[i]["seed"]]
+            if (len({s["id"] for s in seeds_in if s.get("id")}) > 1
+                    or (g in rep and len(owners[rep[g]]) > 1)
+                    or any(len(proposed_names[i]) > 1 for i in mem)):
                 new.extend(ents[i] for i in mem)
                 continue
             names = [ents[i]["name"] for i in mem]
-            seeds_in = [ents[i]["seed"] for i in mem if ents[i]["seed"]]
+            seeds_in.sort(key=lambda s: not s.get("id"))
             name = (seeds_in[0]["name"] if seeds_in else
                     rep.get(g) or max(names, key=lambda n: sum(len(ents[i]["chunks"]) for i in mem if ents[i]["name"] == n)))
             al = set(names)
