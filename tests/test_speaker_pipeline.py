@@ -93,6 +93,15 @@ class Analysis(Base):
         for task in ("K1", "K3_MERGE", "QL2_NEW", "D_SCAN", "T_TRACK"):
             self.assertTrue(any(s.endswith(hintbook.SUFFIXES[task]) for s in systems), task)
 
+    def test_only_person_extraction_gets_the_disguise_record_format(self):
+        from backend.speakers import hintbook, prompts
+        from tools import render_hintbook
+        note = hintbook.SECTIONS["roles"][1]
+        self.assertIn(note, prompts.K1)
+        self.assertEqual([task for task, suffix in hintbook.SUFFIXES.items() if note in suffix], ["K1"])
+        self.assertNotIn(note, hintbook.original(prompts.K1))
+        self.assertEqual(hintbook.SECTIONS.keys(), render_hintbook.EXAMPLES.keys())
+
     def test_unsure_lines_become_attention_lowest_first(self):
         self.analyse()
         att = self.c.get(self.base() + "/attention").json()
