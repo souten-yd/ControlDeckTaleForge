@@ -103,6 +103,7 @@ registerMessages({
     "script.close": "章一覧",
     "voice.noCast": "まだ全てナレーターの声です。「人物と声」で話者を確認し、別の声を選んでください。",
     "voice.coverage": "全 {total} 発話のうち {n} 件をナレーター以外の声で読みます。",
+    "voice.compare": "保存した声を聴き比べて選ぶ",
     "voice.design": "CV スタジオで声を作る",
     "voice.search": "人物名・重なる呼び名で検索",
     "voice.more": "ほか {n} 人。全員の配役は「人物と声」で確認できます。",
@@ -124,7 +125,7 @@ registerMessages({
     "voice.changeBody": "できている {n} 章も、新しい声で作り直しになります。",
     "voice.changeConfirm": "声を変える",
 
-    "run.first": "冒頭の章を試しに作る",
+    "run.first": "冒頭の {n} 章を試しに作る",
     "run.firstHint": "冒頭の {n} 章で声と間を聴いてから、残り時間の見込みを確認して続きを作れます。全編が完成したら章付き M4B に書き出せます。",
     "run.firstHintDemo": "ここでの進み具合は見本です（試しの声は、聞くときにその場で読み上げます）。",
     "run.all": "全編を作る",
@@ -381,6 +382,7 @@ registerMessages({
     "script.close": "Chapters",
     "voice.noCast": "All lines still use the narrator. Review the speakers and assign another voice in Characters and voices.",
     "voice.coverage": "{n} of {total} lines use a voice other than the narrator.",
+    "voice.compare": "Compare and choose saved voices",
     "voice.design": "Create in CV Studio",
     "voice.search": "Find a character or shared name",
     "voice.more": "{n} more. Open Characters and voices to see everyone.",
@@ -402,7 +404,7 @@ registerMessages({
     "voice.changeBody": "The {n} finished chapters will be created again with the new voice.",
     "voice.changeConfirm": "Change voice",
 
-    "run.first": "Preview the opening chapter",
+    "run.first": "Preview opening chapters ({n})",
     "run.firstHint": "Check the voices and pacing in the first {n} chapter(s), then see the time estimate and continue. Export the finished book as an M4B with chapters.",
     "run.firstHintDemo": "Progress here is a mock-up (the trial voice speaks on the spot when you listen).",
     "run.all": "Create the full audiobook",

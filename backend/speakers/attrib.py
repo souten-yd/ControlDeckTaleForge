@@ -29,13 +29,26 @@ def parse_lines(txt: str) -> dict:
     return got
 
 
+def group_answer(name: str, cast: list | None) -> str:
+    """Models sometimes return joined names instead of MULTI. Never split a known full name."""
+    if not cast or name in SPECIAL or not re.search("[と、＆&]", name):
+        return name
+    if C.resolve(cast, name) or C.ambiguous(cast, name):
+        return name
+    parts = re.split("[と、＆&]", name.removeprefix("NEW:"))
+    people = {C.resolve(cast, part.strip()) for part in parts}
+    if None not in people and len(people) == len(parts) and all(part.strip() for part in parts):
+        return "MULTI"
+    return name
+
+
 def ql2(call, chunks: list, cast: list | None, par: int, *, system: str, stage: str) -> dict:
     def run(ch, splittable):
         n = len(ch["ids"])
         txt = call(stage, system, D.chunk_task(ch, cast) + f"\n\n上の対象の台詞 {n} 件について、1 行ずつ答えよ。",
                    max_tokens=40 * n + 100, label=f"chunk {ch['n']}", splittable=splittable)
         got = parse_lines(txt)
-        return {q: {"speaker": got.get(q, ("UNKNOWN", 0.0))[0], "conf": got.get(q, ("UNKNOWN", 0.0))[1],
+        return {q: {"speaker": group_answer(got.get(q, ("UNKNOWN", 0.0))[0], cast), "conf": got.get(q, ("UNKNOWN", 0.0))[1],
                     "reason": stage, "surface": got.get(q, ("UNKNOWN", 0.0))[0]} for q in ch["ids"]}
 
     def one(ch):
@@ -54,7 +67,7 @@ def _wide_judge(call, doc, cast, qid, cur, stage):
                max_tokens=60, label=qid)
     first = txt.strip().splitlines()[0] if txt.strip() else ""
     name, conf = C.split_name_conf(first)
-    return qid, (name or "UNKNOWN"), (0.5 if conf is None else conf)
+    return qid, group_answer(name or "UNKNOWN", cast), (0.5 if conf is None else conf)
 
 
 NEW_BATCH = 20   # candidates per request (the people list is repeated in each)

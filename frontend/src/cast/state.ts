@@ -10,6 +10,7 @@ import type {
 
 /** 台詞 1 つ（1 つの括弧）。長い台詞は複数の発話に分かれて届くので、qid でまとめる。 */
 export interface Line {
+  cvIds?: string[];
   qid: string; idx: number; chapter: number; uttId: string; text: string; speaker: Ref | null; persona: Ref | null;
   confidence: number; human: boolean; attention: AttentionKind | null; suspect: boolean; evidence: Evidence[]; subject: string;
 }
@@ -21,7 +22,7 @@ export function groupLines(raw: RawLine[]): Line[] {
     out.push({
       qid: row.qid, idx: row.idx, chapter: row.chapter, uttId: row.utt_id, text: row.text, speaker: row.speaker, persona: row.persona,
       confidence: row.confidence, human: Boolean(row.human), attention: row.human ? null : row.needs_attention, suspect: Boolean(row.suspect_from) && !row.human,
-      evidence: row.evidence ?? [], subject: row.voice_subject,
+      cvIds: row.cv_ids, evidence: row.evidence ?? [], subject: row.voice_subject,
     });
   }
   return out;
@@ -53,6 +54,7 @@ interface CastState {
   stopAsked: boolean;
   characters: Character[];
   plan: VoicePlan | null;
+  ensembles: number;
   queue: Line[];
   /** 要対応の数（台詞の単位）。 */
   attention: number;
@@ -76,7 +78,7 @@ interface CastState {
 const blankSeries = (): SeriesState => ({ open: false, list: [], currentId: undefined, ledger: null, busy: false });
 const blank = (): CastState => ({
   open: false, workId: "", loaded: false, status: null, estimate: null, tracking: true, stopAsked: false, characters: [], plan: null,
-  queue: [], attention: 0, tab: "people", personId: "", filter: "attention", filterSpeaker: "", filterChapter: -1,
+  queue: [], ensembles: 0, attention: 0, tab: "people", personId: "", filter: "attention", filterSpeaker: "", filterChapter: -1,
   lines: [], linesTotal: 0, linesLoaded: 0, linesBusy: false, fix: null, context: {}, pending: null, undo: null, series: blankSeries(), error: null,
 });
 export const cast = createStore<CastState>(blank());
@@ -134,7 +136,7 @@ export async function refreshResults(): Promise<void> {
   cast.set((s) => ({
     characters, queue, plan,
     // 台詞（括弧）の数はサーバーが数える（200 件を超える分も含む）。
-    attention: attention.quotes,
+    ensembles: attention.ensembles ?? 0, attention: attention.quotes,
     personId: characters.some((c) => c.id === s.personId) ? s.personId : "",
   }));
   if (cast.get().open && cast.get().tab === "lines") void loadLines(true);
@@ -215,6 +217,11 @@ export function openCast(tab?: "people" | "lines"): void {
   cast.set({ open: true, ...(tab ? { tab } : {}) });
   if (cast.get().tab === "lines") void loadLines(true);
 }
+export function openEnsembles(): void {
+  cast.set({ open: true, tab: "lines", filter: "attention", filterSpeaker: "_multi", filterChapter: -1,
+    pending: null, personId: "", lines: [], linesLoaded: 0, linesTotal: 0 });
+  void loadLines(true);
+}
 export const closeCast = (): void => cast.set({ open: false, fix: null, pending: null });
 export function setTab(tab: "people" | "lines"): void {
   cast.set({ tab, pending: null });
@@ -253,13 +260,15 @@ export function showLinesOf(id: string): void {
 }
 
 /* ── 台詞を 1 件ずつ直す ────────────────────────────────────────────────── */
+let contextRequest = 0;
 async function loadContext(line: Line): Promise<void> {
-  const { workId, context } = cast.get();
-  if (context[line.qid]) return;
+  const { workId } = cast.get();
+  const request = ++contextRequest;
+  cast.set({ context: {} });
   let pieces: ContextPiece[];
   try { pieces = await api().context(workId, line.uttId); }
   catch { pieces = []; }
-  if (cast.get().workId === workId) cast.set((s) => ({ context: { ...s.context, [line.qid]: pieces } }));
+  if (request === contextRequest && cast.get().workId === workId) cast.set({ context: { [line.qid]: pieces } });
 }
 
 export function openFix(items: Line[], at: number, fromQueue: boolean, fromScript?: FixState["fromScript"]): void {

@@ -48,10 +48,11 @@ export interface SpeakersOverview { state: AnalysisState; stale: boolean; attent
 
 export const SPECIAL = ["_unknown", "_multi", "_none"] as const;
 export interface Ref { id: string; name: string }
-export type AttentionKind = "unknown" | "low_confidence" | "neighbor_of_correction";
+export type AttentionKind = "ensemble" | "unknown" | "low_confidence" | "neighbor_of_correction";
 export interface Evidence { quote: string; pos?: number }
 /** 発話 1 つぶんの答え。長い台詞（1 つの括弧）は複数の発話に分かれ、同じ qid を持つ。 */
 export interface RawLine {
+  cv_ids?: string[];
   utt_id: string; qid: string; idx: number; chapter: number; text: string;
   speaker: Ref | null; persona: Ref | null; reveal_utt: string | null;
   confidence: number; source: string; human: boolean | number;
@@ -59,7 +60,7 @@ export interface RawLine {
   evidence: Evidence[]; voice_subject: string;
 }
 /** `total` は発話の数、`quotes` は台詞（括弧 1 つ）の数。 */
-export interface LineList { total: number; quotes: number; offset?: number; lines: RawLine[] }
+export interface LineList { ensembles?: number; total: number; quotes: number; offset?: number; lines: RawLine[] }
 export interface LineQuery { quote_utt?: string; chapter?: number; attention?: boolean; speaker?: string; human?: boolean; offset?: number; limit?: number }
 
 export type VoicePolicy = "identity" | "appearance_then_identity" | "per_persona";
@@ -73,12 +74,12 @@ export interface Character {
 export interface Impact { lines: number; chars: number; seconds: number | null; applied?: boolean }
 /** `suspects` は周りで候補になった発話、`suspect_quotes` はその台詞の数。話者が変わらない直しでは 0。 */
 export interface CorrectResult { line: RawLine; rebuild: Impact; suspects: string[]; suspect_quotes: number }
-export interface CorrectBody { speaker: string; persona?: string; clear_persona?: boolean }
+export interface CorrectBody { cv_ids?: string[]; speaker: string; persona?: string; clear_persona?: boolean }
 export interface VoicePlan { subjects: { id: string; name: string; lines: number }[] }
 export interface Series { id: string; title: string; author: string }
 export interface LedgerEntry { name: string; aliases: string[]; note: string; voice_policy: VoicePolicy; personas: string[]; corrections: number }
 /** 台詞の前後（地の文つき）。 */
-export interface ContextPiece { kind: "narration" | "line"; text: string; speaker?: string; target?: boolean }
+export interface ContextPiece { nearby?: string[]; kind: "narration" | "line"; text: string; speaker?: string; target?: boolean }
 
 export interface CastApi {
   status(workId: string): Promise<AnalysisStatus>;

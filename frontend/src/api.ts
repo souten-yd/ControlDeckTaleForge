@@ -11,7 +11,7 @@ export type RunState = "idle" | "running" | "stopping" | "paused" | "failed" | "
 export type Scope = "first" | "all" | "chapter";
 export interface ListeningPoint { book_end?: boolean; chapter: number; anchor: number; seconds: number; offset: number }
 export interface Listening { volume?: number; position?: ListeningPoint; marks?: ListeningPoint[]; size?: number; speed?: number; continuous?: boolean }
-export interface ScriptLine { anchor: number; can_correct: boolean; id: string; start: number; kind: string; speaker: string | null; text: string; voice: string; edited: boolean }
+export interface ScriptLine { ensemble?: boolean; anchor: number; can_correct: boolean; id: string; start: number; kind: string; speaker: string | null; text: string; voice: string; edited: boolean }
 export interface ChapterScript { revision: string; lines: ScriptLine[] }
 export interface Narration { voice_id?: string; use_cast?: boolean }
 export interface Progress {

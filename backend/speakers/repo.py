@@ -137,13 +137,28 @@ class Repo:
         r = dict(r)
         r["evidence"] = _load(r.get("evidence"), [])
         r["human"] = bool(r["human"])
+        # Also surface existing high-confidence crowd predictions without reanalysis.
+        if not r["human"] and r["speaker"] == "_multi":
+            r["attention"] = "ensemble"
         return r
+
+    def ensembles(self, work_id, conn=None):
+        if conn is None:
+            with self.engine.connect() as c:
+                return self.ensembles(work_id, c)
+        out = {}
+        e = t.ensemble.c
+        for uid, cid in conn.execute(sa.select(e.utt_id, e.cv_id).where(
+                e.owner == self.owner, e.work_id == work_id).order_by(e.cv_id)):
+            out.setdefault(uid, []).append(cid)
+        return out
 
     def labels(self, work_id) -> list[dict]:
         with self.engine.connect() as c:
             rows = c.execute(sa.select(t.labels).where(t.labels.c.owner == self.owner, t.labels.c.work_id == work_id)
                              .order_by(t.labels.c.idx, t.labels.c.utt_id)).mappings().all()
-        return [self._label(r) for r in rows]
+            groups = self.ensembles(work_id, c)
+        return [{**self._label(r), "cv_ids": groups.get(r["utt_id"], [])} for r in rows]
 
     def label(self, work_id, utt_id):
         with self.engine.connect() as c:
@@ -169,11 +184,22 @@ class Repo:
                      "run_id": r.get("run_id"), "updated": now}
                 c.execute(sa.delete(t.labels).where(t.labels.c.work_id == work_id, t.labels.c.utt_id == r["utt_id"]))
                 c.execute(sa.insert(t.labels).values(**v))
+                if r.get("human"):
+                    e = t.ensemble.c
+                    c.execute(sa.delete(t.ensemble).where(e.owner == self.owner, e.work_id == work_id,
+                                                          e.utt_id == r["utt_id"]))
+                    for cid in r.get("cv_ids", []):
+                        c.execute(sa.insert(t.ensemble).values(owner=self.owner, work_id=work_id,
+                                                              utt_id=r["utt_id"], cv_id=cid))
 
     def patch_labels(self, work_id, utt_ids, **values):
         if not utt_ids:
             return
         with self.engine.begin() as c:
+            if values.get("human") == 0:
+                e = t.ensemble.c
+                c.execute(sa.delete(t.ensemble).where(e.owner == self.owner, e.work_id == work_id,
+                                                      e.utt_id.in_(list(utt_ids))))
             c.execute(sa.update(t.labels).where(t.labels.c.owner == self.owner, t.labels.c.work_id == work_id,
                                                 t.labels.c.utt_id.in_(list(utt_ids))).values(updated=time.time(), **values))
 

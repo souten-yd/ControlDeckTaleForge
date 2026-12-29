@@ -114,12 +114,13 @@ FIRST_MIN_UTTERANCES = 5
 def first_target(per: list, settings: generate.GenerateSettings | None = None) -> list[int]:
     """"First chapter" for the listener: a text often opens with a title block that is cut as its own
     short chapter (冒頭). Those are taken along until the first chapter with a real body."""
+    real = [i for i, us in enumerate(per) if us]
     out = []
-    for i, us in enumerate(per):
-        if not us:
-            continue
+    count = 0
+    for i in real[:max(1, len(real) - 1)]:
         out.append(i)
-        if len(us) >= FIRST_MIN_UTTERANCES:
+        count += len(per[i])
+        if count >= FIRST_MIN_UTTERANCES:
             break
     if not out or not settings or not settings.voices:
         return out
@@ -224,7 +225,7 @@ class Workspace:
                     edit = wp["edits"].get(self._span(u))
                     if edit:
                         takes[u["id"]] = edit["take"]
-                        if edit["voice"]:
+                        if edit["voice"] and not isinstance(voices.get(u["id"]), tuple):
                             voices[u["id"]] = edit["voice"]
         return generate.GenerateSettings(narrator_voice_id=voice, batch_size=wp["batch_size"], pause_ms=wp["pause_ms"],
                                          voices=voices, takes=takes)
@@ -274,8 +275,8 @@ class Workspace:
                     frames = generate.pcm_frames(clip)
                 vid = generate.voice_of(u, gs)
                 lines.append({"id": u["id"], "anchor": u["start"], "text": u["text"], "kind": u["kind"], "start": cursor / rate,
-                              "can_correct": u["id"] in names, "speaker": names.get(u["id"]), "voice": voices.get(vid) or "",
-                              "edited": u["id"] in gs.takes})
+                              "can_correct": u["id"] in names, "speaker": names.get(u["id"]), "voice": " + ".join(voices.get(v) or "" for v in (vid if isinstance(vid, tuple) else [vid])),
+                              "ensemble": isinstance(vid, tuple), "edited": u["id"] in gs.takes})
                 cursor += frames + rate * gs.pause_ms // 1000
         except (OSError, EOFError, wave.Error):
             raise WorkspaceError("chapter_failed", status=409)
@@ -293,6 +294,8 @@ class Workspace:
             wp["edits"].pop(key, None)
         else:
             vid = edit["voice_id"]
+            if vid and isinstance(self.gen_settings(work_id).voices.get(u["id"]), tuple):
+                raise WorkspaceError("cast_conflict", status=409)
             if vid and not any(v["id"] == vid for v in self.voices()["voices"]):
                 raise WorkspaceError("voice_required")
             wp["edits"][key] = {"take": uuid.uuid4().hex, "voice": vid or wp["edits"].get(key, {}).get("voice")}
@@ -474,6 +477,9 @@ class Workspace:
             ch = book["chapters"]
             if not 1 <= index < len(ch):
                 raise WorkspaceError("not_found", status=404)
+            # Preserve the recording boundaries even when later chapters move.
+            if "utterance_sections" not in book:
+                book["utterance_sections"] = [{k: c[k] for k in ("start", "end", "title")} for c in ch]
             ch[index - 1]["end"] = ch[index]["end"]
             del ch[index]
         return self._edit(work_id, change)

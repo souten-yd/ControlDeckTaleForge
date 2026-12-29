@@ -68,7 +68,7 @@ imports = sa.Table(
 
 BOOK_KEYS = ("text", "ruby", "chapters", "reading_entries")
 # Kept when present: what the workspace needs to show and resolve "needs attention" marks.
-BOOK_OPTIONAL = ("warnings", "chapters_need_review", "format", "source_sha256", "resolved", "reading_dict")
+BOOK_OPTIONAL = ("warnings", "chapters_need_review", "format", "source_sha256", "resolved", "reading_dict", "utterance_sections")
 
 
 class Store:
@@ -123,7 +123,7 @@ class Store:
             return False
         from .speakers import tables as t
         with self.engine.begin() as c:
-            for table in (t.calls, t.characters, t.labels, t.corrections, t.runs, t.series_works):
+            for table in (t.calls, t.characters, t.ensemble, t.labels, t.corrections, t.runs, t.series_works):
                 c.execute(sa.delete(table).where(table.c.owner == owner, table.c.work_id == work_id))
             c.execute(sa.delete(prefs).where(prefs.c.owner == owner, prefs.c.scope.in_([f"work:{work_id}", f"listen:{work_id}"])))
             c.execute(sa.delete(books).where(books.c.owner == owner, books.c.work_id == work_id))

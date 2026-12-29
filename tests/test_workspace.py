@@ -131,6 +131,11 @@ class Api(unittest.TestCase):
         self.assertEqual(first_target([intro, scene, []], settings), [0])
         self.assertEqual(first_target([intro, intro, scene, intro], settings), [0])
         self.assertEqual(first_target([scene, scene, scene], settings), [0])
+        self.assertEqual(first_target([intro[:1]] * 20), [0, 1, 2, 3, 4])
+        self.assertEqual(first_target([intro[:1], [], scene[:1]], settings), [0])
+        self.assertEqual(first_target([intro[:1], scene[:1], intro[:1]], settings), [0, 1])
+        self.assertEqual(first_target([[], scene[:1]]), [1])
+        self.assertEqual(first_target([[], []]), [])
 
     def test_first_chapter_then_the_rest_then_m4b(self):
         wid = self.put().json()["id"]

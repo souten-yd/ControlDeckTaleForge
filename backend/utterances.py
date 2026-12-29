@@ -171,8 +171,14 @@ def split_book(book, *, max_chars=MAX_CHARS):
     text, ruby = book["text"], book.get("ruby", [])
     dictionary = reading_dictionary(book.get("reading_dict"))
     out = []
-    for ci, ch in enumerate(book["chapters"]):
-        seq, pos, first_line = 0, ch["start"], True
+    chapters = book["chapters"]
+    ci = seq = 0
+    for section, ch in enumerate(book.get("utterance_sections", chapters)):
+        # A merge changes the playback chapter, never the original recording id.
+        while ci + 1 < len(chapters) and ch["start"] >= chapters[ci + 1]["start"]:
+            ci += 1
+            seq = 0
+        original_seq, pos, first_line = 0, ch["start"], True
         while pos < ch["end"]:
             nl = text.find("\n", pos, ch["end"])
             line_end = ch["end"] if nl < 0 else nl
@@ -189,10 +195,11 @@ def split_book(book, *, max_chars=MAX_CHARS):
                     s, e = _trim(text, s, e)
                     if s >= e or not READABLE.search(text[s:e]):
                         continue
-                    out.append({"id": f"c{ci + 1:03d}-u{seq + 1:05d}-p{s}", "chapter": ci, "seq": seq,
+                    out.append({"id": f"c{section + 1:03d}-u{original_seq + 1:05d}-p{s}", "chapter": ci, "seq": seq,
                                 "start": s, "end": e, "kind": kind, "speaker": "narrator",
                                 "text": text[s:e], "speak": speak_text(text, s, e, ruby, dictionary)})
                     seq += 1
+                    original_seq += 1
     return out
 
 

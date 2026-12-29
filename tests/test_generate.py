@@ -218,6 +218,60 @@ class Run(unittest.TestCase):
         self.assertEqual(len(self.fake.calls) - before, 1)
         self.assertTrue(all(c["ok"] for c in r["chapters"]))
 
+    def test_ensemble_retries_only_invalid_voice_and_resamples_without_replacing_valid_source(self):
+        import io
+        import wave
+
+        def wav(rate, sample):
+            data = io.BytesIO()
+            with wave.open(data, "wb") as out:
+                out.setparams((1, 2, rate, 0, "NONE", ""))
+                out.writeframes(sample * (rate // 10))
+            return data.getvalue()
+
+        self.store.save_book("local", self.work, book("「おーい」"))
+        line, = utterances.split_book(self.store.get_book("local", self.work))
+        first = wav(24000, b"\x00\x20")
+        second = wav(48000, b"\x00\x10")
+        for n, bad in enumerate([wav(48000, bytes(2)), second[:44], second[:-100]]):
+            with self.subTest(case=n):
+                voices = (f"a{n}", f"b{n}")
+                self.s = generate.GenerateSettings("narrator", voices={line["id"]: voices})
+                clips = iter([first, bad, second])
+
+                def run():
+                    return generate.run(self.store, "local", self.work, self.fake, lambda *_: next(clips),
+                                        self.s, self.root, "host-job-1", "all")["chapters"][0]["ok"]
+
+                self.assertFalse(run())
+                dest = generate.audio_path(self.root, self.work, line, self.s)
+                self.assertFalse(dest.exists())
+                self.assertTrue(run())
+                items = self.fake.calls[-1]["body"]["items"]
+                self.assertEqual([x["input"]["voice_id"] for x in items], [voices[1]])
+                with wave.open(str(dest)) as f:
+                    self.assertEqual((f.getframerate(), f.getnframes()), (24000, 2400))
+                for voice, source in zip(voices, (first, second)):
+                    setting = generate.GenerateSettings(voice)
+                    self.assertEqual(generate.audio_path(self.root, self.work, line, setting).read_bytes(), source)
+
+    def test_ensemble_stop_between_host_requests_reuses_each_recording(self):
+        # All eight takes belong to one quote and require three calls with batch_size=3.
+        self.store.save_book("local", self.work, book("「いっしょに！」"))
+        line, = utterances.split_book(self.store.get_book("local", self.work))
+        voices = tuple(f"v{i}" for i in range(8))
+        self.s = generate.GenerateSettings("narrator", batch_size=3, voices={line["id"]: voices})
+        report = generate.run(self.store, "local", self.work, self.fake, FakeSonicForge.fetch_audio,
+                              self.s, self.root, "host-job-1", "all", should_stop=lambda: bool(self.fake.calls))
+        self.assertTrue(report["stopped"])
+        self.assertEqual(len(self.fake.calls), 1)
+        self.assertFalse(generate.audio_path(self.root, self.work, line, self.s).exists())
+        self.assertEqual({j["state"] for j in self._all()}, {"interrupted"})
+        self.assertTrue(self.go("all")["chapters"][0]["ok"])
+        sent = [item["input"]["voice_id"] for call in self.fake.calls for item in call["body"]["items"]]
+        self.assertEqual(sent, list(voices))
+        self.assertTrue(generate.audio_path(self.root, self.work, line, self.s).exists())
+
     def test_unavailable_route_stops_the_run_and_marks_failed(self):
         self.fake.unavailable = True
         r = self.go("all")

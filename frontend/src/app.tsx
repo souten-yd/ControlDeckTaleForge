@@ -59,7 +59,7 @@ function App() {
       {!studioOpen && view === "settings" && <SettingsView />}
       <AttentionSheet />
       <RenameSheet />
-      <FixSheet work={work} />
+      {!studioOpen && <FixSheet work={work} />}
       <SeriesSheet />
       <CvSheet />
       <CvPicker />

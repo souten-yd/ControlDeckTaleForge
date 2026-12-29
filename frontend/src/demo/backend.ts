@@ -32,13 +32,15 @@ function plan(work: DemoWork): void {
   work.made = work.per.map((list, index) => Math.min(work.made[index] ?? 0, list.length));
 }
 
-/** 「まず 1 章」の範囲。題名だけの短い区切り（冒頭）は、本文のある最初の章まで一緒に作る（本番と同じ）。 */
+/** 「まず 1 章」の範囲。短い章は累計5発話までまとめ、最終章は残す。 */
 function firstTarget(work: DemoWork): number[] {
   const out: number[] = [];
-  for (let index = 0; index < work.per.length; index += 1) {
-    if (!work.per[index].length) continue;
+  const real = work.per.flatMap((us, i) => us.length ? [i] : []);
+  let count = 0;
+  for (const index of real.slice(0, Math.max(1, real.length - 1))) {
     out.push(index);
-    if (work.per[index].length >= 5) break;
+    count += work.per[index].length;
+    if (count >= 5) break;
   }
   return out;
 }
@@ -63,7 +65,7 @@ function detail(work: DemoWork): WorkDetail {
     id: work.id, title: work.title, created: work.created, format: work.book.format,
     state: alive ? "generating" : allDone ? "done" : state === "paused" ? "paused" : chaptersDone ? "partial" : "imported",
     chars: work.book.text.length, ruby_count: work.book.ruby.length,
-    chapters_total: real.length, chapters_done: chaptersDone,
+    chapters_total: real.length, chapters_done: chaptersDone, preview_chapters: firstTarget(work).length,
     utterances_total: real.reduce((sum, index) => sum + work.per[index].length, 0),
     attention: items.filter((item) => !item.resolved).length, attention_items: items,
     chapters: work.book.chapters.map((chapter, index) => ({

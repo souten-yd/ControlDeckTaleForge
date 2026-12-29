@@ -118,3 +118,11 @@ series_characters = sa.Table(
     sa.Column("history", sa.Text, nullable=False),        # JSON: [{work_id, text, from, to, at}] (what people fixed)
     sa.Column("updated", sa.Float, nullable=False),
 )
+
+ensemble = sa.Table(
+    "speaker_ensemble", meta,
+    sa.Column("owner", sa.String, primary_key=True),
+    sa.Column("work_id", sa.String, primary_key=True),
+    sa.Column("utt_id", sa.String, primary_key=True),
+    sa.Column("cv_id", sa.String, primary_key=True),
+)

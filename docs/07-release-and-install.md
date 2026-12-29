@@ -7,8 +7,8 @@
 1. ControlDeck に次の 2 つの PR がマージされ、本番がそれを含む版で動いている。
    - **委譲の成果物の受け取り口**（`GET /addon-runtime/{caller}/delegate/{target}/assets/{asset_id}/content`）。これが無いと、SonicForge が作った音を TaleForge が受け取れない（Host の汎用の口が不足していたため、別 PR で足した。物語の話は Host に入れていない）。
    - **trusted-catalog の `tale-forge`**（公開鍵・許可する Host capability）。
-2. SonicForge が入っていて有効（0.7.0 以降）。TaleForge が呼ぶのは `sonic.generate.batch` だけ（M0）。
-3. ナレーターの声の `voice_id`（SonicForge の声一覧から。M0 は声の一覧の委譲が無いので、画面の設定で 1 つ指定する）。
+2. SonicForge が入っていて有効（0.7.0 以降）。音声生成とCVスタジオに必要な委譲は下記参照。
+3. 「作る」または「設定」からCVスタジオで声を作るか、SonicForgeの声を棚に保存する。棚の候補は名前と試聴で選べる。
 4. GPU: TaleForge は GPU を借りない。借りるのは SonicForge（音声の生成中だけ）。**本番の LLM が GPU を持っているときは、SonicForge の貸し出しの方針（auto/swap/llm_first）に従って待ちになる**。入れる前に空きを確かめる。
 
 ## 1. 作る・署名する（手元・ネットワーク不要）
@@ -70,7 +70,7 @@ systemctl --user restart control-deck-web.service        # 別プロセスで入
 
 続けて Host の画面（設定 → Add-on → TaleForge）で:
 1. 有効にする。許可する Host capability は manifest の宣言どおり（`context.read theme.read route.open files.pick files.export jobs.read jobs.write notifications.show ai.inference`）。
-2. **委譲の許可**: `sonic-forge:agent_tools:sonic.generate.batch` を許可（`POST /addons/tale-forge/enable` の `approved_delegations`、または詳細のエキスパート）。`sonic.voice.cast` は M1 まで許可しない。
+2. **委譲の許可**: `sonic-forge:agent_tools:sonic.generate.batch` を許可（`POST /addons/tale-forge/enable` の `approved_delegations`、または詳細のエキスパート）。CVスタジオには `sonic.voice.cast`（workflow_executors）、`sonic.voice.list`・`sonic.voice.create`（agent_tools）も必要。録音を使う場合は `audio.capture` を確認。
 3. TaleForge の設定（歯車）でナレーターの声を 1 つ決める。
 
 ## 3. 確かめる（1 章）
@@ -80,7 +80,7 @@ systemctl --user restart control-deck-web.service        # 別プロセスで入
 |---|---|---|
 | サービス | `GET http://127.0.0.1:9150/health` が Add-on 契約 2.0 の形（`status: healthy`・`contract_version: "2.0"`・決まった項目だけ）。0.1.0 は ok を返して導入に失敗し、0.1.1 は余分な version を返して Host の health の検査（extra=forbid）に落ちた | `systemctl --user status cdapp-feature-tale-forge.service` |
 | 取り込み | 章と「要対応」が出る。ルビは本文に残らない | TaleForge の画面 |
-| 1 章の生成 | 「まず 1 章」で生成され、聞ける（`<audio>`）。M4B が落とせる | 画面 |
+| 冒頭試作と全編 | 冒頭で配役を試聴し、残りを作成。最初から全編を選んでも最後まで進み、章付きM4Bが落とせる | 画面 |
 | Host Job | 実行中は Host の Job 一覧に「TaleForge: 作品名」が出て進み、終わりは succeeded（止めると canceled） | Host の Job 一覧 |
 | 委譲 | 監査に `addon.delegate`（呼ぶ側 tale-forge→sonic-forge・local_only: true）と `addon.delegated_in`、受け取りの `addon.delegate.asset`。本文は残らない | 監査ログ |
 | GPU | 生成の間だけ SonicForge が借り、終わると返る（TaleForge は借りない） | リソースの画面 |

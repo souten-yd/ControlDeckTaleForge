@@ -150,11 +150,11 @@ export function ScriptPlayer({ work, index }: { work: WorkDetail; index: number 
             onClick={() => { audio.current?.pause(); setVoice(""); setEditing(true); }}>{t("script.edit")}</Button>
         </Row>}
         {line && editing && <Stack gap={2}>
-          <Field label={t("script.only")} hint={t("script.hint")}>
+          {line.ensemble ? <p className="fk-hint">{line.voice}</p> : <Field label={t("script.only")} hint={t("script.hint")}>
             <Select aria-label={t("script.only")} data-tf-line-voice value={voice} onChange={setVoice}
               options={[{ value: "", label: t("script.same", { name: line.voice || t("voice.default") }) },
                 ...voices.map(v => ({ value: v.id, label: v.name || t("voice.default") }))]} />
-          </Field>
+          </Field>}
           {sample?.has_sample && <LazyAudio key={sample.id} src={backend().cv.sampleUrl(sample)} label={t("voice.preview")} />}
           <Row wrap justify="end">
             <Button size="sm" onClick={() => setEditing(false)}>{t("rename.cancel")}</Button>
