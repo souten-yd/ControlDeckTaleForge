@@ -127,6 +127,9 @@ class HostAI:
         self.answered = False                       # until the first answer the model may still be waking
         self._client = httpx.Client(timeout=MAX_TIMEOUT + 15, follow_redirects=False, transport=transport)
 
+    def close(self):
+        self._client.close()
+
     def complete(self, messages, *, max_tokens, thinking=False, timeout_seconds=120):
         if not self.base_url or self.credentials is None:
             raise AIUnavailable("Host AI is not configured", code="not_configured", transient=False)

@@ -32,10 +32,13 @@ export interface Candidate {
   recommended: boolean; checked: boolean; issues: string[];
 }
 /** ready ＝ 候補ができて利用者の選択を待っている。saving ＝ 選んだ後、サーバーが登録（と配役）を進めている。 */
-export type DraftState = "running" | "ready" | "saving" | "saved" | "failed" | "canceled";
+export type DraftState = "running" | "suggested" | "ready" | "saving" | "saved" | "failed" | "canceled";
 /** 作り始めたときの画面の文脈（割り当てる人物・作り直す声）。下書きと一緒にサーバーが持ち、開き直した画面が続きを出す。 */
 export interface DraftContext { narrator?: string; for_person?: { work_id: string; id: string; name: string; series_id: string | null }; replace?: string }
+interface Source { chapter: number; quote: number }
 export interface Draft {
+  profile?: { casting?: { age?: number; gender?: "male" | "female" }; age?: number; gender?: "male" | "female"; age_source?: Source; gender_source?: Source;
+    caption: string; model: string; quotes: number } | null;
   id: string; state: DraftState; method: CvMethod;
   input: { name?: string | null; description?: string | null; sample_text?: string | null; candidates?: number | null; variation?: number | null };
   candidates: Candidate[];
@@ -47,6 +50,7 @@ export interface Draft {
   assign_error?: string | null;
 }
 export interface DraftBody {
+  suggest?: boolean;
   method: CvMethod; name?: string; description?: string; sample_text?: string; candidates?: number; variation?: number;
   upload_id?: string; reference_text?: string; rights_confirmed?: boolean; base_voice_id?: string;
   context?: DraftContext;

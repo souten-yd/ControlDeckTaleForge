@@ -285,3 +285,8 @@ button.tf-rowbtn:hover { background: var(--fk-hover); }
   .tf-player-top .tf-expand { padding-inline:5px; font-size:12px; }
   .tf-player-top .tf-toptools { gap:3px; }
 }
+
+.tf-cv-profile { padding: 16px; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 16px; background: linear-gradient(120deg, #bd92451a, transparent); }
+.tf-cv-profile small { display: block; font-size: 12px; letter-spacing: .04em; opacity: .82; }
+.tf-cv-profile p { line-height: 1.7; margin: 10px 0; }
+.tf-cv-profile p:last-child { margin-bottom: 0; }
