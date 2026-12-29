@@ -92,6 +92,37 @@ try {
   await page.locator("h2").filter({hasText:"冒頭"}).waitFor();
   assert.deepEqual(errors, []);
   console.log("PASS script player: correction, chapter rebuild, custom CV, 320px, next chapter");
+
+  await page.goto("http://127.0.0.1:" + Number(process.argv[2]) + "/");
+  await page.getByText("ライブラリ", { exact: true }).first().click();
+  await page.getByText("月白の航路", { exact: true }).first().click();
+  await page.locator('[data-tf-role="澪"] button').click();
+  await page.locator('[data-tf-cv-make-for]').click();
+  assert.equal(await page.locator('[data-tf-cv-age]').inputValue(), "");
+  assert.ok(await page.locator('[data-tf-cv-make]').isDisabled());
+  await page.locator('[data-tf-profile-start]').click();
+  await page.locator("[data-tf-profile-apply]").waitFor();
+  await page.reload();
+  await page.getByText("ライブラリ", { exact: true }).first().click();
+  await page.getByText("月白の航路", { exact: true }).first().click();
+  await page.locator('[data-tf-role="澪"] button').click();
+  await page.locator("[data-tf-cv-make-for]").click();
+  assert.equal(await page.locator("[data-tf-cv-age]").inputValue(), "");
+  await page.locator('[data-tf-profile-apply]').click();
+  assert.equal(await page.locator('[data-tf-cv-age]').inputValue(), "27");
+  assert.match(await page.locator('#tf-cv-text').inputValue(), /透明感/);
+  assert.ok(await page.locator('[data-tf-cv-make]').isEnabled());
+  for (const width of [320, 1280]) {
+    await page.setViewportSize({ width, height: width === 320 ? 1230 : 1000 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    if (process.env.TF_PROFILE_SHOTS)
+      await page.screenshot({ path: process.env.TF_PROFILE_SHOTS + "/profile-" + width + ".png", fullPage: true });
+  }
+  const request = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/cv/drafts"));
+  await page.locator('[data-tf-cv-make]').click();
+  assert.match((await request).postDataJSON().description, /^27歳の女性。澄んだ/);
+  assert.deepEqual(errors, []);
+  console.log("PASS CV profile: unknown defaults, read, apply, candidate request, 320px and 1280px");
   await embedded(browser, process.argv[2]);
 } finally {
   await browser.close();

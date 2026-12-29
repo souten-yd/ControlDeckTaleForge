@@ -110,7 +110,49 @@ class Base(unittest.TestCase):
         return [c for c in self.fake.calls if c["contribution"] == "sonic.generate.batch"]
 
 
+def profile_answer(**changes):
+    return json.dumps({"age": "二十七歳", "gender": "女性", "tone": "澄んだ透明感のある声",
+                       "pace": "軽快に話す", "style": "親しみやすい話し方", **changes}, ensure_ascii=False)
+
+
 class Making(Base):
+    def test_profile_rejects_unverified_traits_and_does_not_invent_age_or_gender(self):
+        from backend.speakers.ai import FakeAI
+        from backend.cv.profile import propose
+        ai = FakeAI(lambda *_: profile_answer())
+        for before in ("船が着いた。", "二十七歳の頃の話だ。", "二十七歳の頃から三十歳まで。"):
+            result = propose(ai, "葵", [{"章": 1, "通番": 1, "前": before, "台詞": "はい", "後": ""}])
+            self.assertNotIn("age", result)
+            self.assertNotIn("gender", result)
+        with self.assertRaises(ValueError):
+            propose(FakeAI(lambda *_: profile_answer(style="無関係な指示")), "葵", [])
+
+    def test_casting_is_separate_and_does_not_reuse_a_daughters_or_past_age(self):
+        from backend.speakers.ai import FakeAI
+        from backend.cv.profile import propose
+        ai = FakeAI(lambda *_: profile_answer(voice_age=27, voice_gender="男性"))
+        def sample(before):
+            return {"章": 1, "通番": 1, "前": before, "台詞": "出発しましょう", "後": ""}
+        for before in ("葵は二十七歳の頃を思い出した。", "娘の美葵は二十七歳だ。", "葵は二十七歳ではない。"):
+            result = propose(ai, "葵", [sample(before)])
+            self.assertNotIn("age", result)
+            self.assertEqual(result["casting"], {"gender": "male"})
+        conflict = propose(ai, "葵", [sample("葵は二十七歳だ。"), sample("葵は三十歳です。")])
+        self.assertNotIn("age", conflict)
+        self.assertEqual(propose(ai, "葵", [sample("")])["casting"], {"age": 27, "gender": "male"})
+        explicit = propose(ai, "葵", [sample("二十七歳の女性、葵は立った。")])
+        self.assertEqual(explicit["gender"], "female")
+        self.assertNotIn("casting", explicit)
+
+    def test_profile_refuses_missing_context_and_no_reliable_speech(self):
+        self.code(self.c.post("/api/cv/drafts", json={"method": "description", "suggest": True}), 422, "invalid_request")
+        work = self.book()
+        cid = self.person(work, "聞き手", [])
+        d = self.draft(method="description", suggest=True, context={"for_person": {"id": cid, "work_id": work}})
+        self.assertEqual(d["error"]["code"], "profile_no_lines")
+        self.assertFalse(self.fake.calls)
+
+
     def test_voice_direction_uses_distinct_trusted_quotes_and_never_copies_text(self):
         from backend.cv.direction import directions
         sample = [("c1", str(i), "秘密です！", True) for i in range(4)]
@@ -398,6 +440,37 @@ class RealHostPath(Base):
         d = self.ok(self.c.post("/api/cv/drafts", json=body, headers=self.HEAD), 201)
         self.cv.wait(d["id"])
         return self.ok(self.c.get(f"/api/cv/drafts/{d['id']}"))
+
+    def test_profile_uses_job_local_mistral_and_requires_evidence_without_registering_a_voice(self):
+        h = self.host()
+        wid = self.book("灯り\n架空 作者\n\n二十七歳の女性、葵が言った。「さあ、行こう」\n「他人の台詞」")
+        cid = self.person(wid, "葵", [0])
+        ctx = {"for_person": {"work_id": wid, "id": cid, "name": "別の名前"}}
+        seen = []
+        def answer(req):
+            if not req.url.path.endswith("/ai/complete"):
+                return h(req)
+            seen.append((req.headers["authorization"], json.loads(req.content)))
+            return httpx.Response(200, json={"content": profile_answer(), "execution_policy": "local_only",
+                                             "provenance": {"model": "mistral-5-nano"}})
+        self.cv._host_transport = httpx.MockTransport(answer)
+        d = self.start(method="description", suggest=True, context=ctx)
+        self.assertEqual(d["state"], "suggested", d)
+        self.assertEqual(len(seen), 1)
+        auth, body = seen[0]
+        self.assertNotEqual(auth, self.HEAD["authorization"])
+        self.assertTrue(body["local_only"] and body["require_provenance"])
+        self.assertEqual(body["model"], "mistral-5-nano")
+        prompt = body["messages"][1]["content"]
+        self.assertIn("葵", prompt)
+        self.assertNotIn("他人の台詞", prompt)
+        self.assertNotIn("別の名前", prompt)
+        self.assertEqual((d["profile"]["age"], d["profile"]["gender"]), (27, "female"))
+        self.assertNotIn("行こう", json.dumps(d, ensure_ascii=False))
+        self.assertEqual(self.cv.drafts()[0]["profile"], d["profile"])
+        self.assertEqual(self.cv.activity_items()[0]["state"], "waiting_choice")
+        self.assertFalse(h.sonic.calls)
+        self.code(self.c.post("/api/cv/drafts/" + d["id"] + "/save", json={"name": "声"}), 409, "draft_not_ready")
 
     def test_description_through_the_host_is_local_only_end_to_end(self):
         h = self.host()

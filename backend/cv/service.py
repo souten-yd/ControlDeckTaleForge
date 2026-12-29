@@ -35,7 +35,8 @@ from ..delegation import DelegationError, DelegationUnavailable, FakeSonicForge,
 from ..host import HostError, HostRuntime
 from ..speakers import voice
 from ..store import Store
-from . import tables as t
+from . import profile, tables as t
+from ..speakers.ai import AIError, HostAI
 from .direction import directions
 
 log = logging.getLogger("taleforge.cv")
@@ -306,7 +307,7 @@ class CvService:
                                                   "rights_basis", "variation")},
                 # where the screen was when it began (a person to cast, a CV to remake): a reopened page goes on from it
                 "context": inp.get("context") or {}, "cv_id": inp.get("cv_id"), "assign_error": inp.get("assign_error"),
-                "candidates": candidates,
+                "candidates": candidates, "profile": inp.get("profile"),
                 "progress": {"phase": r["phase"], "done": r["done"], "total": r["total"]} if r["state"] == "running" else None,
                 "error": {"code": r["error"]} if r["error"] else None, "created": r["created"], "updated": r["updated"]}
 
@@ -340,7 +341,15 @@ class CvService:
         if not JA.search(sample):
             raise CvError("japanese_required")
         inp: dict = {"name": _clean(body.get("name"), NAME_MAX), "sample_text": sample, "context": _context(body.get("context"))}
-        if method == "description":
+        suggest = body.get("suggest") is True
+        if suggest:
+            person = inp["context"].get("for_person") or {}
+            if (method != "description" or not person.get("id") or not person.get("work_id")
+                    or inp["context"].get("narrator") or inp["context"].get("replace")):
+                raise CvError("invalid_request")
+            self.speakers._work(person["work_id"])
+            inp["suggest"] = True
+        elif method == "description":
             caption = _clean(body.get("description"), 1000)
             if not caption:
                 raise CvError("description_required")
@@ -371,7 +380,7 @@ class CvService:
         if not way["available"]:
             raise CvError(way["reason"], status=503 if way["reason"] == "not_configured" else 409)
         self._purge()
-        session = self._session(host_auth, "声づくり")
+        session = self._session(host_auth, "会話から声を提案" if suggest else "声づくり")
         if body.get("discard"):               # the draft this one replaces ("make other candidates"): the server drops it
             try:
                 self.discard_draft(str(body["discard"]), keep_upload=inp.get("upload_id"))
@@ -408,6 +417,34 @@ class CvService:
         try:
             if self.fake and self.settings.fake_delay_ms:      # fake only: leave time to see the progress and to cancel
                 time.sleep(min(self.settings.fake_delay_ms * 4, 4000) / 1000)
+            if inp.get("suggest"):
+                self._patch_draft(draft_id, phase="profiling", total=1)
+                person = inp["context"]["for_person"]
+                try:
+                    name, samples = profile.material(self.speakers, person["work_id"], person["id"])
+                except KeyError:
+                    raise CvError("unknown_character") from None
+                if not samples:
+                    raise CvError("profile_no_lines")
+                if not self._alive(draft_id) or session.cancel_requested():
+                    self._patch_draft(draft_id, state="canceled")
+                    status, error = "canceled", None
+                    return
+                ai = self.speakers.ai if self.fake else HostAI(
+                    self.settings.host_url, session.host_job.authorization, transport=self._host_transport, model=profile.MODEL)
+                try:
+                    suggestion = profile.propose(ai, name, samples)
+                except AIError:
+                    raise CvError("profile_unavailable") from None
+                except ValueError:
+                    raise CvError("profile_invalid") from None
+                if session.cancel_requested():
+                    self._patch_draft(draft_id, state="canceled")
+                if self._patch_draft(draft_id, state="suggested", phase="", input={**inp, "profile": suggestion}, error=None):
+                    status, error = "succeeded", None
+                else:
+                    status, error = "canceled", None
+                return
             if method == "description":
                 cands = self._make_design(draft_id, inp, session)
             elif method == "reference":
@@ -420,7 +457,7 @@ class CvService:
                 status, error = "succeeded", None
             else:
                 status = "canceled"
-        except DelegationError as e:
+        except (DelegationError, CvError) as e:
             error = e.code
             self._patch_draft(draft_id, state="failed", error=e.code[:80])
         except Exception as e:  # noqa: BLE001  (never log a caption or audio)
@@ -505,7 +542,7 @@ class CvService:
         """Voices being made: running, waiting for the choice, being registered, or failed. Newest first."""
         with self.engine.connect() as c:
             rows = c.execute(sa.select(t.drafts).where(t.drafts.c.owner == self.owner,
-                                                       t.drafts.c.state.in_(("running", "ready", "saving", "failed")))
+                                                       t.drafts.c.state.in_(("running", "ready", "suggested", "saving", "failed")))
                              .order_by(t.drafts.c.created.desc())).mappings().all()
         return [self._draft(dict(r)) for r in rows]
 
@@ -515,7 +552,7 @@ class CvService:
             p = d["progress"]
             out.append({"kind": "voice", "id": d["id"], "draft_id": d["id"],
                         "title": d["input"].get("name") or (d["context"].get("for_person") or {}).get("name") or "",
-                        "state": {"running": "running", "saving": "running", "ready": "waiting_choice", "failed": "failed"}[d["state"]],
+                        "state": {"running": "running", "saving": "running", "ready": "waiting_choice", "suggested": "waiting_choice", "failed": "failed"}[d["state"]],
                         "phase": "saving" if d["state"] == "saving" else (p or {}).get("phase") or "",
                         "progress": p["done"] / p["total"] if p and p["total"] and p["phase"] == "receiving" else None,
                         "error": d["error"]})

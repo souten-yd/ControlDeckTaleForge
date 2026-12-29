@@ -6,14 +6,15 @@ import time
 
 import uvicorn
 
-from tests.test_cv_studio import Base
+from tests.test_cv_studio import Base, profile_answer
+from backend.speakers.ai import FakeAI
 
 STORY = """月白の航路
 架空 作者
 
 第一章　星を渡る夜［＃「第一章　星を渡る夜」は中見出し］
 
-　金色の波が、静かに船べりを叩いた。
+　金色の波が、静かに船べりを叩いた。二十七歳の女性、澪が言った。
 「ずいぶん遠くまで来たね」
 　澪はランタンの火を少し絞った。
 「あの星が消える前に、港へ帰ろう」
@@ -29,6 +30,7 @@ STORY = """月白の航路
 
 
 def seed(c):
+    c.sv.ai = FakeAI(lambda *_: profile_answer())
     wid = c.book(STORY)
     path = "/api/works/" + wid
     c.ok(c.c.put(path + "/title", json={"title": "月白の航路"}))

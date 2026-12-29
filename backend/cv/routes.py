@@ -11,6 +11,7 @@ GRACE_SEC = 0.8     # a start request may wait this long for a quick finish; the
 
 
 class DraftIn(BaseModel):
+    suggest: bool = False
     method: str = Field(max_length=20)                      # description | reference | existing
     name: str | None = Field(default=None, max_length=120)
     description: str | None = Field(default=None, max_length=1000)

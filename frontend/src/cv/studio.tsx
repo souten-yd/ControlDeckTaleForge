@@ -16,9 +16,9 @@ const GENDER_WORD: Record<Gender, string> = { female: "女性", male: "男性" }
 /** 説明文の最初の一文は「30歳の女性。」の形（SonicForge が性別の食い違いをここで確かめる）。 */
 const HEAD = /^(\d{1,3})歳の(女性|男性)。\s*/;
 
-function splitCaption(text: string): { age: string; gender: Gender; rest: string } {
+function splitCaption(text: string): { age: string; gender: Gender | ""; rest: string } {
   const hit = HEAD.exec(text);
-  if (!hit) return { age: "30", gender: "female", rest: text };
+  if (!hit) return { age: "", gender: "", rest: text };
   return { age: hit[1], gender: hit[2] === "男性" ? "male" : "female", rest: text.slice(hit[0].length) };
 }
 
@@ -148,11 +148,11 @@ export function CvStudio() {
   const seed = splitCaption(studio.seedDescription);
   const [method, setMethod] = useState<CvMethod>(studio.method);
   const [age, setAge] = useState(seed.age);
-  const [gender, setGender] = useState<Gender>(seed.gender);
+  const [gender, setGender] = useState<Gender | "">(seed.gender);
   const [text, setText] = useState(seed.rest);
   const [sample, setSample] = useState(studio.seedSample && studio.seedSample !== caps?.default_sample_text ? studio.seedSample : "");
   const [count, setCount] = useState(3);
-  const [variation, setVariation] = useState(0);
+  const [variation, setVariation] = useState(studio.draft?.input.variation ?? 0);
   const [reference, setReference] = useState<Reference | null>(null);
   const [base, setBase] = useState("");
   const [pick, setPick] = useState(0);
@@ -166,6 +166,9 @@ export function CvStudio() {
   const [note, setNote] = useState(studio.replace?.note ?? "");
   const draft = studio.draft;
   // ready ＝ 選ぶのを待っている。saving ＝ 選んだ後、サーバーが登録（と配役）を進めている。
+  const profile = draft?.profile;
+  const suggestedAge = profile?.age ?? profile?.casting?.age;
+  const suggestedGender = profile?.gender ?? profile?.casting?.gender;
   const saving = studio.saving || draft?.state === "saving";
   const ready = draft?.state === "ready" || draft?.state === "saving";
   const running = draft?.state === "running" || studio.starting;
@@ -178,8 +181,8 @@ export function CvStudio() {
 
   const way = (id: CvMethod) => caps?.methods[id];
   const ageOk = /^\d{1,3}$/.test(age) && Number(age) >= 3 && Number(age) <= 110;
-  const caption = `${age}歳の${GENDER_WORD[gender]}。${text.trim()}`;
-  const can = method === "description" ? ageOk && text.trim().length > 0 : method === "reference" ? Boolean(reference) : Boolean(base);
+  const caption = gender && ageOk ? `${age}歳の${GENDER_WORD[gender]}。${text.trim()}` : "";
+  const can = method === "description" ? gender !== "" && ageOk && text.trim().length > 0 : method === "reference" ? Boolean(reference) : Boolean(base);
   const make = (nextVariation = variation) => {
     const common = { name: name.trim() || undefined, sample_text: sample.trim() || undefined };
     if (method === "description") void startDraft({ method, description: caption, candidates: count, variation: nextVariation, ...common });
@@ -215,7 +218,39 @@ export function CvStudio() {
 
             {method === "description" && !blocked && (
               <>
-                {studio.forPerson && advice && <Notice tone="info">{t("cv.direction", { n: advice.quotes })}</Notice>}
+                {studio.forPerson && !backend().demo && !running && !ready && (
+                  <div className="tf-cv-profile">
+                    {profile ? <>
+                      <small>MISTRAL 5 NANO　·　{t("cv.profile.count", { n: profile.quotes })}</small>
+                      <p>{profile.caption}</p>
+                      <Row wrap>
+                        {(["age", "gender"] as const).map(key => {
+                          const source = key === "age" ? profile.age_source : profile.gender_source;
+                          const label = key === "age" ? (suggestedAge && t("cv.profile.age", { n: suggestedAge }))
+                            : (suggestedGender && t(suggestedGender === "female" ? "cv.desc.female" : "cv.desc.male"));
+                          return <div key={key}>
+                            <b>{label || t("cv.profile.unknown", { field: t(key === "age" ? "cv.desc.age" : "cv.desc.gender") })}</b>
+                            <small>{source ? t("cv.profile.source", { chapter: source.chapter, quote: source.quote })
+                              : t(label ? "cv.profile.creative" : "cv.profile.manual")}</small>
+                          </div>;
+                        })}
+                      </Row>
+                      <p className="fk-hint">{t(profile.casting ? "cv.profile.reviewCast" : "cv.profile.review")}</p>
+                      <Row wrap>
+                        <Button data-tf-profile-apply onClick={() => {
+                          if (suggestedAge) setAge(String(suggestedAge));
+                          if (suggestedGender) setGender(suggestedGender);
+                          setText(profile.caption);
+                        }}>{t("cv.profile.apply")}</Button>
+                        <Button variant="ghost" size="sm" onClick={() => void discardDraft()}>{t("cv.profile.discard")}</Button>
+                      </Row>
+                    </> : <>
+                      <Button block data-tf-profile-start onClick={() => void startDraft({ method: "description", suggest: true, name: name.trim() })}>{t("cv.profile.start")}</Button>
+                      <p className="fk-hint">{t("cv.profile.hint")}</p>
+                    </>}
+                  </div>
+                )}
+                {studio.forPerson && advice && !profile && !ready && <p className="fk-hint">{t("cv.direction", { n: advice.quotes })}</p>}
                 <div className="tf-pair">
                   <Field label={t("cv.desc.gender")}>
                     <Chips label={t("cv.desc.gender")} value={gender} disabled={running}
@@ -224,7 +259,7 @@ export function CvStudio() {
                   <Field label={t("cv.desc.age")} htmlFor="tf-cv-age">
                     <div className="tf-age">
                       <TextInput id="tf-cv-age" inputMode="numeric" maxLength={3} value={age} disabled={running} data-tf-cv-age
-                        aria-invalid={!ageOk} onChange={(event) => setAge(event.target.value.replace(/[^\d]/g, ""))} />
+                        placeholder="3–110" aria-invalid={!!age && !ageOk} onChange={(event) => setAge(event.target.value.replace(/[^\d]/g, ""))} />
                     </div>
                   </Field>
                 </div>
@@ -276,13 +311,14 @@ export function CvStudio() {
             {draft?.state === "canceled" && <Notice tone="info">{t("cv.run.canceled")}</Notice>}
             {running ? (
               <div className="tf-pending" data-tf-cv-running>
-                <p className="tf-text"><b>{t(`cv.phase.${["designing", "receiving", "cloning", "previewing"].includes(phase) ? phase : "starting"}`)}</b></p>
+                <p className="tf-text"><b>{t(`cv.phase.${["profiling", "designing", "receiving", "cloning", "previewing"].includes(phase) ? phase : "starting"}`)}</b></p>
                 <Progress value={value} />
                 <p className="fk-hint">{t("cv.run.hint")} {t("cv.run.leave")}</p>
                 <Row justify="end"><Button data-tf-cv-cancel disabled={studio.starting} onClick={() => void cancelDraft()}>{t("cv.run.cancel")}</Button></Row>
               </div>
             ) : !blocked && !ready && (
-              <Button variant="primary" block disabled={!can} data-tf-cv-make onClick={() => make()}>{t(`cv.make.${method}`)}</Button>
+              <>{method === "description" && (!gender || !ageOk) && <p className="fk-hint">{t("cv.profile.required")}</p>}
+              <Button variant="primary" block disabled={!can} data-tf-cv-make onClick={() => make()}>{t(`cv.make.${method}`)}</Button></>
             )}
           </Stack>
         </Card>
