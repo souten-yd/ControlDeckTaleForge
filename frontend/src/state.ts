@@ -1,5 +1,5 @@
 import { confirmDialog, createStore, describeError, t, toast } from "@forge/kit";
-import { castRunning, loadCast } from "./cast/state";
+import { castRunning, loadCast, refreshFixContext } from "./cast/state";
 import { setActivityChanged, setCastChanged } from "./cv/state";
 import { backend, type Activity, type GenerateBody, type ImportStatus, type LlmChoice, type Scope, type VoiceList, type WorkDetail, type WorkSummary } from "./api";
 
@@ -48,6 +48,7 @@ export async function reloadVoices(): Promise<void> {
   catch (error) { app.set({ actionError: error }); }
 }
 setCastChanged(() => {
+  refreshFixContext();
   void reloadVoices();
   const id = app.get().workId;
   if (id) void backend().detail(id).then(work => {

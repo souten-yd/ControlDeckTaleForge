@@ -21,6 +21,7 @@ STORY = """月白の航路
 「もう少しだけ、ここにいたいな」
 　風がやんだ。帆の向こうに白い月が浮かんでいた。
 「じゃあ、あと五分だけ」
+「お二人とも、そろそろ帰りましょう」
 　二人は小さな船の上で空を見上げた。
 
 第二章　夜明け［＃「第二章　夜明け」は中見出し］
@@ -29,11 +30,28 @@ STORY = """月白の航路
 """
 
 
-def seed(c):
+def seed(c, empty=False):
     c.sv.ai = FakeAI(lambda *_: profile_answer())
     wid = c.book(STORY)
     path = "/api/works/" + wid
     c.ok(c.c.put(path + "/title", json={"title": "月白の航路"}))
+    if empty:
+        c.sv.ai = FakeAI(lambda *_: "なし")
+        c.sv.start(wid)
+        c.sv.wait(wid)
+        c.assertEqual(c.sv.status(wid)["state"], "succeeded")
+        c.person(wid, "澪", [0, 2])
+        c.person(wid, "遥人", [3])
+        q = c.sv._doc(wid)[1].quotes[1]
+        c.sv.repo.save_labels(wid, [{"utt_id": q.utt_ids[0], "qid": q.qid, "idx": q.idx,
+                                     "speaker": "_multi", "source": "analysis", "conf": 1.0}])
+        return
+    seed_cast(c, wid, path)
+    c.ok(c.c.post(path + "/generate", json={"scope": "all"}))
+    c.ws.wait(wid)
+
+
+def seed_cast(c, wid, path):
     for name, voice, desc, indexes in [
         ("澪", "花音", "20歳の女性。明るく透明感のある声。", [0, 2]),
         ("遥人", "千景", "24歳の男性。穏やかで低い声。", [1, 3]),
@@ -41,17 +59,21 @@ def seed(c):
         cv = c.designed(desc, name=voice)
         cid = c.person(wid, name, indexes)
         c.ok(c.c.put(f"{path}/speakers/characters/{cid}/voice", json={"cv_id": cv["id"]}))
+    c.person(wid, "船長", [4])
     narrator = c.designed("35歳の女性。静かで柔らかい声。", name="月乃")
     c.ok(c.c.put(path + "/narration", json={"voice_id": narrator["voice_id"], "use_cast": True}))
-    c.ok(c.c.post(path + "/generate", json={"scope": "all"}))
-    c.ws.wait(wid)
 
 
 def main():
+    run("empty")
+    run("assigned")
+
+
+def run(scenario):
     c = Base()
     c.setUp()
     try:
-        seed(c)
+        seed(c, empty=scenario == "empty")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             server = uvicorn.Server(uvicorn.Config(c.app, log_level="warning"))
@@ -63,7 +85,7 @@ def main():
                     if not thread.is_alive() or time.monotonic() > deadline:
                         raise RuntimeError("test server failed to start")
                     time.sleep(.05)
-                subprocess.run(["node", "tests/script_player.mjs", str(sock.getsockname()[1])], check=True, timeout=60)
+                subprocess.run(["node", "tests/script_player.mjs", str(sock.getsockname()[1]), scenario], check=True, timeout=60)
             finally:
                 server.should_exit = True
                 thread.join(5)

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { cv, loadCastVoices, loadShelves, openStudio } from "../cv/state";
+import { cv, loadCastVoices, loadShelves, openPicker, openStudio } from "../cv/state";
 import { backend } from "../api";
 import { Checkbox, LazyAudio, Badge, Button, Chips, EmptyState, ErrorNotice, ExpertOnly, Field, Progress, Row, Select, Sheet, Stack, TextInput, t, useLocale } from "@forge/kit";
 import { app, generate, isRunning } from "../state";
@@ -115,40 +115,65 @@ function Context({ pieces }: { pieces: ContextPiece[] | undefined }) {
   );
 }
 
-function Ensemble({ line, work, busy, near, save }: {
-  line: Line; work: WorkDetail; busy: boolean; near: string[]; save: (ids: string[]) => void;
+function Ensemble({ line, work, busy, target, save }: {
+  line: Line; work: WorkDetail; busy: boolean; target?: ContextPiece; save: (ids: string[]) => void;
 }) {
-  const [open, setOpen] = useState(line.speaker?.id === "_multi");
-  const [ids, setIds] = useState(line.cvIds ?? []);
+  const draft = cast.use(s => s.fix?.ensemble);
+  const open = draft?.open ?? (line.speaker?.id === "_multi");
+  const ids = draft?.ids ?? line.cvIds ?? [];
+  const update = (open: boolean, ids: string[]) => {
+    const fix = cast.get().fix;
+    if (fix?.items[fix.at]?.qid === line.qid) cast.set({ fix: { ...fix, ensemble: { open, ids } } });
+  };
   const shelf = cv.use(s => s.list);
   const error = cv.use(s => s.loadError);
-  const roles = cv.use(s => s.castWorkId === work.id ? s.castVoices?.characters : undefined);
+  const sheet = cv.use(s => s.castWorkId === work.id ? s.castVoices : null);
+  const roles = sheet?.characters;
+  const near = target?.nearby ?? [];
+  const uncast = (target?.nearby_uncast ?? []).flatMap(id => {
+    const role = roles?.find(r => r.id === id);
+    return role && !role.cv ? [role] : [];
+  });
   useEffect(() => { if (open) { void loadShelves(); void loadCastVoices(work.id); } }, [open, work.id]);
   const rank = (id: string) => near.includes(id) ? near.indexOf(id) : near.length;
   const voices = [...(shelf?.voices ?? [])].sort((a, b) => rank(a.id) - rank(b.id));
   const selected = voices.filter(v => ids.includes(v.id));
+  const needsVoices = new Set(voices.map(v => v.voice_id)).size < 2;
+  const voiceRow = (v: typeof voices[number]) => {
+    const checked = ids.includes(v.id);
+    const names = roles?.filter(r => r.cv?.id === v.id).map(r => r.name).join("・");
+    return <Stack key={v.id} gap={1}>
+      <Checkbox checked={checked} disabled={busy || (!checked && (ids.length >= 8 || selected.some(x => x.voice_id === v.voice_id)))}
+        onChange={yes => update(open, yes ? [...ids, v.id] : ids.filter(id => id !== v.id))}>
+        {v.name}{names && " (" + names + ")"} {near.includes(v.id) && <Badge>{t("cast.groupNear")}</Badge>}
+      </Checkbox>
+      {v.has_sample && <LazyAudio src={backend().cv.sampleUrl(v)} label={t("voice.preview")} />}
+    </Stack>;
+  };
   return <Stack gap={2}>
-    <Button data-tf-ensemble aria-expanded={open} disabled={busy} onClick={() => setOpen(!open)}>{t("cast.group")}</Button>
+    <Button data-tf-ensemble aria-expanded={open} disabled={busy} onClick={() => update(!open, ids)}>{t("cast.group")}</Button>
     {open && <>
       <p className="fk-hint">{t("cast.groupHint")}</p>
       {work.use_cast === false && <p className="fk-hint">{t("cast.groupSolo")}</p>}
-      {error ? <ErrorNotice error={error} /> : !shelf ? <Progress value={null} /> : new Set(voices.map(v => v.voice_id)).size < 2 && <>
+      {error ? <ErrorNotice error={error} /> : !shelf ? <Progress value={null} /> : !needsVoices &&
+        <Button variant="primary" data-tf-ensemble-save disabled={busy || selected.length < 2 || ids.length !== selected.length}
+          onClick={() => save(ids)}>{ids.length < 2 ? t("cast.groupChoose") : t("cast.groupSave", { n: ids.length })}</Button>}
+      {voices.filter(v => near.includes(v.id)).map(voiceRow)}
+      {shelf && uncast.length > 0 && <Stack gap={1}>
+        <p className="fk-hint">{t("cast.groupUncast")}</p>
+        <Row wrap>{uncast.map(role => {
+          const forPerson = { workId: work.id, id: role.id, name: role.name, seriesId: sheet?.scope.series_id ?? null };
+          return <Button key={role.id} size="sm" disabled={busy} data-tf-nearby-person={role.name}
+            onClick={() => voices.length ? openPicker(role, forPerson) : void openStudio({ forPerson, description: role.direction?.caption })}>
+            {t("cast.groupAssign", { name: role.name })}
+          </Button>;
+        })}</Row>
+      </Stack>}
+      {shelf && needsVoices && <>
         <p>{t("cast.groupEmpty")}</p>
-        <Button icon="plus" data-tf-group-create onClick={() => void openStudio()}>{t("voice.design")}</Button>
+        <Button icon="plus" disabled={busy} data-tf-group-create onClick={() => void openStudio()}>{t("voice.design")}</Button>
       </>}
-      <Button variant="primary" data-tf-ensemble-save disabled={busy || selected.length < 2 || ids.length !== selected.length}
-        onClick={() => save(ids)}>{t("cast.groupSave", { n: ids.length })}</Button>
-      {voices.map(v => {
-        const checked = ids.includes(v.id);
-        const names = roles?.filter(r => r.cv?.id === v.id).map(r => r.name).join("・");
-        return <Stack key={v.id} gap={1}>
-          <Checkbox checked={checked} disabled={busy || (!checked && (ids.length >= 8 || selected.some(x => x.voice_id === v.voice_id)))}
-            onChange={yes => setIds(yes ? [...ids, v.id] : ids.filter(id => id !== v.id))}>
-            {v.name}{names && " (" + names + ")"} {near.includes(v.id) && <Badge>{t("cast.groupNear")}</Badge>}
-          </Checkbox>
-          {v.has_sample && <LazyAudio src={backend().cv.sampleUrl(v)} label={t("voice.preview")} />}
-        </Stack>;
-      })}
+      {voices.filter(v => !near.includes(v.id)).map(voiceRow)}
     </>}
   </Stack>;
 }
@@ -178,7 +203,7 @@ function FixBody({ line, work, busy, choose }: { line: Line; work: WorkDetail; b
         {line.suspect && ` ${t("cast.fix.suspect")}`}
       </p>
       {!backend().demo && <Ensemble key={line.qid + ":" + line.cvIds?.join()} line={line} work={work} busy={busy}
-        near={pieces?.find(p => p.target)?.nearby ?? []} save={ids => choose("_multi", undefined, ids)} />}
+        target={pieces?.find(p => p.target)} save={ids => choose("_multi", undefined, ids)} />}
       <div className="tf-choices" data-tf-choices>
         {list.map((item, index) => {
           const current = line.human && line.speaker?.id === item.speaker.id && line.persona?.id === item.persona?.id;
