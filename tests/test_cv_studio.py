@@ -178,6 +178,27 @@ class Making(Base):
         listed = self.ok(self.c.get("/api/cv/voices"))
         self.assertEqual(([v["id"] for v in listed["voices"]], [s["id"] for s in listed["series"]]), ([cv["id"]], [sid]))
 
+    def test_design_seeds_follow_the_book_and_role_without_using_the_display_name(self):
+        def candidates(context, variation=0):
+            draft = self.draft(method="description", description="落ち着いた自然な声。", candidates=6,
+                               context=context, variation=variation)
+            seeds = [item["seed"] for item in draft["candidates"]]
+            design = self.fake.calls[-1]["body"]
+            self.assertEqual(design["seeds"], seeds)
+            self.assertNotIn("private-role", json.dumps(design))
+            self.assertEqual(len(set(seeds)), 6)
+            self.assertTrue(all(0 <= seed < 2**31 for seed in seeds))
+            return seeds
+
+        person = {"work_id": "first", "id": "private-role", "name": "あかり"}
+        base = candidates({"for_person": person})
+        self.assertEqual(base, candidates({"for_person": dict(person, name="灯")}))
+        for other in (dict(person, id="another"), dict(person, work_id="second")):
+            self.assertTrue(set(base).isdisjoint(candidates({"for_person": other})))
+        self.assertTrue(set(base).isdisjoint(candidates({"for_person": person}, 9999)))
+        self.assertTrue(set(base).isdisjoint(candidates({}, 9999)))
+        self.assertEqual(candidates({"narrator": "default"}), [1101, 2202, 3303, 4404, 5505, 6606])
+
     def test_other_candidates_use_other_seeds_and_a_failed_design_is_named(self):
         a = self.draft(method="description", description="40歳の男性。")
         b = self.draft(method="description", description="40歳の男性。", variation=1)
