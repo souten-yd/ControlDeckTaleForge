@@ -68,7 +68,7 @@ imports = sa.Table(
 
 BOOK_KEYS = ("text", "ruby", "chapters", "reading_entries")
 # Kept when present: what the workspace needs to show and resolve "needs attention" marks.
-BOOK_OPTIONAL = ("warnings", "chapters_need_review", "format", "source_sha256", "resolved", "reading_dict")
+BOOK_OPTIONAL = ("warnings", "chapters_need_review", "format", "source_sha256", "resolved", "reading_dict", "utterance_sections")
 
 
 class Store:

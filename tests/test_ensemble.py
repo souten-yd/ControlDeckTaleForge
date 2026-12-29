@@ -53,7 +53,7 @@ class Ensemble(Base):
                 out.setparams((1, 2, 24000, 0, "NONE", ""))
                 out.writeframes(struct.pack(f"<{len(samples)}h", *samples))
         with wave.open(io.BytesIO(mix_voices(paths)), "rb") as clip:
-            self.assertEqual(struct.unpack("<3h", clip.readframes(4)), (30000, -10000, 4000))
+            self.assertEqual(struct.unpack("<3h", clip.readframes(4)), (29200, -9733, 3893))
 
     def test_split_quote_only_cast_survives_reload_and_exports(self):
         import json
@@ -90,3 +90,33 @@ class Ensemble(Base):
         for name in ("遥とハル", "先生と澪", "澪と誰か", "遥か澪"):
             self.assertEqual(group_answer(name, cast), name)
         self.assertEqual(group_answer("遥と澪", [*cast, {"name": "遥と澪"}]), "遥と澪")
+
+    def test_merge_preserves_cast_and_mixed_audio_in_later_chapters(self):
+        from tests.test_workspace import BOOK
+        from backend.app import create_app
+        from backend.store import Store
+
+        w = self.book(BOOK)
+        a, b = [self.designed(name=n) for n in ("杏", "澪")]
+        self.cv.assign(w, self.person(w, "少女", [0, 1]), a["id"])
+        uid = self.sv._doc(w)[1].quotes[2].utt_ids[0]
+        self.sv.correct(w, uid, speaker="_multi", cv_ids=[a["id"], b["id"]])
+        before = self.cv.voice_map(w)
+        self.assertEqual(len(before), 3)
+        self.ws.start(w, "all")
+        self.ws.wait(w)
+        self.assertEqual(self.ws.detail(w)["state"], "done")
+        self.fake.calls.clear()
+        self.ws.merge_chapter(w, 1)
+        self.assertEqual(self.cv.voice_map(w), before)
+        self.assertEqual([l["chapter"] for l in self.sv.lines(w)["lines"]], [0, 0, 1])
+        self.ws.merge_chapter(w, 1)
+        fresh = create_app(self.settings, Store(self.settings.db_path), self.fake).state
+        self.assertEqual(fresh.cv.voice_map(w), before)
+        self.assertEqual(fresh.speakers.chapter_names(w, 0)[uid], "大勢")
+        fresh.workspace.start(w, "all")
+        fresh.workspace.wait(w)
+        self.assertEqual(fresh.workspace.detail(w)["state"], "done")
+        self.assertEqual(self.batches(), [])
+        rows = fresh.workspace.script(w, 0)["lines"]
+        self.assertEqual([l["id"] for l in rows if l["ensemble"]], [uid])

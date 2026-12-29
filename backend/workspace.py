@@ -114,12 +114,13 @@ FIRST_MIN_UTTERANCES = 5
 def first_target(per: list, settings: generate.GenerateSettings | None = None) -> list[int]:
     """"First chapter" for the listener: a text often opens with a title block that is cut as its own
     short chapter (冒頭). Those are taken along until the first chapter with a real body."""
+    real = [i for i, us in enumerate(per) if us]
     out = []
-    for i, us in enumerate(per):
-        if not us:
-            continue
+    count = 0
+    for i in real[:max(1, len(real) - 1)]:
         out.append(i)
-        if len(us) >= FIRST_MIN_UTTERANCES:
+        count += len(per[i])
+        if count >= FIRST_MIN_UTTERANCES:
             break
     if not out or not settings or not settings.voices:
         return out
@@ -476,6 +477,9 @@ class Workspace:
             ch = book["chapters"]
             if not 1 <= index < len(ch):
                 raise WorkspaceError("not_found", status=404)
+            # Preserve the recording boundaries even when later chapters move.
+            if "utterance_sections" not in book:
+                book["utterance_sections"] = [{k: c[k] for k in ("start", "end", "title")} for c in ch]
             ch[index - 1]["end"] = ch[index]["end"]
             del ch[index]
         return self._edit(work_id, change)

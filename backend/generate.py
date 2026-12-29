@@ -9,6 +9,7 @@ and returns WAV bytes. The real receiver is wired at the live integration (see d
 from array import array
 import sys
 import hashlib
+import math
 import io
 import os
 import subprocess
@@ -49,9 +50,14 @@ def voice_of(u, s: GenerateSettings) -> str | tuple[str, ...]:
     return s.voices.get(u["id"]) or s.narrator_voice_id
 
 
+def _voice_key(voice):
+    # Mix revisions invalidate the combined clip and its chapter but retain individual takes.
+    return f"ensemble-v2:{voice}" if isinstance(voice, tuple) else voice
+
+
 def _cast_key(us, s: GenerateSettings) -> str:
     """What the cast adds to a key over these utterances. Empty without a cast, so keys made before stay valid."""
-    pairs = [f"{u['id']}={s.voices[u['id']]}" for u in us if s.voices.get(u["id"])]
+    pairs = [f"{u['id']}={_voice_key(s.voices[u['id']])}" for u in us if s.voices.get(u["id"])]
     pairs.extend(f"take:{u['id']}={s.takes[u['id']]}" for u in us if u["id"] in s.takes)
     return hashlib.sha256("\0".join(pairs).encode()).hexdigest()[:12] if pairs else ""
 
@@ -59,7 +65,7 @@ def _cast_key(us, s: GenerateSettings) -> str:
 def _tag(u, s: GenerateSettings):
     # the audio key holds the voice that reads this utterance: a changed cast remakes only the lines it touches
     take = s.takes.get(u["id"], "")
-    return hashlib.sha256(f"{u['speak']}\0{voice_of(u, s)}\0{s.quality}{take}".encode()).hexdigest()[:8]
+    return hashlib.sha256(f"{u['speak']}\0{_voice_key(voice_of(u, s))}\0{s.quality}{take}".encode()).hexdigest()[:8]
 
 
 def audio_path(root: Path, work_id: str, u, s: GenerateSettings) -> Path:
@@ -161,7 +167,8 @@ def _finish(store, owner, job_id, ok, error=None, done=None):
 
 
 def mix_voices(paths):
-    """Align starts, zero-pad shorter voices and average in 32 bits to avoid clipping."""
+    """Align starts, zero-pad shorter voices, and use one bounded gain for the entire take."""
+    source_energy = 0
     total = array("i")
     fmt = None
     for path in paths:
@@ -178,7 +185,15 @@ def mix_voices(paths):
                 total.extend(array("i", [0]) * (len(samples) - len(total)))
             for i, sample in enumerate(samples):
                 total[i] += sample
-    mixed = array("h", (round(sample / len(paths)) for sample in total))
+                source_energy += sample * sample
+    energy = sum(x * x for x in total)
+    peak = max(map(abs, total), default=0)
+    if not peak:
+        raise ValueError("silent ensemble")
+    # Equal-power summing for unrelated voices. Don't amplify correlated voices
+    # or cancellation, and leave about 1 dB of peak headroom for AAC encoding.
+    gain = min(1 / math.sqrt(len(paths)), math.sqrt(source_energy / (len(paths) * energy)), 29200 / peak)
+    mixed = array("h", (round(sample * gain) for sample in total))
     if sys.byteorder != "little":
         mixed.byteswap()
     buf = io.BytesIO()
@@ -190,7 +205,8 @@ def mix_voices(paths):
     return buf.getvalue()
 
 
-def _run_batch(store, owner, work_id, delegation, fetch_audio, s, root, host_job_id, bjob, chunk):
+def _run_batch(store, owner, work_id, delegation, fetch_audio, s, root, host_job_id, bjob, chunk, should_stop):
+    """An ensemble can span several Host requests. None signals a stop between requests."""
     if not _begin(store, owner, bjob):
         return True, None
     pending, mixes, errors = [], [], []
@@ -208,6 +224,9 @@ def _run_batch(store, owner, work_id, delegation, fetch_audio, s, root, host_job
         if len(parts) > 1:
             mixes.append((dest, parts))
     for start in range(0, len(pending), s.batch_size):
+        if start and should_stop and should_stop():
+            jobs.transition(store, owner, bjob["id"], "interrupted")
+            return None
         group = pending[start:start + s.batch_size]
         items = [{"task": "speech.tts.synthesize", "input": {"text": u["speak"], "voice_id": vid},
                   "quality": s.quality, "content_language": "ja", "output": {"format": "wav"}}
@@ -297,8 +316,12 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
             batch = jobs.create(store, owner, work_id, "batch", f"batch:{work_id}:{ci}:{bi}:{bk}", bk,
                                 parent_id=cjob["id"], total=len(chunk))
             try:
-                ok, _ = _run_batch(store, owner, work_id, delegation, fetch_audio, settings, root,
-                                   host_job_id, batch, chunk)
+                outcome = _run_batch(store, owner, work_id, delegation, fetch_audio, settings, root,
+                                     host_job_id, batch, chunk, should_stop)
+                if outcome is None:
+                    stopped = True
+                    break
+                ok, _ = outcome
             except DelegationUnavailable as e:
                 ok, aborted = False, f"{e.code}: {e}"
             failed += 0 if ok else 1
