@@ -79,7 +79,7 @@ export interface VoicePlan { subjects: { id: string; name: string; lines: number
 export interface Series { id: string; title: string; author: string }
 export interface LedgerEntry { name: string; aliases: string[]; note: string; voice_policy: VoicePolicy; personas: string[]; corrections: number }
 /** 台詞の前後（地の文つき）。 */
-export interface ContextPiece { nearby?: string[]; kind: "narration" | "line"; text: string; speaker?: string; target?: boolean }
+export interface ContextPiece { nearby?: string[]; nearby_uncast?: string[]; kind: "narration" | "line"; text: string; speaker?: string; target?: boolean }
 
 export interface CastApi {
   status(workId: string): Promise<AnalysisStatus>;

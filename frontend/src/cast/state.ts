@@ -40,7 +40,10 @@ export type Undo =
   | { kind: "split"; who: Ref; parent: Ref }
   | { kind: "policy"; who: Ref; policy: VoicePolicy; before: VoicePolicy };
 export interface FixNote { qid: string; name: string; rebuild: Impact; suspects: number; reverted?: boolean }
-export interface FixState { fromScript?: { id: string; edited: boolean }; items: Line[]; at: number; note: FixNote | null; fromQueue: boolean; done: number }
+export interface FixState {
+  /** 同じ台詞から声作りに移って戻る間だけ、未確定のチェックを保つ。 */
+  ensemble?: { open: boolean; ids: string[] };
+  fromScript?: { id: string; edited: boolean }; items: Line[]; at: number; note: FixNote | null; fromQueue: boolean; done: number }
 export interface SeriesState { open: boolean; list: Series[]; currentId: string | null | undefined; ledger: LedgerEntry[] | null; busy: boolean }
 
 interface CastState {
@@ -282,15 +285,19 @@ export const closeFix = (): void => cast.set({ fix: null });
 export function moveFix(at: number): void {
   const fix = cast.get().fix;
   if (!fix || at < 0 || at >= fix.items.length) return;
-  cast.set({ fix: { ...fix, at } });
+  cast.set({ fix: { ...fix, at, ensemble: undefined } });
   void loadContext(fix.items[at]);
+}
+
+export function refreshFixContext(): void {
+  const fix = cast.get().fix;
+  if (fix) void loadContext(fix.items[fix.at]);
 }
 
 async function afterChange(): Promise<void> {
   cast.set({ context: {} });
   try { await Promise.all([refreshResults(), refreshAfterCorrection(cast.get().workId)]); } catch (error) { cast.set({ error }); }
-  const fix = cast.get().fix;
-  if (fix) void loadContext(fix.items[fix.at]);
+  refreshFixContext();
 }
 
 /** 台詞の話者を決める（その台詞だけが変わる）。済んだら次の未対応へ進む。 */
@@ -312,7 +319,7 @@ export async function fixLine(line: Line, body: CorrectBody, advance = true): Pr
       if (advance && fix.fromQueue && any < 0) { cast.set({ fix: null }); toast(t("cast.fix.cleared")); }
       else {
         const at = advance && fix.fromQueue && any >= 0 ? any : from;
-        cast.set({ fix: { ...fix, items, at, note, done: fix.done + 1 } });
+        cast.set({ fix: { ...fix, ensemble: undefined, items, at, note, done: fix.done + 1 } });
         void loadContext(items[at]);
       }
     }
@@ -329,7 +336,7 @@ export async function revertLine(line: Line): Promise<void> {
     const fresh = groupLines((await api().lines(workId, { chapter: line.chapter, limit: 1000 })).lines).find((other) => other.qid === line.qid);
     await afterChange();
     const fix = cast.get().fix;
-    if (fix && fresh) cast.set({ fix: { ...fix, items: fix.items.map((item) => (item.qid === line.qid ? fresh : item)), note: { qid: line.qid, name: nameOf(fresh.speaker), rebuild: result.rebuild, suspects: 0, reverted: true } } });
+    if (fix && fresh) cast.set({ fix: { ...fix, ensemble: undefined, items: fix.items.map((item) => (item.qid === line.qid ? fresh : item)), note: { qid: line.qid, name: nameOf(fresh.speaker), rebuild: result.rebuild, suspects: 0, reverted: true } } });
     cast.set({ error: null });
   } catch (error) { cast.set({ error }); }
 }

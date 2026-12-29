@@ -936,18 +936,21 @@ class CvService:
     def nearby_cvs(self, work_id, utts, chars, labels, order, q, overrides):
         resolved = self._resolve(work_id, chars)
         chapter = utts[order[q.utt_ids[0]]]["chapter"]
-        near = {}
+        near, uncast = {}, {}
         by_voice = {v["voice_id"]: i for i, v in self._cvs().items()} if overrides else {}
         for lb in labels:
             distance = abs(lb["idx"] - q.idx)
             if not 1 <= distance <= 6 or lb["utt_id"] not in order or utts[order[lb["utt_id"]]]["chapter"] != chapter:
                 continue
-            hit = resolved.get(voice.subject(lb, chars, order)) or {}
+            subject = voice.subject(lb, chars, order)
+            hit = resolved.get(subject) or {}
+            if subject in chars and not hit.get("cv_id") and lb["utt_id"] not in overrides and not lb.get("cv_ids"):
+                uncast[subject] = min(distance, uncast.get(subject, distance))
             single = by_voice.get(overrides[lb["utt_id"]]) if lb["utt_id"] in overrides else hit.get("cv_id")
             for cid in lb.get("cv_ids") or [single]:
                 if cid:
                     near[cid] = min(distance, near.get(cid, distance))
-        return sorted(near, key=near.get)
+        return sorted(near, key=near.get), sorted(uncast, key=uncast.get)
 
     def voice_map(self, work_id: str, _override: dict | None = None) -> dict:
         """utterance id -> SonicForge voice id, for the lines a cast character reads (everything else is the narrator).

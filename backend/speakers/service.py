@@ -452,7 +452,7 @@ class SpeakerService:
                 "ensembles": len({lb["qid"] for lb in rows if lb["speaker"] == "_multi"}),
                 "lines": [self._line(by[lb["utt_id"]], lb, chars, order) for lb in rows[:max(1, min(limit, 1000))]]}
 
-    nearby_cvs = staticmethod(lambda *args: [])
+    nearby_cvs = staticmethod(lambda *args: ([], []))
     valid_ensemble = staticmethod(lambda ids: False)
 
     def context(self, work_id, utt_id, before=4, after=2) -> list:
@@ -464,7 +464,7 @@ class SpeakerService:
         if q is None:
             raise SpeakerError("not_a_line", "this utterance is narration", status=404)
         first, last = order[q.utt_ids[0]], order[q.utt_ids[-1]]
-        nearby = self.nearby_cvs(work_id, utts, chars, labels, order, q)
+        nearby, uncast = self.nearby_cvs(work_id, utts, chars, labels, order, q)
         by_utt = {lb["utt_id"]: lb for lb in labels}
         out = []
         for u in utts[max(0, first - before):last + after + 1]:
@@ -484,6 +484,8 @@ class SpeakerService:
             piece = {"kind": "line", "text": own.text, "target": own.qid == q.qid}
             if piece["target"] and nearby:
                 piece["nearby"] = nearby
+            if piece["target"] and uncast:
+                piece["nearby_uncast"] = uncast
             if who:
                 piece["speaker"] = who
             out.append(piece)
