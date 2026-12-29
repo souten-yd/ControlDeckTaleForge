@@ -7,6 +7,22 @@ from tests.test_cv_studio import Base
 
 
 class Ensemble(Base):
+    def test_nearby_uncast_in_distance_order_then_assigned(self):
+        w = self.book("港の朝\n架空 作者\n\n" + "「行こう」" * 10)
+        self.person(w, "遠い", [0])
+        first = self.person(w, "空", [2, 6])
+        second = self.person(w, "澪", [4])
+        uid = self.sv._doc(w)[1].quotes[7].utt_ids[0]
+
+        def target():
+            return next(p for p in self.sv.context(w, uid) if p.get("target"))
+
+        self.assertEqual(target()["nearby_uncast"], [first, second])
+        cv = self.designed(name="春")["id"]
+        self.cv.assign(w, first, cv)
+        self.assertEqual(target()["nearby_uncast"], [second])
+        self.assertEqual(target()["nearby"], [cv])
+
     def test_nearby_and_generation(self):
         w = self.book("港の朝\n架空 作者\n\n「行こう」「うん」「せーの」「またね」")
         voices = [self.designed(name=n) for n in ("遥", "空", "澪")]

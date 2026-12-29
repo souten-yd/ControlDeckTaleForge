@@ -4,6 +4,36 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { existsSync } from "node:fs";
 
+async function emptyShelf(page) {
+  const click = s => page.locator(s).click();
+  await click('[data-tf-play="1"]');
+  await click('[data-tf-line="4"]');
+  await page.locator("audio[data-tf-audio]").evaluate(a => a.pause());
+  await click('[data-tf-correct]');
+  for (const [i, name] of ["澪", "遥人"].entries()) {
+    await click('[data-tf-nearby-person="'+name+'"]');
+    if (i) await click('[data-tf-cv-make-for]');
+    await page.locator('[data-tf-cv-age]').fill("27");
+    await page.getByText(i ? "男性" : "女性", { exact: true }).first().click();
+    await page.locator('[data-tf-cv-text]').fill("明るく、柔らかく優しい声。");
+    await click('[data-tf-cv-make]');
+    await page.locator('[data-tf-cv-candidate]').first().click();
+    assert.match(await page.locator('[data-tf-cv-assign-hint]').innerText(), new RegExp(name));
+    await page.locator('[data-tf-cv-name]').fill("新しい声" + i);
+    await click('[data-tf-cv-save]');
+    const check = page.locator("[data-tf-fix] label").filter({hasText:"前後の声"}).filter({hasText:name});
+    await check.waitFor();
+    assert.equal(await page.locator('[data-tf-nearby-person]').count(), 1 - i);
+    assert.ok(await page.locator("[data-tf-ensemble-save]").isDisabled());
+    await check.click();
+  }
+  await click('[data-tf-ensemble-save]');
+  await click('[data-tf-correct-listen]');
+  await page.locator('[data-tf-line="4"][aria-current=true]').waitFor();
+  assert.match(await page.locator('[data-tf-line="4"]').innerText(), /新しい声0.*新しい声1|新しい声1.*新しい声0/);
+  console.log("PASS empty to two assigned CVs and regenerated line");
+}
+
 const browser = await chromium.launch({
   executablePath: process.env.TF_CHROME || (existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : undefined),
   args: ["--disable-gpu"],
@@ -16,6 +46,15 @@ try {
   await page.goto("http://127.0.0.1:" + Number(process.argv[2]) + "/");
   await page.getByText("ライブラリ", { exact: true }).first().click();
   await page.getByText("月白の航路", { exact: true }).first().click();
+  if (process.argv[3] === "empty") {
+    await emptyShelf(page);
+    assert.deepEqual(errors, []);
+  } else await assignedShelf(page, errors);
+} finally {
+  await browser.close();
+}
+
+async function assignedShelf(page, errors) {
   await page.locator("[data-tf-compare]").click();
   await page.locator('[data-tf-narrator="月乃"]').waitFor();
   assert.equal(await page.locator("[data-tf-narrator]").count(), 3);
@@ -79,7 +118,19 @@ try {
   assert.match(await checks.first().innerText(), /花音/);
   await checks.first().click();
   assert.ok(await page.locator("[data-tf-ensemble-save]").isDisabled());
-  await checks.nth(1).click();
+  await page.locator('[data-tf-nearby-person="船長"]').click();
+  await page.locator("[data-tf-cv-make-for]").click();
+  await page.locator("[data-tf-cv-back]").click();
+  await checks.first().waitFor();
+  assert.ok(await checks.first().locator("input").isChecked());
+  await page.locator('[data-tf-nearby-person="船長"]').click();
+  await page.locator('[data-tf-cv-row="月乃"] button.tf-rowbtn').click();
+  await page.locator('[data-tf-apply]').click();
+  await checks.filter({hasText: /月乃.*船長/}).waitFor();
+  assert.equal(await page.locator('[data-tf-nearby-person="船長"]').count(), 0);
+  assert.ok(await page.locator("[data-tf-ensemble-save]").isDisabled());
+  await checks.filter({hasText: "千景"}).click();
+  assert.ok(await page.locator("[data-tf-ensemble-save]").isEnabled());
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
   await page.locator("[data-tf-ensemble-save]").click();
   await page.locator("[data-tf-correct-listen]").click();
@@ -143,6 +194,4 @@ try {
   assert.deepEqual(errors, []);
   console.log("PASS CV profile: unknown defaults, read, apply, candidate request, 320px and 1280px");
   await embedded(browser, process.argv[2]);
-} finally {
-  await browser.close();
 }
