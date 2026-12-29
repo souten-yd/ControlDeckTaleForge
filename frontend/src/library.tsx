@@ -27,21 +27,23 @@ function WorkRow({ work }: { work: WorkSummary }) {
     }
   }
   return (
-    <ListItem stack={false}
+    <ListItem stack={false} align="start"
       title={<button type="button" className="tf-link" data-tf-work={work.id} onClick={() => void openWork(work.id)}>{work.title}</button>}
       sub={<>
         {t("library.facts", { done: work.chapters_done, n: work.chapters_total, chars: count(work.chars) })}
         {isRunning(work) && p.eta_sec !== null ? `${t("list.dot")}${t("run.eta", { eta: formatRest(p.eta_sec) })}` : ""}
       </>}
-      side={<Row>
-        {work.attention > 0 && <Badge tone="warn">{t("attention.count", { n: work.attention })}</Badge>}
-        {work.speakers?.state === "succeeded" && work.speakers.attention > 0 && <Badge tone="warn">{t("cast.attention.count", { n: work.speakers.attention })}</Badge>}
-        <Badge tone={TONE[work.state]}>{t(`library.state.${work.state}`)}</Badge>
+      side={
         <MenuButton label={t("fk.more")} items={[
           { id: "open", label: t("library.open"), icon: "play", onSelect: () => void openWork(work.id) },
           { id: "delete", label: t("fk.delete"), icon: "trash", tone: "danger", disabled: isRunning(work), onSelect: () => void deleteWork(work) },
         ]} />
-      </Row>}>
+      }>
+      <Row wrap>
+        {work.attention > 0 && <Badge tone="warn">{t("attention.count", { n: work.attention })}</Badge>}
+        {work.speakers?.state === "succeeded" && work.speakers.attention > 0 && <Badge tone="warn">{t("cast.attention.count", { n: work.speakers.attention })}</Badge>}
+        <Badge tone={TONE[work.state]}>{t(`library.state.${work.state}`)}</Badge>
+      </Row>
       {backend().script && work.playable && <Button icon="play" size="sm" data-tf-library-play onClick={() => void listen()}>
         {t(work.finished ? "read.again" : work.has_position ? "read.resume" : "read.play")}
       </Button>}

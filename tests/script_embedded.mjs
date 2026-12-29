@@ -20,7 +20,7 @@ export async function embedded(browser, port) {
       });
     </script><body data-theme='THEME'><iframe sandbox="allow-scripts allow-forms allow-popups allow-downloads"
       src="${framePath}/"></iframe>`;
-  for (const [width, locale, scheme, expert] of [[320,"ja","light",false],[320,"en","dark",true],
+  for (const [width, locale, scheme, expert] of [[320,"ja","light",false],[320,"en","dark",true],[393,"ja","dark",false],
     [1280,"ja","dark",true],[1280,"en","light",false]]) {
     const page = await browser.newPage({ viewport: { width, height: 844 }, locale, colorScheme: scheme });
     page.setDefaultTimeout(6000);
@@ -45,13 +45,33 @@ export async function embedded(browser, port) {
           writes++;
         }
         const response = await route.fetch({ url:base + path + url.search });
+        if (path === "/api/works" && req.method() === "GET") {
+          const works = await response.json();
+          Object.assign(works[0], { title: "A_very_long_book_title_1234567890_海辺の四季と遠い島の物語",
+            attention: 107, speakers: { state: "succeeded", attention: 930 }, chars: 1456867, chapters_total: 261 });
+          return route.fulfill({ response, json: works, headers: { ...response.headers(), ...headers } });
+        }
         await route.fulfill({ response, headers: { ...response.headers(), ...headers } });
       });
       await page.goto(base + "/test-shell");
       const f = page.frameLocator("iframe");
       await f.locator('html[data-bridge="ready"][data-fk-scheme="' + scheme + '"]').waitFor({state:"attached"});
       await f.getByText(locale === "ja" ? "ライブラリ" : "Library", {exact:true}).first().click();
-      await f.locator("[data-tf-work]").first().click();
+      const book = f.locator("[data-tf-work]").first();
+      await book.waitFor();
+      assert.match(await book.innerText(), /A_very_long/);
+      const layout = await book.evaluate(el => {
+        const row = el.closest(".fk-list-item");
+        const sub = row.querySelector(".fk-list-sub");
+        const badges = [...row.querySelectorAll(".fk-badge")];
+        return { width: el.getBoundingClientRect().width, count: badges.length,
+          below: badges.every(b => b.getBoundingClientRect().top >= sub.getBoundingClientRect().bottom - 1),
+          fits: row.scrollWidth <= row.clientWidth && document.documentElement.scrollWidth <= innerWidth };
+      });
+      assert.ok(layout.width >= Math.min(width * 0.5, 220) && layout.count >= 3 && layout.below && layout.fits, JSON.stringify(layout));
+      if (process.env.TF_LIBRARY_SHOTS)
+        await page.screenshot({ path: process.env.TF_LIBRARY_SHOTS + "/library-" + width + "-" + locale + ".png" });
+      await book.click();
       await f.locator('[data-tf-play="1"]').click();
       const audio = f.locator("[data-tf-audio]");
       await f.locator('[data-tf-line="4"]').click();
