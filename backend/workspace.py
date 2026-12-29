@@ -271,10 +271,7 @@ class Workspace:
             for u in us:
                 with wave.open(str(generate.audio_path(self.root, work_id, u, gs)), "rb") as clip:
                     rate = clip.getframerate()
-                    frames = clip.getnframes()
-                    # ffmpeg can write an unknown length to a non-seekable WAV stream.
-                    if frames > 0x10000000:
-                        frames = len(clip.readframes(frames)) // (clip.getnchannels() * clip.getsampwidth())
+                    frames = generate.pcm_frames(clip)
                 vid = generate.voice_of(u, gs)
                 lines.append({"id": u["id"], "anchor": u["start"], "text": u["text"], "kind": u["kind"], "start": cursor / rate,
                               "can_correct": u["id"] in names, "speaker": names.get(u["id"]), "voice": voices.get(vid) or "",

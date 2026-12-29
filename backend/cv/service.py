@@ -67,7 +67,7 @@ def _clean(value, limit: int) -> str:
 
 def _seconds(data: bytes) -> float:
     with wave.open(io.BytesIO(data), "rb") as w:
-        return w.getnframes() / float(w.getframerate() or 1)
+        return generate.pcm_frames(w) / float(w.getframerate() or 1)
 
 
 def _context(value) -> dict:
@@ -286,15 +286,27 @@ class CvService:
 
     # ------------------------------------------------------------ drafts: making a voice
 
-    @staticmethod
-    def _draft(r) -> dict:
+    def _draft(self, r) -> dict:
         inp = json.loads(r["input"])
+        candidates = json.loads(r["candidates"])
+        # Old pipe WAVs were counted as hours of audio. Restore their actual
+        # duration in the response without rewriting a draft being saved.
+        for cand in candidates:
+            if cand.get("seconds", 0) < 3600:
+                continue
+            path = self._draft_dir(r["id"]) / f"cand-{int(cand['index'])}.wav"
+            try:
+                with wave.open(str(path), "rb") as clip:
+                    cand["seconds"] = round(generate.pcm_frames(clip) / clip.getframerate(), 2)
+            except (OSError, EOFError, wave.Error, ZeroDivisionError):
+                # A completed or discarded draft may have lost its temporary file.
+                continue
         return {"id": r["id"], "state": r["state"], "method": r["method"],
                 "input": {k: inp.get(k) for k in ("name", "description", "sample_text", "candidates", "base_voice_id",
                                                   "rights_basis", "variation")},
                 # where the screen was when it began (a person to cast, a CV to remake): a reopened page goes on from it
                 "context": inp.get("context") or {}, "cv_id": inp.get("cv_id"), "assign_error": inp.get("assign_error"),
-                "candidates": json.loads(r["candidates"]),
+                "candidates": candidates,
                 "progress": {"phase": r["phase"], "done": r["done"], "total": r["total"]} if r["state"] == "running" else None,
                 "error": {"code": r["error"]} if r["error"] else None, "created": r["created"], "updated": r["updated"]}
 

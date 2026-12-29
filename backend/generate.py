@@ -81,10 +81,23 @@ def _write_atomic(path: Path, data: bytes):
         raise
 
 
+def pcm_frames(clip: wave.Wave_read) -> int:
+    """Read a fresh clip's duration. A pipe WAV can declare 0xffffffff data bytes."""
+    frames = clip.getnframes()
+    width = clip.getnchannels() * clip.getsampwidth()
+    if frames <= 0x10000000 and frames != 0xffffffff // width:
+        return frames
+    # Stream in bounded blocks, even when the header claims several GiB.
+    size = 0
+    while block := clip.readframes(65536):
+        size += len(block)
+    return size // width
+
+
 def _check_wav(data: bytes):
     try:
         with wave.open(io.BytesIO(data), "rb") as w:
-            if w.getnframes() < w.getframerate() // 50 or w.getsampwidth() != 2:
+            if pcm_frames(w) < w.getframerate() // 50 or w.getsampwidth() != 2:
                 raise ValueError("empty or non-PCM16 audio")
     except (wave.Error, EOFError) as e:
         raise ValueError("not a WAV") from e
