@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Badge, Button, Chips, EmptyState, ErrorNotice, ExpertOnly, Field, Progress, Row, Select, Sheet, Stack, TextInput, t, useLocale } from "@forge/kit";
+import { cv, loadCastVoices, loadShelves, openStudio } from "../cv/state";
+import { backend } from "../api";
+import { Checkbox, LazyAudio, Badge, Button, Chips, EmptyState, ErrorNotice, ExpertOnly, Field, Progress, Row, Select, Sheet, Stack, TextInput, t, useLocale } from "@forge/kit";
 import { app, generate, isRunning } from "../state";
 import type { WorkDetail } from "../api";
 import type { Character, ContextPiece, Ref } from "./api";
@@ -113,7 +115,45 @@ function Context({ pieces }: { pieces: ContextPiece[] | undefined }) {
   );
 }
 
-function FixBody({ line, work, busy, choose }: { line: Line; work: WorkDetail; busy: boolean; choose: (speaker: string, persona?: string) => void }) {
+function Ensemble({ line, work, busy, near, save }: {
+  line: Line; work: WorkDetail; busy: boolean; near: string[]; save: (ids: string[]) => void;
+}) {
+  const [open, setOpen] = useState(line.speaker?.id === "_multi");
+  const [ids, setIds] = useState(line.cvIds ?? []);
+  const shelf = cv.use(s => s.list);
+  const error = cv.use(s => s.loadError);
+  const roles = cv.use(s => s.castWorkId === work.id ? s.castVoices?.characters : undefined);
+  useEffect(() => { if (open) { void loadShelves(); void loadCastVoices(work.id); } }, [open, work.id]);
+  const rank = (id: string) => near.includes(id) ? near.indexOf(id) : near.length;
+  const voices = [...(shelf?.voices ?? [])].sort((a, b) => rank(a.id) - rank(b.id));
+  const selected = voices.filter(v => ids.includes(v.id));
+  return <Stack gap={2}>
+    <Button data-tf-ensemble aria-expanded={open} disabled={busy} onClick={() => setOpen(!open)}>{t("cast.group")}</Button>
+    {open && <>
+      <p className="fk-hint">{t("cast.groupHint")}</p>
+      {work.use_cast === false && <p className="fk-hint">{t("cast.groupSolo")}</p>}
+      {error ? <ErrorNotice error={error} /> : !shelf ? <Progress value={null} /> : new Set(voices.map(v => v.voice_id)).size < 2 && <>
+        <p>{t("cast.groupEmpty")}</p>
+        <Button icon="plus" data-tf-group-create onClick={() => void openStudio()}>{t("voice.design")}</Button>
+      </>}
+      {voices.map(v => {
+        const checked = ids.includes(v.id);
+        const names = roles?.filter(r => r.cv?.id === v.id).map(r => r.name).join("・");
+        return <Stack key={v.id} gap={1}>
+          <Checkbox checked={checked} disabled={busy || (!checked && (ids.length >= 8 || selected.some(x => x.voice_id === v.voice_id)))}
+            onChange={yes => setIds(yes ? [...ids, v.id] : ids.filter(id => id !== v.id))}>
+            {v.name}{names && " (" + names + ")"} {near.includes(v.id) && <Badge>{t("cast.groupNear")}</Badge>}
+          </Checkbox>
+          {v.has_sample && <LazyAudio src={backend().cv.sampleUrl(v)} label={t("voice.preview")} />}
+        </Stack>;
+      })}
+      <Button variant="primary" data-tf-ensemble-save disabled={busy || selected.length < 2 || ids.length !== selected.length}
+        onClick={() => save(ids)}>{t("cast.groupSave", { n: ids.length })}</Button>
+    </>}
+  </Stack>;
+}
+
+function FixBody({ line, work, busy, choose }: { line: Line; work: WorkDetail; busy: boolean; choose: (speaker: string, persona?: string, ids?: string[]) => void }) {
   const people = cast.use((state) => state.characters);
   const pieces = cast.use((state) => state.context[line.qid]);
   const [more, setMore] = useState(false);
@@ -137,6 +177,8 @@ function FixBody({ line, work, busy, choose }: { line: Line; work: WorkDetail; b
           : t("cast.fix.noGuess", { who: nameOf(line.speaker) })}
         {line.suspect && ` ${t("cast.fix.suspect")}`}
       </p>
+      {!backend().demo && <Ensemble key={line.qid + ":" + line.cvIds?.join()} line={line} work={work} busy={busy}
+        near={pieces?.find(p => p.target)?.nearby ?? []} save={ids => choose("_multi", undefined, ids)} />}
       <div className="tf-choices" data-tf-choices>
         {list.map((item, index) => {
           const current = line.human && line.speaker?.id === item.speaker.id && line.persona?.id === item.persona?.id;
@@ -152,7 +194,7 @@ function FixBody({ line, work, busy, choose }: { line: Line; work: WorkDetail; b
       </div>
       <Row wrap>
         <Button size="sm" aria-expanded={more} data-tf-fix-more onClick={() => setMore(!more)}>{t("cast.fix.others")}</Button>
-        <Button size="sm" variant="ghost" disabled={busy} data-tf-pick="_multi" onClick={() => choose("_multi")}>{t("cast.who._multi")}</Button>
+        <Button size="sm" variant="ghost" disabled={busy} data-tf-pick="_multi" onClick={() => choose("_multi")}>{t("cast.groupPlain")}</Button>
         <Button size="sm" variant="ghost" disabled={busy} data-tf-pick="_none" onClick={() => choose("_none")}>{t("cast.who._none")}</Button>
       </Row>
       {more && (
@@ -193,11 +235,11 @@ export function FixSheet({ work }: { work: WorkDetail | null }) {
   const context = cast.use((state) => state.context);
   const [busy, setBusy] = useState(false);
   const line = fix ? fix.items[fix.at] : null;
-  const choose = (speaker: string, persona?: string) => {
+  const choose = (speaker: string, persona?: string, ids?: string[]) => {
     if (!line || busy) return;
     setBusy(true);
     // 見かけを指定しないときは「変装ではない」と明示する（前の見かけを残さない）。
-    void fixLine(line, persona && persona !== speaker ? { speaker, persona } : { speaker, clear_persona: true }).finally(() => setBusy(false));
+    void fixLine(line, persona && persona !== speaker ? { speaker, persona } : { speaker, clear_persona: true, cv_ids: ids }).finally(() => setBusy(false));
   };
   // PC では数字キーで候補を選び、← → で前後へ。
   useEffect(() => {

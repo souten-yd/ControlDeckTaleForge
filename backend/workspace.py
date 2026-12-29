@@ -224,7 +224,7 @@ class Workspace:
                     edit = wp["edits"].get(self._span(u))
                     if edit:
                         takes[u["id"]] = edit["take"]
-                        if edit["voice"]:
+                        if edit["voice"] and not isinstance(voices.get(u["id"]), tuple):
                             voices[u["id"]] = edit["voice"]
         return generate.GenerateSettings(narrator_voice_id=voice, batch_size=wp["batch_size"], pause_ms=wp["pause_ms"],
                                          voices=voices, takes=takes)
@@ -274,8 +274,8 @@ class Workspace:
                     frames = generate.pcm_frames(clip)
                 vid = generate.voice_of(u, gs)
                 lines.append({"id": u["id"], "anchor": u["start"], "text": u["text"], "kind": u["kind"], "start": cursor / rate,
-                              "can_correct": u["id"] in names, "speaker": names.get(u["id"]), "voice": voices.get(vid) or "",
-                              "edited": u["id"] in gs.takes})
+                              "can_correct": u["id"] in names, "speaker": names.get(u["id"]), "voice": " + ".join(voices.get(v) or "" for v in (vid if isinstance(vid, tuple) else [vid])),
+                              "ensemble": isinstance(vid, tuple), "edited": u["id"] in gs.takes})
                 cursor += frames + rate * gs.pause_ms // 1000
         except (OSError, EOFError, wave.Error):
             raise WorkspaceError("chapter_failed", status=409)
@@ -293,6 +293,8 @@ class Workspace:
             wp["edits"].pop(key, None)
         else:
             vid = edit["voice_id"]
+            if vid and isinstance(self.gen_settings(work_id).voices.get(u["id"]), tuple):
+                raise WorkspaceError("cast_conflict", status=409)
             if vid and not any(v["id"] == vid for v in self.voices()["voices"]):
                 raise WorkspaceError("voice_required")
             wp["edits"][key] = {"take": uuid.uuid4().hex, "voice": vid or wp["edits"].get(key, {}).get("voice")}

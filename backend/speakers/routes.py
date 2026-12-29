@@ -14,6 +14,7 @@ class AnalysisIn(BaseModel):
 
 
 class CorrectIn(BaseModel):
+    cv_ids: list[str] | None = Field(default=None, min_length=2, max_length=8)
     speaker: str = Field(min_length=1, max_length=64)        # character id, or _unknown / _multi / _none
     persona: str | None = Field(default=None, max_length=64)  # appearance (character id) when disguised
     clear_persona: bool = False                              # true: the line is not disguised
@@ -82,7 +83,7 @@ def add(app: FastAPI, sv, host_ai=None):
     @app.put(base + "/lines/{utt_id}")
     def correct(work_id: str, utt_id: str, body: CorrectIn):
         persona = None if body.clear_persona else (body.persona if body.persona is not None else "__keep__")
-        return sv.correct(work_id, utt_id, speaker=body.speaker, persona=persona)
+        return sv.correct(work_id, utt_id, speaker=body.speaker, persona=persona, cv_ids=body.cv_ids)
 
     @app.delete(base + "/lines/{utt_id}")
     def revert(work_id: str, utt_id: str):

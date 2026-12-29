@@ -6,6 +6,8 @@ sent again; finished audio is written (atomically) before the job is marked done
 `fetch_audio(item, utterance) -> bytes` receives one result item of the batch answer (asset id / grant)
 and returns WAV bytes. The real receiver is wired at the live integration (see docs/implementation-status).
 """
+from array import array
+import sys
 import hashlib
 import io
 import os
@@ -13,7 +15,7 @@ import subprocess
 from pathlib import Path
 import tempfile
 import wave
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from . import jobs, utterances
@@ -43,7 +45,7 @@ class GenerateSettings:
             raise ValueError("batch_size must be 1-50")
 
 
-def voice_of(u, s: GenerateSettings) -> str:
+def voice_of(u, s: GenerateSettings) -> str | tuple[str, ...]:
     return s.voices.get(u["id"]) or s.narrator_voice_id
 
 
@@ -158,43 +160,85 @@ def _finish(store, owner, job_id, ok, error=None, done=None):
     jobs.transition(store, owner, job_id, "succeeded" if ok else "failed", error=error, done=done)
 
 
-def _items(chunk, s: GenerateSettings):
-    return [{"task": "speech.tts.synthesize",
-             "input": {"text": u["speak"], "voice_id": voice_of(u, s)},
-             "quality": s.quality, "content_language": "ja", "output": {"format": "wav"}} for u in chunk]
+def mix_voices(paths):
+    """Align starts, zero-pad shorter voices and average in 32 bits to avoid clipping."""
+    total = array("i")
+    fmt = None
+    for path in paths:
+        with wave.open(str(path), "rb") as clip:
+            params = clip.getnchannels(), clip.getframerate()
+            if clip.getsampwidth() != 2 or (fmt and fmt != params):
+                raise ValueError("ensemble audio formats differ")
+            fmt = params
+            samples = array("h")
+            samples.frombytes(clip.readframes(clip.getnframes()))
+            if sys.byteorder != "little":
+                samples.byteswap()
+            if len(samples) > len(total):
+                total.extend(array("i", [0]) * (len(samples) - len(total)))
+            for i, sample in enumerate(samples):
+                total[i] += sample
+    mixed = array("h", (round(sample / len(paths)) for sample in total))
+    if sys.byteorder != "little":
+        mixed.byteswap()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out:
+        out.setnchannels(fmt[0])
+        out.setframerate(fmt[1])
+        out.setsampwidth(2)
+        out.writeframes(mixed.tobytes())
+    return buf.getvalue()
 
 
 def _run_batch(store, owner, work_id, delegation, fetch_audio, s, root, host_job_id, bjob, chunk):
-    """Returns (ok, error). Raises DelegationUnavailable after marking the batch failed."""
     if not _begin(store, owner, bjob):
         return True, None
-    missing = [u for u in chunk if not audio_path(root, work_id, u, s).exists()]
-    if not missing:
-        _finish(store, owner, bjob["id"], True, done=len(chunk))
-        return True, None
-    try:
-        answer = delegation.call(ADDON, KIND, CONTRIBUTION, {"items": _items(missing, s)},
-                                 job_id=host_job_id, local_only=True)
-    except DelegationError as e:
-        _finish(store, owner, bjob["id"], False, error=f"{e.code}: {e}"[:300])
-        if isinstance(e, DelegationUnavailable):
-            raise
-        return False, e.code
-    results = answer.get("items") if isinstance(answer, dict) else None
-    errors = []
-    for i, u in enumerate(missing):
-        item = results[i] if isinstance(results, list) and i < len(results) and isinstance(results[i], dict) else {}
-        if item.get("status") != "succeeded":
-            errors.append(str((item.get("error") or {}).get("code") or item.get("status") or "no_result"))
+    pending, mixes, errors = [], [], []
+    for u in chunk:
+        dest = audio_path(root, work_id, u, s)
+        if dest.exists():
             continue
+        voice = voice_of(u, s)
+        parts = []
+        for vid in voice if isinstance(voice, tuple) else [voice]:
+            part = audio_path(root, work_id, u, replace(s, voices={u["id"]: vid}))
+            parts.append(part)
+            if not part.exists():
+                pending.append((u, vid, part))
+        if len(parts) > 1:
+            mixes.append((dest, parts))
+    for start in range(0, len(pending), s.batch_size):
+        group = pending[start:start + s.batch_size]
+        items = [{"task": "speech.tts.synthesize", "input": {"text": u["speak"], "voice_id": vid},
+                  "quality": s.quality, "content_language": "ja", "output": {"format": "wav"}}
+                 for u, vid, _ in group]
         try:
-            data = _pcm16(fetch_audio(item, u))
-            _write_atomic(audio_path(root, work_id, u, s), data)
-        except (ValueError, OSError, DelegationError) as e:
-            errors.append(f"audio_{type(e).__name__}")
-    done = len(chunk) - len(errors)
+            answer = delegation.call(ADDON, KIND, CONTRIBUTION, {"items": items},
+                                     job_id=host_job_id, local_only=True)
+        except DelegationError as e:
+            _finish(store, owner, bjob["id"], False, error=f"{e.code}: {e}"[:300])
+            if isinstance(e, DelegationUnavailable):
+                raise
+            return False, e.code
+        results = answer.get("items") if isinstance(answer, dict) else None
+        for i, (u, _, part) in enumerate(group):
+            item = results[i] if isinstance(results, list) and i < len(results) and isinstance(results[i], dict) else {}
+            if item.get("status") != "succeeded":
+                errors.append(str((item.get("error") or {}).get("code") or item.get("status") or "no_result"))
+                continue
+            try:
+                _write_atomic(part, _pcm16(fetch_audio(item, u)))
+            except (ValueError, OSError, DelegationError) as e:
+                errors.append(f"audio_{type(e).__name__}")
+    for dest, parts in mixes:
+        if all(part.exists() for part in parts):
+            try:
+                _write_atomic(dest, mix_voices(parts))
+            except (ValueError, OSError, wave.Error, EOFError) as e:
+                errors.append(f"mix_{type(e).__name__}")
     if errors:
-        _finish(store, owner, bjob["id"], False, error=f"{len(errors)}/{len(missing)} items failed: {sorted(set(errors))}"[:300], done=done)
+        done = sum(audio_path(root, work_id, u, s).exists() for u in chunk)
+        _finish(store, owner, bjob["id"], False, error=f"{len(chunk)-done}/{len(chunk)} items failed: {sorted(set(errors))}"[:300], done=done)
         return False, errors[0]
     _finish(store, owner, bjob["id"], True, done=len(chunk))
     return True, None

@@ -42,6 +42,7 @@ class SpeakerService:
         self.backoff, self.wait_limit = backoff, wait_limit   # waiting for a machine that cannot answer (llm.py)
         self._runs: dict[str, dict] = {}
         self._lock = threading.Lock()
+        self.ensemble_lock = threading.Lock()
         self._docs: dict[str, tuple] = {}
         self._llm: dict[str, tuple] = {}   # work id -> (what the run uses, the Host client): memory only
 
@@ -259,7 +260,9 @@ class SpeakerService:
                 speaker, r = "_unknown", dict(r, conf=0.0)
             persona = ids.get(r["persona"]) if r.get("persona") else None
             rq = doc.by_qid.get(r.get("reveal_qid") or "")
-            attention = "unknown" if speaker == "_unknown" else ("low_confidence" if r["conf"] < cfg.attention_threshold else None)
+            attention = {"_unknown": "unknown", "_multi": "ensemble"}.get(speaker)
+            if not attention and r["conf"] < cfg.attention_threshold:
+                attention = "low_confidence"
             for uid in q.utt_ids:
                 out.append({"utt_id": uid, "qid": q.qid, "idx": q.idx, "speaker": speaker, "surface": r.get("surface", ""),
                             "persona": persona if persona != speaker else None,
@@ -410,7 +413,7 @@ class SpeakerService:
                 "speaker": self._ref(chars, lb["speaker"]), "persona": self._ref(chars, lb.get("persona")),
                 "reveal_utt": lb.get("reveal_utt"), "confidence": lb["conf"], "source": lb["source"], "human": lb["human"],
                 "needs_attention": lb["attention"], "suspect_from": lb.get("suspect_from"), "evidence": lb["evidence"],
-                "voice_subject": voice.subject(lb, chars, order)}
+                "cv_ids": lb.get("cv_ids", []), "voice_subject": voice.subject(lb, chars, order)}
 
     def lines(self, work_id, *, quote_utt=None, chapter=None, attention=None, speaker=None, human=None, offset=0, limit=200) -> dict:
         utts, doc, chars, labels, order = self._state(work_id)
@@ -445,7 +448,12 @@ class SpeakerService:
         by = {u["id"]: u for u in utts}
         rows = [lb for lb in labels if lb["attention"] and not lb["human"] and lb["utt_id"] in by]
         rows.sort(key=lambda lb: (lb["speaker"] != "_unknown", lb["conf"], lb["idx"]))
-        return {"total": len(rows), "quotes": len({lb["qid"] for lb in rows}), "lines": [self._line(by[lb["utt_id"]], lb, chars, order) for lb in rows[:max(1, min(limit, 1000))]]}
+        return {"total": len(rows), "quotes": len({lb["qid"] for lb in rows}),
+                "ensembles": len({lb["qid"] for lb in rows if lb["speaker"] == "_multi"}),
+                "lines": [self._line(by[lb["utt_id"]], lb, chars, order) for lb in rows[:max(1, min(limit, 1000))]]}
+
+    nearby_cvs = staticmethod(lambda *args: [])
+    valid_ensemble = staticmethod(lambda ids: False)
 
     def context(self, work_id, utt_id, before=4, after=2) -> list:
         """The text around a quote, narration included, in reading order: `before` utterances ahead and `after` behind
@@ -456,6 +464,7 @@ class SpeakerService:
         if q is None:
             raise SpeakerError("not_a_line", "this utterance is narration", status=404)
         first, last = order[q.utt_ids[0]], order[q.utt_ids[-1]]
+        nearby = self.nearby_cvs(work_id, utts, chars, labels, order, q)
         by_utt = {lb["utt_id"]: lb for lb in labels}
         out = []
         for u in utts[max(0, first - before):last + after + 1]:
@@ -473,6 +482,8 @@ class SpeakerService:
                 ref = self._ref(chars, lb.get("persona") or lb["speaker"])
                 who = ref["name"] if ref else None
             piece = {"kind": "line", "text": own.text, "target": own.qid == q.qid}
+            if piece["target"] and nearby:
+                piece["nearby"] = nearby
             if who:
                 piece["speaker"] = who
             out.append(piece)
@@ -519,7 +530,7 @@ class SpeakerService:
                 "seconds_basis": "measured per utterance" if rate else None, "utt_ids": changed[:200]}
 
     def _subjects(self, labels, chars, order):
-        return {lb["utt_id"]: voice.subject(lb, chars, order) for lb in labels}
+        return {lb["utt_id"]: tuple(lb.get("cv_ids", [])) or voice.subject(lb, chars, order) for lb in labels}
 
     # ------------------------------------------------------------ people: edit, merge, split, policy
     def create_character(self, work_id, name, aliases=(), note="") -> dict:
@@ -615,13 +626,17 @@ class SpeakerService:
                              sorted(subjects.items(), key=lambda kv: -kv[1])]}
 
     # ------------------------------------------------------------ fixing one line
-    def correct(self, work_id, utt_id, *, speaker, persona="__keep__") -> dict:
+    def correct(self, work_id, utt_id, *, speaker, persona="__keep__", cv_ids=None) -> dict:
         """A person decides who speaks the quote that holds `utt_id` (all its pieces). `speaker`: a character id or
         _unknown/_multi/_none. `persona`: the appearance (a character id), None for none, omitted to keep."""
         utts, doc, chars, labels, order = self._state(work_id)
         q = doc.by_utt.get(utt_id)
         if q is None:
             raise SpeakerError("not_a_line", "this utterance is narration", status=404)
+        if cv_ids is not None:
+            if speaker != "_multi":
+                raise SpeakerError("invalid_ensemble", status=422)
+            persona = None
         if speaker not in SPECIAL and speaker not in chars:
             raise SpeakerError("unknown_character", status=404)
         if persona not in (None, "__keep__") and persona not in chars:
@@ -642,9 +657,12 @@ class SpeakerService:
             auto_pe = cur["auto_persona"] if cur and cur["human"] else (cur.get("persona") if cur else None)
             rows.append({"utt_id": uid, "qid": q.qid, "idx": q.idx, "speaker": speaker, "surface": "", "persona": new_persona,
                          "reveal_utt": cur.get("reveal_utt") if cur and new_persona else None, "conf": 1.0, "source": "human",
-                         "evidence": [], "attention": None, "suspect_from": None, "human": True,
+                         "cv_ids": cv_ids or [], "evidence": [], "attention": None, "suspect_from": None, "human": True,
                          "auto_speaker": auto_sp, "auto_persona": auto_pe, "run_id": cur["run_id"] if cur else None})
-        self.repo.save_labels(work_id, rows)
+        with self.ensemble_lock:
+            if cv_ids is not None and not self.valid_ensemble(cv_ids):
+                raise SpeakerError("invalid_ensemble", status=422)
+            self.repo.save_labels(work_id, rows)
         self.repo.add_correction(work_id, q.utt_ids[0], old["speaker"] if old else None, speaker,
                                  old.get("persona") if old else None, new_persona, q.text)
         labels2 = self.repo.labels(work_id)

@@ -685,8 +685,17 @@ class CvService:
                       "rights_basis": inp["rights_basis"], "rights_confirmed": 1, "note": plan["note"],
                       "fake": 1 if self.fake else 0, "updated": now}
             cv_id = old["id"] if old else uuid.uuid4().hex
-            generate._write_atomic(self._voice_dir(cv_id) / "sample.wav", source.read_bytes())
-            with self.engine.begin() as c:
+            with self.speakers.ensemble_lock, self.engine.begin() as c:
+                if old:
+                    from ..speakers.tables import ensemble
+                    e = ensemble.c
+                    groups = sa.select(e.work_id, e.utt_id).where(e.owner == self.owner, e.cv_id == cv_id)
+                    duplicate = sa.select(e.cv_id).join(t.voices, e.cv_id == t.voices.c.id).where(
+                        e.owner == self.owner, e.cv_id != cv_id, t.voices.c.voice_id == voice_id,
+                        sa.tuple_(e.work_id, e.utt_id).in_(groups))
+                    if c.execute(duplicate).first():
+                        raise CvError("invalid_ensemble", status=409)
+                generate._write_atomic(self._voice_dir(cv_id) / "sample.wav", source.read_bytes())
                 if old:
                     c.execute(sa.update(t.voices).where(t.voices.c.owner == self.owner, t.voices.c.id == cv_id)
                               .values(rev=old["rev"] + 1, **values))
@@ -739,8 +748,12 @@ class CvService:
         """Remove a CV from the ledger. Characters that had it go back to the narrator's voice. The voice in
         SonicForge is left alone (other things may use it)."""
         self._row(cv_id)
-        with self.engine.begin() as c:
+        with self.speakers.ensemble_lock, self.engine.begin() as c:
             bound = c.execute(sa.select(t.cast.c.scope, t.cast.c.name).where(t.cast.c.owner == self.owner, t.cast.c.cv_id == cv_id)).all()
+            from ..speakers.tables import ensemble
+            if c.execute(sa.select(ensemble.c.cv_id).where(ensemble.c.owner == self.owner,
+                                                          ensemble.c.cv_id == cv_id)).first():
+                raise CvError("ensemble_in_use", status=409)
             if not dry_run:
                 now = time.time()
                 for scope, name in bound:
@@ -817,7 +830,10 @@ class CvService:
         for v in answer.get("voices") or []:
             if not isinstance(v, dict) or not str(v.get("voice_id") or "").startswith("voice:"):
                 continue
-            out.append({"voice_id": v["voice_id"], "name": str(v.get("name") or "")[:NAME_MAX], "method": str(v.get("method") or ""),
+            name = str(v.get("name") or "").strip()
+            if name in (v["voice_id"], v["voice_id"][6:]) or name.startswith("voice:"):
+                name = ""
+            out.append({"voice_id": v["voice_id"], "name": name[:NAME_MAX], "method": str(v.get("method") or ""),
                         "description": str(v.get("description") or "")[:1000], "available": v.get("tts_available") is not False,
                         "created_at": v.get("created_at"), "on_shelf": v["voice_id"] in mine})
         return {"voices": out, "fake": self.fake}
@@ -904,10 +920,30 @@ class CvService:
             rows = c.execute(sa.select(t.voices).where(t.voices.c.owner == self.owner)).mappings().all()
         return {r["id"]: dict(r) for r in rows}
 
+    def valid_ensemble(self, ids):
+        cvs = self._cvs()
+        return 2 <= len(ids) <= 8 and len({cvs[i]["voice_id"] for i in ids if i in cvs}) == len(ids)
+
+    def nearby_cvs(self, work_id, utts, chars, labels, order, q, overrides):
+        resolved = self._resolve(work_id, chars)
+        chapter = utts[order[q.utt_ids[0]]]["chapter"]
+        near = {}
+        by_voice = {v["voice_id"]: i for i, v in self._cvs().items()} if overrides else {}
+        for lb in labels:
+            distance = abs(lb["idx"] - q.idx)
+            if not 1 <= distance <= 6 or lb["utt_id"] not in order or utts[order[lb["utt_id"]]]["chapter"] != chapter:
+                continue
+            hit = resolved.get(voice.subject(lb, chars, order)) or {}
+            single = by_voice.get(overrides[lb["utt_id"]]) if lb["utt_id"] in overrides else hit.get("cv_id")
+            for cid in lb.get("cv_ids") or [single]:
+                if cid:
+                    near[cid] = min(distance, near.get(cid, distance))
+        return sorted(near, key=near.get)
+
     def voice_map(self, work_id: str, _override: dict | None = None) -> dict:
         """utterance id -> SonicForge voice id, for the lines a cast character reads (everything else is the narrator).
         Empty, and cheap, when the book has no cast."""
-        if _override is None and not self._bindings(self._scopes(work_id)):
+        if _override is None and not self._bindings(self._scopes(work_id)) and not self.speakers.repo.ensembles(work_id):
             return {}
         _utts, _doc, chars, labels, order = self.speakers._state(work_id)
         resolved = self._resolve(work_id, chars)
@@ -916,6 +952,9 @@ class CvService:
         cvs = self._cvs()
         out = {}
         for lb in labels:
+            if lb.get("cv_ids"):
+                out[lb["utt_id"]] = tuple(sorted(cvs[i]["voice_id"] for i in lb["cv_ids"]))
+                continue
             hit = resolved.get(voice.subject(lb, chars, order))
             cv = cvs.get(hit["cv_id"]) if hit and hit.get("cv_id") else None
             if cv:

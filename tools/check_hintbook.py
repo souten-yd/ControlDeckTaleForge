@@ -4,6 +4,7 @@ Run python -m tools.check_hintbook. Measures first attribution, not the later co
 import json
 import re
 import time
+import sys
 import urllib.request
 
 from backend.speakers import attrib, cast as names, hintbook, prompts
@@ -19,7 +20,8 @@ stories += [
 cast=[dict(name=n,aliases=a,note='') for n,a in [('美緒',[]),('蓮',['先生']),('高橋直人',['直人','兄さん']),('高橋琴',['琴'])]]
 
 
-def check(guided):
+def check(guided, scenes=stories, people=cast):
+    predictions = []
     def call(stage, system, user, **kw):
         payload = dict(messages=[dict(role='system', content=system if guided else hintbook.original(system)),
                                  dict(role='user', content=user)], temperature=0, max_tokens=kw['max_tokens'],
@@ -31,17 +33,18 @@ def check(guided):
 
     total = correct = raw = 0
     start = time.monotonic()
-    for j, (story, gold) in enumerate(stories):
+    for j, (story, gold) in enumerate(scenes):
         ids = [f'q{i+1:04}' for i in range(len(gold))]
         it = iter(ids)
         marked = re.sub('「', lambda m: '⟦'+next(it)+'⟧「', story)
-        rows = attrib.ql2(call, [dict(n=1, ids=ids, ctx='', body=marked)], cast, 1,
+        rows = attrib.ql2(call, [dict(n=1, ids=ids, ctx='', body=marked)], people, 1,
                           system=prompts.QL2_NEW, stage='C5_r0')
         for qid, expected in zip(ids, gold):
             predicted = rows[qid]['speaker']
             total += 1
             raw += predicted == expected
-            if (names.resolve(cast, predicted) or predicted) == expected:
+            predictions.append(names.resolve(people, predicted) or predicted)
+            if predictions[-1] == expected:
                 correct += 1
             else:
                 print(j, qid, expected, predicted)
@@ -49,6 +52,41 @@ def check(guided):
                seconds=round(time.monotonic()-start, 2)), flush=True)
 
 
+    return predictions
+
+
+def compare_aliases():
+    """Same cast, seed and dialogue. Change alternate occurrences of names, keeping the gold fixed."""
+    replacements = {"美緒": "ミオ", "蓮": "レン", "直人": "ナオト", "琴": "コト"}
+    people = [{**p, "aliases": [*p["aliases"], replacements[p["name"].removeprefix("高橋")]]} for p in cast]
+    scenes = []
+    for story, expected in stories:
+        seen = set()
+
+        def alternate(match):
+            name = match[0]
+            if name in seen:
+                seen.remove(name)
+                return name
+            seen.add(name)
+            return replacements[name]
+
+        scenes.append((re.sub(r"美緒|蓮|(?<!高橋)直人|(?<!高橋)琴", alternate, story), expected))
+    original = check(True, stories, people)
+    variant = check(True, scenes, people)
+    gold = [label for _, labels in stories for label in labels]
+    paired = list(zip(gold, original, variant, strict=True))
+    print(dict(changed_scenes=sum(a != b for a, b in zip(stories, scenes)),
+               changed=sum(a != b for _, a, b in paired),
+               lost=sum(a == g != b for g, a, b in paired), gained=sum(a != g == b for g, a, b in paired)))
+    for answers in (original, variant):
+        print(dict(unknown=answers.count("UNKNOWN"), multi=sum(g == a == "MULTI" for g, a in zip(gold, answers)),
+                   false_multi=sum(g != a == "MULTI" for g, a in zip(gold, answers)), total_multi=gold.count("MULTI")))
+
+
 if __name__ == '__main__':
-    check(False)
-    check(True)
+    if "--aliases" in sys.argv:
+        compare_aliases()
+    else:
+        check(False)
+        check(True)

@@ -116,7 +116,7 @@ function VoiceCard({ work }: { work: WorkDetail }) {
   const [filter, setFilter] = useState("");
   const matches = roles.filter(r => [r.name, ...(r.shared_names ?? [])].some(n => n.includes(filter.trim())));
   useEffect(() => { void loadCastVoices(work.id); }, [work.id]);
-  const multi = work.use_cast ?? (castCount > 0);
+  const multi = work.use_cast ?? (castCount > 0 || !!work.cast_lines);
   return (
     <Section title={t("voice.title")}>
       <Card>
@@ -275,7 +275,7 @@ function ActionCard({ work }: { work: WorkDetail }) {
       <>
         <Button variant="primary" block icon="speak" disabled={noVoice} data-tf-all onClick={() => make("all")}>{t("run.all")}</Button>
         {(work.preview_chapters ?? 1) < work.chapters_total && <>
-          <Button block disabled={noVoice} data-tf-first onClick={() => make("first")}>{t("run.first")}</Button>
+          <Button block disabled={noVoice} data-tf-first onClick={() => make("first")}>{t("run.first", { n: work.preview_chapters ?? 1 })}</Button>
           <span className="fk-hint">{t(demo ? "run.firstHintDemo" : "run.firstHint", { n: work.preview_chapters ?? 1 })}</span>
         </>}
       </>

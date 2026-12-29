@@ -174,7 +174,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
     return {
       utt_id: u.id, qid: label.qid, idx: label.idx, chapter: u.chapter, text: u.text, speaker: ref(v.work.chars, label.speaker),
       persona: ref(v.work.chars, label.persona), reveal_utt: label.reveal_utt, confidence: label.conf, source: label.source, human: label.human,
-      needs_attention: label.attention, suspect_from: label.suspect_from, evidence: label.evidence, voice_subject: subject(label, v.work.chars, v.order),
+      needs_attention: label.attention, suspect_from: label.suspect_from, evidence: label.evidence, cv_ids: [], voice_subject: subject(label, v.work.chars, v.order),
     };
   };
   const subjects = (v: View, labels: Label[], chars: Map<string, Char>) => new Map(labels.map((label) => [label.utt_id, subject(label, chars, v.order)]));
@@ -349,7 +349,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
       const v = view(id);
       const rows = v.labels.filter((label) => label.attention && !label.human)
         .sort((a, b) => Number(a.speaker !== "_unknown") - Number(b.speaker !== "_unknown") || a.conf - b.conf || a.idx - b.idx);
-      return { total: rows.length, quotes: new Set(rows.map((label) => label.qid)).size, lines: rows.slice(0, Math.max(1, Math.min(limit, 1000))).map((label) => line(v, label)) };
+      return { ensembles: new Set(rows.filter(l => l.speaker === "_multi").map(l => l.qid)).size, total: rows.length, quotes: new Set(rows.map((label) => label.qid)).size, lines: rows.slice(0, Math.max(1, Math.min(limit, 1000))).map((label) => line(v, label)) };
     },
     async correct(id, uttId, body) {
       const v = view(id), chars = v.work.chars;

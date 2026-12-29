@@ -19,7 +19,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 GRACE_SEC = 0.8     # a start request may wait this long for a quick finish; the work never depends on the request
 
 
@@ -131,6 +131,15 @@ def create_app(settings: Settings, store: Store | None = None,
 
     cv = CvService(settings, store, delegation, speakers, rate_fn=ws._rate, effective_cast=ws.effective_cast, cast_narrator=cast_narrator)
     app.state.cv = cv
+    speakers.valid_ensemble = cv.valid_ensemble
+
+    def nearby_cvs(work_id, utts, chars, labels, order, quote):
+        edits = ws.work_prefs(work_id)["edits"]
+        overrides = {u["id"]: edit["voice"] for u in utts
+                     if edits and (edit := edits.get(ws._span(u))) and edit.get("voice")}
+        return cv.nearby_cvs(work_id, utts, chars, labels, order, quote, overrides)
+
+    speakers.nearby_cvs = nearby_cvs
     ws.speaker_names_fn = speakers.chapter_names
     ws.voice_map_fn, ws.cv_voices_fn = cv.voice_map, cv.shelves
     cv_routes.add(app, cv)

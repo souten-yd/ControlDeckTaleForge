@@ -5,7 +5,7 @@ import {
   confirmDialog, t, useLocale, type MenuItem,
 } from "@forge/kit";
 import type { AnalysisStatus, Estimate, Stage } from "./api";
-import { analysisProgress, cast, castDone, castRunning, openCast, openQueue, setTracking, startAnalysis, stopAnalysis } from "./state";
+import { analysisProgress, cast, castDone, castRunning, openCast, openEnsembles, openQueue, setTracking, startAnalysis, stopAnalysis } from "./state";
 import { count, formatRest } from "../format";
 import { app, llmName, navigate } from "../state";
 
@@ -127,7 +127,7 @@ function Summary({ status }: { status: AnalysisStatus }) {
   const people = cast.use((state) => state.characters);
   const queue = cast.use((state) => state.queue);
   const attention = cast.use((state) => state.attention);
-  const kinds = (["unknown", "low_confidence", "neighbor_of_correction"] as const)
+  const kinds = (["unknown", "ensemble", "low_confidence", "neighbor_of_correction"] as const)
     .map((kind) => [kind, queue.filter((line) => line.attention === kind).length] as const).filter(([, n]) => n > 0)
     .map(([kind, n]) => t(`cast.kind.count.${kind}`, { n }));
   const fresh = async () => {
@@ -152,6 +152,7 @@ function Summary({ status }: { status: AnalysisStatus }) {
             <b>{t("cast.attention.count", { n: count(attention) })}</b>{kinds.length ? t("attention.kinds", { kinds: kinds.join(t("list.sep")) }) : t("cast.sentenceEnd")} {t("cast.attention.notGate")}
           </Notice>
           <Button variant="primary" block icon="edit" data-tf-cast-fix onClick={openQueue}>{t("cast.attention.open")}</Button>
+          <GroupReview />
           <p className="fk-hint">{t("cast.attention.order")}</p>
         </>
       ) : <Row wrap><Badge tone="ok">{t("cast.attention.none")}</Badge></Row>}
@@ -236,12 +237,17 @@ export function CastEntry() {
 }
 
 /** 本の見出しの下に常に出す、話者の要対応の印（エキスパートの入／切に関係なく見える）。 */
+function GroupReview() {
+  const n = cast.use(s => s.ensembles);
+  return n ? <Button size="sm" data-tf-groups onClick={openEnsembles}>{t("cast.groups", { n: count(n) })}</Button> : null;
+}
+
 export function CastAttention() {
   const status = cast.use((state) => state.status);
   const attention = cast.use((state) => state.attention);
   if (!castDone(status) || attention <= 0) return null;
   return (
-    <Notice tone="warn" actions={<Button size="sm" data-tf-cast-attention onClick={openQueue}>{t("attention.open")}</Button>}>
+    <Notice tone="warn" actions={<Row wrap><Button size="sm" data-tf-cast-attention onClick={openQueue}>{t("attention.open")}</Button><GroupReview /></Row>}>
       <b>{t("cast.attention.count", { n: count(attention) })}</b>{t("cast.sentenceEnd")} {t("cast.attention.notGate")}
     </Notice>
   );
