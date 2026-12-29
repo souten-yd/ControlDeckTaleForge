@@ -136,6 +136,8 @@ function Ensemble({ line, work, busy, near, save }: {
         <p>{t("cast.groupEmpty")}</p>
         <Button icon="plus" data-tf-group-create onClick={() => void openStudio()}>{t("voice.design")}</Button>
       </>}
+      <Button variant="primary" data-tf-ensemble-save disabled={busy || selected.length < 2 || ids.length !== selected.length}
+        onClick={() => save(ids)}>{t("cast.groupSave", { n: ids.length })}</Button>
       {voices.map(v => {
         const checked = ids.includes(v.id);
         const names = roles?.filter(r => r.cv?.id === v.id).map(r => r.name).join("・");
@@ -147,8 +149,6 @@ function Ensemble({ line, work, busy, near, save }: {
           {v.has_sample && <LazyAudio src={backend().cv.sampleUrl(v)} label={t("voice.preview")} />}
         </Stack>;
       })}
-      <Button variant="primary" data-tf-ensemble-save disabled={busy || selected.length < 2 || ids.length !== selected.length}
-        onClick={() => save(ids)}>{t("cast.groupSave", { n: ids.length })}</Button>
     </>}
   </Stack>;
 }

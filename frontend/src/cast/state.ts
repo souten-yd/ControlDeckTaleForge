@@ -260,13 +260,15 @@ export function showLinesOf(id: string): void {
 }
 
 /* ── 台詞を 1 件ずつ直す ────────────────────────────────────────────────── */
+let contextRequest = 0;
 async function loadContext(line: Line): Promise<void> {
-  const { workId, context } = cast.get();
-  if (context[line.qid]) return;
+  const { workId } = cast.get();
+  const request = ++contextRequest;
+  cast.set({ context: {} });
   let pieces: ContextPiece[];
   try { pieces = await api().context(workId, line.uttId); }
   catch { pieces = []; }
-  if (cast.get().workId === workId) cast.set((s) => ({ context: { ...s.context, [line.qid]: pieces } }));
+  if (request === contextRequest && cast.get().workId === workId) cast.set({ context: { [line.qid]: pieces } });
 }
 
 export function openFix(items: Line[], at: number, fromQueue: boolean, fromScript?: FixState["fromScript"]): void {

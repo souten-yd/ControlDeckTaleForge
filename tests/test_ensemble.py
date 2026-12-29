@@ -51,9 +51,9 @@ class Ensemble(Base):
             paths.append(self.settings.data_dir / f"{i}.wav")
             with wave.open(str(paths[-1]), "wb") as out:
                 out.setparams((1, 2, 24000, 0, "NONE", ""))
-                out.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+                out.writeframes(struct.pack(f"<{len(samples)}h", *samples) + bytes(960))
         with wave.open(io.BytesIO(mix_voices(paths)), "rb") as clip:
-            self.assertEqual(struct.unpack("<3h", clip.readframes(4)), (29200, -9733, 3893))
+            self.assertEqual(struct.unpack("<3h", clip.readframes(3)), (29200, -9733, 3893))
 
     def test_split_quote_only_cast_survives_reload_and_exports(self):
         import json
@@ -69,6 +69,8 @@ class Ensemble(Base):
         fresh = create_app(self.settings, Store(self.settings.db_path), self.fake).state
         self.assertEqual(set(fresh.cv.voice_map(w)), set(q.utt_ids))
         self.assertTrue(all(len(v) == 2 for v in fresh.cv.voice_map(w).values()))
+        self.assertEqual(fresh.cv.cast_voices(w)["narrator_lines"], len(self.sv._state(w)[0]) - len(q.utt_ids))
+        self.assertEqual([fresh.cv.get(i)["used_by"] for i in ids], [1, 1])
         ws = fresh.workspace
         ws.start(w, "all")
         ws.wait(w)

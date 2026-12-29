@@ -589,7 +589,16 @@ class CvService:
         with self.engine.connect() as c:
             rows = c.execute(sa.select(t.cast.c.cv_id, sa.func.count()).where(t.cast.c.owner == self.owner)
                              .group_by(t.cast.c.cv_id)).all()
-        return {cv: n for cv, n in rows}
+            used = dict(rows)
+            from ..speakers.tables import ensemble, labels
+            e, l = ensemble.c, labels.c
+            # Count each simultaneous quote once, even if split into multiple utterances.
+            groups = sa.select(e.cv_id, e.work_id, l.qid).select_from(ensemble.join(labels, sa.and_(
+                e.owner == l.owner, e.work_id == l.work_id, e.utt_id == l.utt_id
+            ))).where(e.owner == self.owner).distinct().subquery()
+            for cv, n in c.execute(sa.select(groups.c.cv_id, sa.func.count()).group_by(groups.c.cv_id)):
+                used[cv] = used.get(cv, 0) + n
+        return used
 
     def _series(self) -> list[dict]:
         return self.speakers.repo.list_series()
@@ -966,7 +975,11 @@ class CvService:
         conflicts, local_only = {}, set()
         resolved = self._resolve(work_id, chars, conflicts, local_only)
         cvs, lines = self._cvs(), {}
+        simultaneous = 0
         for lb in labels:
+            if lb.get("cv_ids"):
+                simultaneous += 1
+                continue
             s = voice.subject(lb, chars, order)
             lines[s] = lines.get(s, 0) + 1
         def examples():
@@ -994,7 +1007,7 @@ class CvService:
         return {"work_id": work_id, "scope": {"kind": "series" if sid else "work", "series_id": sid,
                                               "title": series["title"] if series else None},
                 "characters": rows, "unassigned": sum(1 for r in rows if r["lines"] and not r["cv"]),
-                "narrator_lines": len(utts) - sum(n for s, n in lines.items() if s in chars and resolved.get(s))}
+                "narrator_lines": len(utts) - simultaneous - sum(n for s, n in lines.items() if s in chars and resolved.get(s))}
 
     def assign(self, work_id: str, cid: str, cv_id: str | None, *, dry_run: bool = False, expected: str | None = "__any__") -> dict:
         """Give a character a CV (or take it away). Written to the series when the book is in one, so the next volume

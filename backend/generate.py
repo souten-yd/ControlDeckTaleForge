@@ -119,9 +119,14 @@ def _pcm16(data: bytes) -> bytes:
         return data
     except ValueError:
         pass
+    return _convert_pcm16(data)
+
+
+def _convert_pcm16(data: bytes, channels=1, rate=None) -> bytes:
+    target = ["-ar", str(rate)] if rate else []
     try:
         out = subprocess.run(["/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-map", "0:a:0",
-                              "-c:a", "pcm_s16le", "-ac", "1", "-f", "wav", "pipe:1"], input=data, timeout=120,
+                              "-c:a", "pcm_s16le", "-ac", str(channels), *target, "-f", "wav", "pipe:1"], input=data, timeout=120,
                              capture_output=True, check=True, env={"PATH": "/usr/bin", "LC_ALL": "C"}).stdout
     except (subprocess.SubprocessError, OSError) as e:
         raise ValueError("audio could not be converted") from e
@@ -166,26 +171,51 @@ def _finish(store, owner, job_id, ok, error=None, done=None):
     jobs.transition(store, owner, job_id, "succeeded" if ok else "failed", error=error, done=done)
 
 
+def _take(data: bytes, *, target=None):
+    """Validate one voice before caching or mixing, including streamed WAVs."""
+    try:
+        with wave.open(io.BytesIO(data), "rb") as clip:
+            fmt = clip.getnchannels(), clip.getframerate()
+            if clip.getsampwidth() != 2 or fmt[0] not in (1, 2) or not 8000 <= fmt[1] <= 48000:
+                raise ValueError("invalid voice format")
+            n = clip.getnframes()
+            pcm = clip.readframes(n)
+    except (wave.Error, EOFError) as exc:
+        raise ValueError("invalid voice audio") from exc
+    width = 2 * fmt[0]
+    if len(pcm) % width or (n != 0xffffffff // width and len(pcm) != n * width):
+        raise ValueError("truncated voice")
+    if len(pcm) // width < fmt[1] // 50 or not any(pcm):
+        raise ValueError("empty or silent voice")
+    if target and fmt != target:
+        return _take(_convert_pcm16(data, *target))
+    return fmt, pcm
+
+
+def _usable_part(path):
+    try:
+        _take(path.read_bytes())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
 def mix_voices(paths):
     """Align starts, zero-pad shorter voices, and use one bounded gain for the entire take."""
     source_energy = 0
     total = array("i")
     fmt = None
     for path in paths:
-        with wave.open(str(path), "rb") as clip:
-            params = clip.getnchannels(), clip.getframerate()
-            if clip.getsampwidth() != 2 or (fmt and fmt != params):
-                raise ValueError("ensemble audio formats differ")
-            fmt = params
-            samples = array("h")
-            samples.frombytes(clip.readframes(clip.getnframes()))
-            if sys.byteorder != "little":
-                samples.byteswap()
-            if len(samples) > len(total):
-                total.extend(array("i", [0]) * (len(samples) - len(total)))
-            for i, sample in enumerate(samples):
-                total[i] += sample
-                source_energy += sample * sample
+        fmt, pcm = _take(path.read_bytes(), target=fmt)
+        samples = array("h")
+        samples.frombytes(pcm)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        if len(samples) > len(total):
+            total.extend(array("i", [0]) * (len(samples) - len(total)))
+        for i, sample in enumerate(samples):
+            total[i] += sample
+            source_energy += sample * sample
     energy = sum(x * x for x in total)
     peak = max(map(abs, total), default=0)
     if not peak:
@@ -219,7 +249,7 @@ def _run_batch(store, owner, work_id, delegation, fetch_audio, s, root, host_job
         for vid in voice if isinstance(voice, tuple) else [voice]:
             part = audio_path(root, work_id, u, replace(s, voices={u["id"]: vid}))
             parts.append(part)
-            if not part.exists():
+            if not part.exists() or not _usable_part(part):
                 pending.append((u, vid, part))
         if len(parts) > 1:
             mixes.append((dest, parts))
@@ -246,7 +276,10 @@ def _run_batch(store, owner, work_id, delegation, fetch_audio, s, root, host_job
                 errors.append(str((item.get("error") or {}).get("code") or item.get("status") or "no_result"))
                 continue
             try:
-                _write_atomic(part, _pcm16(fetch_audio(item, u)))
+                data = _pcm16(fetch_audio(item, u))
+                if isinstance(voice_of(u, s), tuple):
+                    _take(data)
+                _write_atomic(part, data)
             except (ValueError, OSError, DelegationError) as e:
                 errors.append(f"audio_{type(e).__name__}")
     for dest, parts in mixes:

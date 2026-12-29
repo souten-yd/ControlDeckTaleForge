@@ -149,7 +149,7 @@ function Summary({ status }: { status: AnalysisStatus }) {
       {attention > 0 ? (
         <>
           <Notice tone="warn">
-            <b>{t("cast.attention.count", { n: count(attention) })}</b>{kinds.length ? t("attention.kinds", { kinds: kinds.join(t("list.sep")) }) : t("cast.sentenceEnd")} {t("cast.attention.notGate")}
+            <b>{t("cast.attention.count", { n: count(attention) })}</b>{queue.length === attention && kinds.length ? t("attention.kinds", { kinds: kinds.join(t("list.sep")) }) : t("cast.sentenceEnd")} {t("cast.attention.notGate")}
           </Notice>
           <Button variant="primary" block icon="edit" data-tf-cast-fix onClick={openQueue}>{t("cast.attention.open")}</Button>
           <GroupReview />
