@@ -93,6 +93,38 @@ class Analysis(Base):
         for task in ("K1", "K3_MERGE", "QL2_NEW", "D_SCAN", "T_TRACK"):
             self.assertTrue(any(s.endswith(hintbook.SUFFIXES[task]) for s in systems), task)
 
+    def test_only_person_extraction_gets_the_disguise_record_format(self):
+        from backend.speakers import hintbook, prompts
+        from tools import render_hintbook
+        note = hintbook.SECTIONS["roles"][1]
+        self.assertIn(note, prompts.K1)
+        self.assertEqual([task for task, suffix in hintbook.SUFFIXES.items() if note in suffix], ["K1"])
+        self.assertNotIn(note, hintbook.original(prompts.K1))
+        self.assertEqual(hintbook.SECTIONS.keys(), render_hintbook.EXAMPLES.keys())
+
+    def test_conflicting_exchange_readings_need_review_even_when_vote_keeps_speaker(self):
+        from backend.speakers import prompts
+        original = self.ai.answer
+
+        def answer(messages, thinking):
+            result = original(messages, thinking)
+            if thinking and messages[0]["content"] == prompts.T_TRACK:
+                return (result.replace("q0015\t昴", "q0015\t灯")
+                        .replace("q0014\tクロ", "q0014\t未登録")
+                        .replace("q0003\t昴", "q0003\tスバル")
+                        .replace("q0010\tクロ", "q0010\t灯"))
+            return result
+
+        self.ai.answer = answer
+        status = self.analyse()
+        self.assertEqual(status["summary"]["tracking"]["conflicts"], 1)
+        lines = self.lines()
+        self.assertEqual(lines["q0015"]["speaker"]["name"], "那月昴")
+        self.assertEqual(lines["q0015"]["needs_attention"], "low_confidence")
+        self.assertEqual(lines["q0015"]["confidence"], 0.85)
+        self.assertIsNone(lines["q0003"]["needs_attention"])
+        self.assertIsNone(lines["q0014"]["needs_attention"])
+
     def test_unsure_lines_become_attention_lowest_first(self):
         self.analyse()
         att = self.c.get(self.base() + "/attention").json()
@@ -110,6 +142,28 @@ class Analysis(Base):
         self.assertEqual(st["summary"]["disguise"]["evidence_rejected"] >= 1, True)
         self.assertFalse([l for l in self.lines().values() if l["persona"]])
         self.assertIn("老人", {l["speaker"]["name"] for l in self.lines().values()})   # left as the model first said
+
+    def test_verified_disguise_evidence_cannot_be_reused_for_other_characters(self):
+        from backend.speakers import prompts
+        original = self.ai.answer
+        judged = []
+
+        def answer(messages, thinking):
+            system = messages[0]["content"]
+            if system == prompts.D_MERGE:
+                return "灯\tクロ\t0\n老人\t灯\t0\n那月昴\tクロ\t0\n老人\tクロ\t0"
+            if system.startswith(prompts.D_JUDGE[:20]):
+                judged.append(system)
+            return original(messages, thinking)
+
+        self.ai.answer = answer
+        result = self.analyse()
+        self.assertEqual(result["summary"]["disguise"]["pair_rejected"], 3)
+        self.assertEqual(len(judged), 1)
+        lines = self.lines()
+        self.assertEqual([q for q, row in lines.items() if row["persona"]], ["q0010", "q0012"])
+        self.assertEqual(lines["q0002"]["speaker"]["name"], "灯")
+        self.assertEqual(lines["q0010"]["speaker"]["name"], "クロ")
 
     def test_k3_record_moves_lines_in_range_and_d_overrules(self):
         self.make(k3_record=("老人", "クロ"), reveal=False)

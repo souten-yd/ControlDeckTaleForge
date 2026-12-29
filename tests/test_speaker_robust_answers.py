@@ -21,6 +21,30 @@ CAST = [{"name": "壮一君", "aliases": ["ぼく", "壮一", "長男"], "note":
 
 
 class Names(unittest.TestCase):
+    def test_two_disguise_detections_must_agree_on_the_speaking_roles_and_reveal(self):
+        people = C.parse_people("P\t駅の係員\t案内人\nP\t旅人\t-")
+        d = C.parse_disguise("D\t案内人\t旅人\tq0001\tq0003")[0]
+        rows = [{"n": 1, "ids": ["q0001", "q0003"], "P": people, "D": [d]}]
+        match = dict(d, apparent="係員")
+        self.assertEqual(C.separate_roles(rows, [(1, match)]), {("駅の係員", "旅人")})
+        for candidates in ([], [(2, d)], [(1, dict(d, reveal="q0001"))], [(1, dict(d, true="友人"))]):
+            self.assertFalse(C.separate_roles(rows, candidates))
+        people.append(dict(people[0], name="別の係員"))
+        self.assertFalse(C.separate_roles(rows, [(1, match)]))
+        people.pop()
+        people[0]["spoke"] = False
+        self.assertFalse(C.separate_roles(rows, [(1, d)]))
+
+    def test_alias_bridge_cannot_erase_a_protected_role_across_merge_rounds(self):
+        people = C.parse_people("P\t駅の係員\t-\nP\t旅人\t-\nP\t案内人\t-")
+        rows = [{"n": 1, "P": people}]
+        answers = iter(["旅人\t0,1\n駅員\t0,2\n旅人\t2,1", "旅人\t0,1"])
+        result = C.merge(lambda *a, **kw: next(answers), rows, separate={("駅の係員", "旅人")})
+        self.assertEqual({p["name"] for p in result}, {"駅員", "旅人"})
+        self.assertEqual(C.resolve(result, "案内人"), "駅員")
+        self.assertEqual(C.resolve(result, "駅の係員"), "駅員")
+        self.assertEqual(C.resolve(result, "旅人"), "旅人")
+
     def test_tabs_copied_literally_or_missing_before_a_japanese_name(self):
         self.assertEqual(attrib.parse_lines("q0001<TAB>蓮<TAB>1.0\nq0002琴 0.95\nq0003蓮<1.0"),
                          {"q0001": ("蓮", 1.), "q0002": ("琴", .95), "q0003": ("蓮", 1.)})

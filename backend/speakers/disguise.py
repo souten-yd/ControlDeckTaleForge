@@ -114,13 +114,20 @@ def run(call, doc: D.Doc, cast: list, base: dict, par: int) -> tuple[dict, list,
     A record: {A, T, evidence: [{quote, pos}], reveal_qid}."""
     stats = collections.Counter()
     cands = scan(call, doc, par, stats)
+    # A model can reuse the same evidence indices for unrelated pairs. A quote
+    # appearing in the text does not establish a disguise for every speaker.
+    sources = [(C.resolve_loose(cast, d["apparent"]), C.resolve_loose(cast, d["true"])) for d in cands]
     recs = []
     for r in consolidate(call, cands, cast):
         a, t = C.resolve_loose(cast, r["apparent"]), C.resolve_loose(cast, r["true"])
         if not a or not t or a == t:
             continue
-        evs = [{"quote": cands[i]["evidence"], "pos": cands[i]["pos"]} for i in r["cand"]]
-        near = next((cands[i]["near"] for i in r["cand"] if cands[i]["near"]), None)
+        matched = [cands[i] for i in dict.fromkeys(r["cand"]) if sources[i] == (a, t)]
+        if not matched:
+            stats["pair_rejected"] += 1
+            continue
+        evs = [{"quote": d["evidence"], "pos": d["pos"]} for d in matched]
+        near = next((d["near"] for d in matched if d["near"]), None)
         recs.append({"A": a, "T": t, "evidence": evs, "near": near})
     merged = collections.OrderedDict()
     for r in recs:

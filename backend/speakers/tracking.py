@@ -25,8 +25,8 @@ def _parse(txt, cast):
     return got
 
 
-def run(call, doc: D.Doc, cast: list, rows: dict, protected: set, par: int) -> tuple[dict, dict]:
-    """Returns ({qid: new speaker name}, stats)."""
+def run(call, doc: D.Doc, cast: list, rows: dict, protected: set, par: int) -> tuple[dict, set, dict]:
+    """Returns ({qid: new speaker name}, conflicting qids, stats)."""
     runs = D.find_runs(doc, MIN_RUN)
     lst = "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])[:6]) or 'なし'}）{C.cast_note(c)[:60]}" for c in cast)
     t = doc.marked
@@ -78,11 +78,16 @@ def run(call, doc: D.Doc, cast: list, rows: dict, protected: set, par: int) -> t
         return q, ((C.resolve(cast, re.split(r"[（(]", name)[0].strip()) or name) or None)
     with ThreadPoolExecutor(par) as ex:
         outs = dict(ex.map(redo, todo))
-    changes = {}
+    changes, conflicts = {}, set()
+    names = {c['name'] for c in cast} - set(SPECIAL)
     for q, s in sig.items():
         s["rejudge"] = outs.get(q) if outs.get(q) and C.resolve(cast, outs[q]) else None
         if q in protected:
             continue
+        # The base and the alternation rule are correlated. A majority can
+        # hide two incompatible readings of the very same exchange.
+        if s["llm"] in names and s["llm2"] in names and s["llm"] != s["llm2"]:
+            conflicts.add(q)
         c = collections.Counter(x for x in (s["base"], s["llm"], s["llm2"], s["rule"], s["rejudge"]) if x)
         top = c.most_common()
         if not top or (len(top) > 1 and top[0][1] == top[1][1]):
@@ -90,4 +95,4 @@ def run(call, doc: D.Doc, cast: list, rows: dict, protected: set, par: int) -> t
         new = top[0][0]
         if new != s["base"] and new not in SPECIAL and C.resolve(cast, new):
             changes[q] = C.resolve(cast, new)
-    return changes, {"runs": len(runs), "rejudged": len(todo), "changed": len(changes)}
+    return changes, conflicts, {"conflicts": len(conflicts), "runs": len(runs), "rejudged": len(todo), "changed": len(changes)}

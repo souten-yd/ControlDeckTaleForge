@@ -98,10 +98,11 @@ def k1(call, doc: D.Doc, chunks: list, par: int) -> list[dict]:
     def run(ch, splittable):
         txt = call("K1", P.K1, D.chunk_task(ch, None) + "\n\n上の本文の人物（P 行）と変装（D 行）を出力せよ。",
                    max_tokens=1500, label=f"chunk {ch['n']}", splittable=splittable)
-        return {"n": ch["n"], "P": parse_people(txt), "ids": ch["ids"]}
+        return {"n": ch["n"], "P": parse_people(txt), "D": parse_disguise(txt), "ids": ch["ids"]}
 
     def join(parts):
-        return {"n": parts[0]["n"], "P": [p for x in parts for p in x["P"]], "ids": [i for x in parts for i in x["ids"]]}
+        return {"n": parts[0]["n"], "P": [p for x in parts for p in x["P"]],
+                "D": [d for x in parts for d in x["D"]], "ids": [i for x in parts for i in x["ids"]]}
 
     def one(ch):
         return D.with_halving(call, ch, run, join)
@@ -120,7 +121,7 @@ def parse_disguise(txt: str) -> list[dict]:
 
 
 def disguise_candidates(call, chunks: list, par: int) -> list[tuple[int, dict]]:
-    """K3's per-chunk disguise look (thinking). The `D` lines of K1 are not used: this stage answers them."""
+    """K3's per-chunk disguise look (thinking). K1 alone cannot establish a disguise."""
     def run(ch, splittable):
         txt = call("K3_disguise", P.K3_DISGUISE, D.chunk_task(ch, None) + "\n\n上の本文の変装・なりすましを出力せよ。",
                    max_tokens=5000, thinking=True, label=f"chunk {ch['n']}", splittable=splittable)
@@ -146,7 +147,30 @@ def consolidate_disguise(call, cands: list) -> list[dict]:
 
 
 # ---------------------------------------------------------------- K3: one cast for the book
-def merge(call, rows: list, seeds: list | None = None, rounds: int = 3) -> list[dict]:
+def separate_roles(rows, candidates):
+    """Keep two speaking roles distinct only when both extractions agree at a known reveal."""
+    by_chunk = collections.defaultdict(list)
+    for n, d in candidates:
+        by_chunk[n].append(d)
+    pairs = set()
+    for row in rows:
+        if not row.get("D") or row["n"] not in by_chunk:
+            continue
+        people = [p for p in row["P"] if p["spoke"]]
+        ids = set(row["ids"])
+
+        def roles(d):
+            return (resolve_loose(people, d["apparent"]), resolve_loose(people, d["true"]), d["reveal"])
+
+        confirmed = {roles(d) for d in by_chunk[row["n"]]}
+        for d in row["D"]:
+            a, t, q = roles(d)
+            if a and t and a != t and q in ids and (a, t, q) in confirmed:
+                pairs.add((a, t))
+    return pairs
+
+
+def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separate=()) -> list[dict]:
     """Pool the people of all chunks, then ask the model to group names of one person (thinking), up to 3 rounds
     while it still finds groups. `seeds` are people known before (series ledger / a person's earlier edits): they
     enter the listing as ordinary entries and keep their name and id when a group contains them."""
@@ -182,6 +206,8 @@ def merge(call, rows: list, seeds: list | None = None, rounds: int = 3) -> list[
                 parent[x] = parent[parent[x]]
                 x = parent[x]
             return x
+        # Retain original members across rounds, including groups renamed by the model.
+        roles = [{e["name"], *(m["name"] for m in e["members"])} for e in ents] if separate else []
         rep, merged = {}, 0
         for ln in txt.splitlines():
             c = ln.split("\t")
@@ -190,11 +216,18 @@ def merge(call, rows: list, seeds: list | None = None, rounds: int = 3) -> list[
             idx = [int(x) for x in re.findall(r"\d+", c[1]) if int(x) < len(ents)]
             if len(idx) < 2:
                 continue
+            proposed = clean_name(c[0])
+            if separate:
+                roots = {find(j) for j in idx}
+                names = {proposed}.union(*(roles[j] for j in roots))
+                if any(a in names and t in names for a, t in separate):
+                    continue
+                roles[find(idx[0])] = names
             for j in idx[1:]:
                 if find(j) != find(idx[0]):
                     merged += 1
                 parent[find(j)] = find(idx[0])
-            rep[find(idx[0])] = clean_name(c[0])
+            rep[find(idx[0])] = proposed
         groups = collections.defaultdict(list)
         for i in range(len(ents)):
             groups[find(i)].append(i)
