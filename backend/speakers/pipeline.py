@@ -53,7 +53,8 @@ def analyze(call, doc: D.Doc, cfg: Config, seeds: list, fixed: dict, progress=la
     progress("cast")
     k1 = C.k1(call, doc, chunks, par)
     dcands = C.disguise_candidates(call, chunks, par)
-    cast = C.merge(call, k1, seeds, cfg.merge_rounds)
+    separate = C.separate_roles(k1, dcands)
+    cast = C.merge(call, k1, seeds, cfg.merge_rounds, separate=separate)
     cast = [c for c in cast if c.get("speaks", True)]
     for c in cast:
         c["style"] = C.style_text(c.get("fingerprint")) if c.get("fingerprint") else ""
@@ -73,7 +74,7 @@ def analyze(call, doc: D.Doc, cfg: Config, seeds: list, fixed: dict, progress=la
     with_k3 = disguise.apply_records(rows, cast, k3_records, doc)
     verdict, recs, dstats = disguise.run(call, doc, cast, rows, par)
     final = disguise.apply_verdicts(with_k3, rows, verdict, recs)
-    stats["disguise"] = {"k3_records": len(k3_records), **dstats}
+    stats["disguise"] = {"k3_records": len(k3_records), "separate_roles": len(separate), **dstats}
 
     if cfg.tracking:
         progress("tracking")

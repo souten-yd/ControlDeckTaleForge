@@ -120,6 +120,28 @@ class Analysis(Base):
         self.assertFalse([l for l in self.lines().values() if l["persona"]])
         self.assertIn("老人", {l["speaker"]["name"] for l in self.lines().values()})   # left as the model first said
 
+    def test_verified_disguise_evidence_cannot_be_reused_for_other_characters(self):
+        from backend.speakers import prompts
+        original = self.ai.answer
+        judged = []
+
+        def answer(messages, thinking):
+            system = messages[0]["content"]
+            if system == prompts.D_MERGE:
+                return "灯\tクロ\t0\n老人\t灯\t0\n那月昴\tクロ\t0\n老人\tクロ\t0"
+            if system.startswith(prompts.D_JUDGE[:20]):
+                judged.append(system)
+            return original(messages, thinking)
+
+        self.ai.answer = answer
+        result = self.analyse()
+        self.assertEqual(result["summary"]["disguise"]["pair_rejected"], 3)
+        self.assertEqual(len(judged), 1)
+        lines = self.lines()
+        self.assertEqual([q for q, row in lines.items() if row["persona"]], ["q0010", "q0012"])
+        self.assertEqual(lines["q0002"]["speaker"]["name"], "灯")
+        self.assertEqual(lines["q0010"]["speaker"]["name"], "クロ")
+
     def test_k3_record_moves_lines_in_range_and_d_overrules(self):
         self.make(k3_record=("老人", "クロ"), reveal=False)
         self.wid = self.import_work()
