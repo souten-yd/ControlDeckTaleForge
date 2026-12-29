@@ -79,9 +79,11 @@ def analyze(call, doc: D.Doc, cfg: Config, seeds: list, fixed: dict, progress=la
     if cfg.tracking:
         progress("tracking")
         protected = set(fixed) | {q for q, r in final.items() if r.get("persona")}
-        changes, tstats = tracking.run(call, doc, cast, final, protected, par)
+        changes, conflicts, tstats = tracking.run(call, doc, cast, final, protected, par)
         for q, name in changes.items():
-            final[q].update(speaker=name, persona=None, reason="T", conf=min(final[q]["conf"], T_CONF_CAP))
+            final[q].update(speaker=name, persona=None, reason="T")
+        for q in conflicts.union(changes):
+            final[q]["conf"] = min(final[q]["conf"], T_CONF_CAP)
         stats["tracking"] = tstats
 
     progress("finish")

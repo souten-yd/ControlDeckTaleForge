@@ -102,6 +102,29 @@ class Analysis(Base):
         self.assertNotIn(note, hintbook.original(prompts.K1))
         self.assertEqual(hintbook.SECTIONS.keys(), render_hintbook.EXAMPLES.keys())
 
+    def test_conflicting_exchange_readings_need_review_even_when_vote_keeps_speaker(self):
+        from backend.speakers import prompts
+        original = self.ai.answer
+
+        def answer(messages, thinking):
+            result = original(messages, thinking)
+            if thinking and messages[0]["content"] == prompts.T_TRACK:
+                return (result.replace("q0015\t昴", "q0015\t灯")
+                        .replace("q0014\tクロ", "q0014\t未登録")
+                        .replace("q0003\t昴", "q0003\tスバル")
+                        .replace("q0010\tクロ", "q0010\t灯"))
+            return result
+
+        self.ai.answer = answer
+        status = self.analyse()
+        self.assertEqual(status["summary"]["tracking"]["conflicts"], 1)
+        lines = self.lines()
+        self.assertEqual(lines["q0015"]["speaker"]["name"], "那月昴")
+        self.assertEqual(lines["q0015"]["needs_attention"], "low_confidence")
+        self.assertEqual(lines["q0015"]["confidence"], 0.85)
+        self.assertIsNone(lines["q0003"]["needs_attention"])
+        self.assertIsNone(lines["q0014"]["needs_attention"])
+
     def test_unsure_lines_become_attention_lowest_first(self):
         self.analyse()
         att = self.c.get(self.base() + "/attention").json()
