@@ -144,6 +144,46 @@ class Making(Base):
         self.assertEqual(explicit["gender"], "female")
         self.assertNotIn("casting", explicit)
 
+    def test_profile_context_stops_at_chapter_and_shared_name_is_not_identity(self):
+        from backend.cv.profile import material, _evidence
+        wid = self.book("灯り\n架空 作者\n\n第一章　春［＃「第一章　春」は中見出し］\n"
+                        "二十七歳の女性、葵が言った。「またね」春の桜。\n"
+                        "第二章　秋［＃「第二章　秋」は中見出し］\n秋の紅葉。「私は三十歳です」")
+        cid = self.person(wid, "葵", [0, 1])
+        name, samples = material(self.sv, wid, cid)
+        a, b = samples
+        self.assertNotEqual(a["章"], b["章"])
+        self.assertIn("春の桜", a["後"])
+        self.assertNotIn("秋の紅葉", a["後"])
+        self.assertNotIn("春の桜", b["前"])
+        self.assertIn("秋の紅葉", b["前"])
+        self.assertIn("女性", _evidence(name, samples)["gender"])
+        self.sv.create_character(wid, "青木", aliases=["葵"])
+        name, samples = material(self.sv, wid, cid)
+        evidence = _evidence(name, samples)
+        self.assertFalse(evidence["gender"])
+        self.assertEqual(list(evidence["age"]), ["三十歳"])
+
+    def test_profile_skips_conflicting_attribution_but_respects_manual_and_persona(self):
+        from backend.cv.profile import material
+        from types import SimpleNamespace
+        wid = self.book("旅\n架空 作者\n\n「おはよう」と先生が言った。\n「さようなら」")
+        cid = self.person(wid, "葵", [0, 1])
+        other = self.sv.create_character(wid, "青木", aliases=["先生"])["id"]
+        state = self.sv._state(wid)
+        snapshot = SimpleNamespace(_state=lambda _: state)
+        def selected():
+            return [s["通番"] for s in material(snapshot, wid, cid)[1]]
+        self.assertEqual(selected(), [1, 2])
+        row = next(r for r in state[3] if r["qid"] == state[1].quotes[0].qid)
+        row.update(human=False, attention=None)
+        self.assertEqual(selected(), [2])
+        row["persona"] = other
+        self.assertEqual(selected(), [1, 2])
+        row["persona"] = None
+        state[2][cid]["aliases"] = ["先生"]
+        self.assertEqual(selected(), [1, 2])
+
     def test_profile_refuses_missing_context_and_no_reliable_speech(self):
         self.code(self.c.post("/api/cv/drafts", json={"method": "description", "suggest": True}), 422, "invalid_request")
         work = self.book()

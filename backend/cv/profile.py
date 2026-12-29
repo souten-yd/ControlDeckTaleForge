@@ -23,24 +23,50 @@ ageとgenderには根拠の候補から本人のものを選び、その表記�
 選択肢 """ + json.dumps(TRAITS, ensure_ascii=False)
 
 
+_SPEECH = r"(?:は|が)(?:言った|訊いた|尋ねた|答えた|叫んだ|呟いた|つぶやいた|言う|聞いた|言い返した|返事をした|言いました|言います|尋ねました|応じた|続けた|言ってきた|ささやいた|話した)"
+_AFTER = re.compile(r"^\s*と[、，\s]*([^。！？\n]{1,40}?)" + _SPEECH + r"(?:[。！\n]|$)")
+_BEFORE = re.compile(r"(?:^|[。！\n])\s*([^。！？\n]{1,40}?)" + _SPEECH + r"。\s*$")
+
+
+def _normalize(value):
+    return unicodedata.normalize("NFKC", value).strip()
+
+
 def material(speakers, work_id, cid):
-    _, doc, chars, labels, order = speakers._state(work_id)
+    utts, doc, chars, labels, order = speakers._state(work_id)
     character = chars.get(cid)
     if not character or character.get("merged_into"):
         raise KeyError(cid)
-    usable, labeled = {}, set()
+    usable, labeled, protected = {}, set(), set()
     for row in labels:
         qid = row["qid"]
         labeled.add(row["utt_id"])
+        if row["human"] or row.get("persona"):
+            protected.add(qid)
         good = (row["human"] or not row["attention"]) and voice.subject(row, chars, order) == cid
         usable[qid] = usable.get(qid, True) and good
     quotes = [q for q in doc.quotes if usable.get(q.qid) and set(q.utt_ids).issubset(labeled)]
+    first, last = {}, {}
+    for utt in utts:
+        first.setdefault(utt["chapter"], utt["start"])
+        last[utt["chapter"]] = utt["end"]
+    name = character["name"]
+    names = {}
+    for other, row in chars.items():
+        for alias in (row["name"], *row.get("aliases", [])):
+            names.setdefault(_normalize(alias), set()).add(voice.resolve_id(chars, other))
+    shared = len(names[_normalize(name)]) > 1
     samples = []
     for q in quotes:
         prev = doc.quotes[q.idx - 2] if q.idx > 1 else None
         nxt = doc.quotes[q.idx] if q.idx < len(doc.quotes) else None
-        before = doc.text[max(0, q.open - 100, prev.close if prev else 0):q.open]
-        after = doc.text[q.close:min(q.close + 100, nxt.open if nxt else len(doc.text))]
+        before = doc.text[max(first[q.chapter], q.open - 100, prev.close if prev else 0):q.open]
+        after = doc.text[q.close:min(last[q.chapter], q.close + 100, nxt.open if nxt else len(doc.text))]
+        attribution = _AFTER.search(after) or _BEFORE.search(before)
+        if attribution and q.qid not in protected:
+            owners = names.get(_normalize(attribution[1]), set())
+            if len(owners) == 1 and cid not in owners:
+                continue
         samples.append({"章": q.chapter + 1, "通番": q.idx, "前": before, "台詞": q.text[:160], "後": after})
     if len(samples) > 12:
         # Keep scattered examples of dialogue plus introductions in the middle of a volume.
@@ -55,7 +81,10 @@ def material(speakers, work_id, cid):
                 break
             selected.add(i)
         samples = [samples[i] for i in sorted(selected)]
-    return character["name"], samples
+    if shared:
+        for sample in samples:
+            sample["同名の別人あり"] = True
+    return name, samples
 
 
 def _age(text):
@@ -89,6 +118,8 @@ def _evidence(name, samples):
     own = re.compile(r"(?:私|僕|ぼく|わたし|俺|おれ|自分)" + detail)
     for sample in samples:
         for key in ("前", "後", "台詞"):
+            if key != "台詞" and sample.get("同名の別人あり"):
+                continue
             for sentence in re.split(r"[。！？!?\n]", sample[key]):
                 if re.search("当時|の頃|のころ|だった|年前|過去|将来|来年|去年|になったら|ではない|じゃない|だと|だが実は|だろう", sentence):
                     continue
