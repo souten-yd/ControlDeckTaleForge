@@ -14,6 +14,7 @@ TaleForge keeps: the CV ledger (name, shelf, how it was made, SonicForge voice i
 the cast (series + character name -> CV). The voice itself stays in SonicForge. Nothing here logs a caption, a name
 or audio; errors carry codes only.
 """
+import hashlib
 import io
 import json
 import logging
@@ -82,6 +83,17 @@ def _context(value) -> dict:
         if value.get("replace"):
             out["replace"] = str(value["replace"])[:64]
     return out
+
+
+def _design_seeds(context: dict, count: int, variation: int) -> list[int]:
+    """Keep shelf/narrator defaults. Give each book role a stable offset within SonicForge's signed 31-bit range."""
+    person = context.get("for_person") or {}
+    offset = 0
+    if person.get("work_id") and person.get("id"):
+        key = json.dumps([person["work_id"], person["id"]], separators=(",", ":")).encode()
+        offset = int.from_bytes(hashlib.blake2s(key, digest_size=4).digest(), "big") % (2**31 - 2_000_000)
+        offset += 1_000_000  # leave room for all 10,000 variations above the default range
+    return [offset + s + 97 * variation for s in SEEDS[:count]]
 
 
 class _Session:
@@ -329,7 +341,7 @@ class CvService:
             if not isinstance(variation, int) or isinstance(variation, bool) or not 0 <= variation <= 9999:
                 raise CvError("invalid_request")
             inp.update(description=caption, candidates=n, variation=variation, rights_basis="designed",
-                       seeds=[s + 97 * variation for s in SEEDS[:n]])
+                       seeds=_design_seeds(inp["context"], n, variation))
         elif method == "reference":
             # The rights were confirmed when the recording was taken in; without that record nothing is made.
             _path, info = self._upload(str(body.get("upload_id") or ""))
