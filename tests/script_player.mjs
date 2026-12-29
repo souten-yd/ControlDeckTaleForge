@@ -6,10 +6,8 @@ import { existsSync } from "node:fs";
 
 async function emptyShelf(page) {
   const click = s => page.locator(s).click();
-  await click('[data-tf-play="1"]');
-  await click('[data-tf-line="4"]');
-  await page.locator("audio[data-tf-audio]").evaluate(a => a.pause());
-  await click('[data-tf-correct]');
+  await click("[data-tf-groups]");
+  await click("button[data-tf-line]");
   for (const [i, name] of ["澪", "遥人"].entries()) {
     await click('[data-tf-nearby-person="'+name+'"]');
     if (i) await click('[data-tf-cv-make-for]');
@@ -24,14 +22,20 @@ async function emptyShelf(page) {
     const check = page.locator("[data-tf-fix] label").filter({hasText:"前後の声"}).filter({hasText:name});
     await check.waitFor();
     assert.equal(await page.locator('[data-tf-nearby-person]').count(), 1 - i);
-    assert.ok(await page.locator("[data-tf-ensemble-save]").isDisabled());
+    if (i) assert.ok(await page.locator("[data-tf-ensemble-save]").isDisabled());
+    else assert.equal(await page.locator("[data-tf-ensemble-save]").count(), 0);
     await check.click();
   }
   await click('[data-tf-ensemble-save]');
-  await click('[data-tf-correct-listen]');
-  await page.locator('[data-tf-line="4"][aria-current=true]').waitFor();
+  await page.locator("[data-tf-fix-note]").waitFor();
+  await page.getByRole("button", { name: "閉じる", exact: true }).last().click();
+  await click("[data-tf-cast-back]");
+  assert.equal(await page.locator("[data-tf-groups]").count(), 0);
+  await click("[data-tf-all]");
+  await click('[data-tf-play="1"]');
+  await page.locator('[data-tf-line="4"]').waitFor();
   assert.match(await page.locator('[data-tf-line="4"]').innerText(), /新しい声0.*新しい声1|新しい声1.*新しい声0/);
-  console.log("PASS empty to two assigned CVs and regenerated line");
+  console.log("PASS empty shelf to two assigned CVs and full book");
 }
 
 const browser = await chromium.launch({

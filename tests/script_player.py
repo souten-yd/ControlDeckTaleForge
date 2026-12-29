@@ -36,13 +36,17 @@ def seed(c, empty=False):
     path = "/api/works/" + wid
     c.ok(c.c.put(path + "/title", json={"title": "月白の航路"}))
     if empty:
+        c.sv.ai = FakeAI(lambda *_: "なし")
+        c.sv.start(wid)
+        c.sv.wait(wid)
+        c.assertEqual(c.sv.status(wid)["state"], "succeeded")
         c.person(wid, "澪", [0, 2])
         c.person(wid, "遥人", [3])
         q = c.sv._doc(wid)[1].quotes[1]
         c.sv.repo.save_labels(wid, [{"utt_id": q.utt_ids[0], "qid": q.qid, "idx": q.idx,
                                      "speaker": "_multi", "source": "analysis", "conf": 1.0}])
-    else:
-        seed_cast(c, wid, path)
+        return
+    seed_cast(c, wid, path)
     c.ok(c.c.post(path + "/generate", json={"scope": "all"}))
     c.ws.wait(wid)
 

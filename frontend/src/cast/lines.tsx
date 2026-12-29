@@ -138,6 +138,7 @@ function Ensemble({ line, work, busy, target, save }: {
   const rank = (id: string) => near.includes(id) ? near.indexOf(id) : near.length;
   const voices = [...(shelf?.voices ?? [])].sort((a, b) => rank(a.id) - rank(b.id));
   const selected = voices.filter(v => ids.includes(v.id));
+  const needsVoices = new Set(voices.map(v => v.voice_id)).size < 2;
   const voiceRow = (v: typeof voices[number]) => {
     const checked = ids.includes(v.id);
     const names = roles?.filter(r => r.cv?.id === v.id).map(r => r.name).join("・");
@@ -154,12 +155,9 @@ function Ensemble({ line, work, busy, target, save }: {
     {open && <>
       <p className="fk-hint">{t("cast.groupHint")}</p>
       {work.use_cast === false && <p className="fk-hint">{t("cast.groupSolo")}</p>}
-      {error ? <ErrorNotice error={error} /> : !shelf ? <Progress value={null} /> : new Set(voices.map(v => v.voice_id)).size < 2 && <>
-        <p>{t("cast.groupEmpty")}</p>
-        <Button icon="plus" data-tf-group-create onClick={() => void openStudio()}>{t("voice.design")}</Button>
-      </>}
-      <Button variant="primary" data-tf-ensemble-save disabled={busy || selected.length < 2 || ids.length !== selected.length}
-        onClick={() => save(ids)}>{t("cast.groupSave", { n: ids.length })}</Button>
+      {error ? <ErrorNotice error={error} /> : !shelf ? <Progress value={null} /> : !needsVoices &&
+        <Button variant="primary" data-tf-ensemble-save disabled={busy || selected.length < 2 || ids.length !== selected.length}
+          onClick={() => save(ids)}>{ids.length < 2 ? t("cast.groupChoose") : t("cast.groupSave", { n: ids.length })}</Button>}
       {voices.filter(v => near.includes(v.id)).map(voiceRow)}
       {shelf && uncast.length > 0 && <Stack gap={1}>
         <p className="fk-hint">{t("cast.groupUncast")}</p>
@@ -171,6 +169,10 @@ function Ensemble({ line, work, busy, target, save }: {
           </Button>;
         })}</Row>
       </Stack>}
+      {shelf && needsVoices && <>
+        <p>{t("cast.groupEmpty")}</p>
+        <Button icon="plus" disabled={busy} data-tf-group-create onClick={() => void openStudio()}>{t("voice.design")}</Button>
+      </>}
       {voices.filter(v => !near.includes(v.id)).map(voiceRow)}
     </>}
   </Stack>;
