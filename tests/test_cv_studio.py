@@ -199,6 +199,26 @@ class Making(Base):
         self.assertTrue(set(base).isdisjoint(candidates({}, 9999)))
         self.assertEqual(candidates({"narrator": "default"}), [1101, 2202, 3303, 4404, 5505, 6606])
 
+    def test_pipe_wav_duration_and_existing_drafts(self):
+        from backend.cv.service import _seconds
+        from backend import generate
+        data = bytearray(wav(6.76, rate=48000))
+        data[4:8] = data[40:44] = b"\xff" * 4
+        self.assertEqual(_seconds(data), 6.76)
+        with self.assertRaises(ValueError):
+            generate._check_wav(data[:44])
+        d = self.draft(method="description", description="自然な声。", candidates=1)
+        candidate = self.cv.candidate_audio(d["id"], 1)
+        candidate.write_bytes(data)
+        d["candidates"][0]["seconds"] = 44739.24
+        self.cv._patch_draft(d["id"], only_running=False, candidates=d["candidates"])
+        for row in (self.cv.get_draft(d["id"]), self.cv.drafts()[0]):
+            self.assertEqual(row["candidates"][0]["seconds"], 6.76)
+        self.assertEqual(candidate.read_bytes(), data)
+        params = {"rights_basis": "licensed", "rights_confirmed": "true"}
+        upload = self.ok(self.c.put("/api/cv/reference", params=params, content=bytes(data)), 201)
+        self.assertEqual(upload["seconds"], 6.76)
+
     def test_other_candidates_use_other_seeds_and_a_failed_design_is_named(self):
         a = self.draft(method="description", description="40歳の男性。")
         b = self.draft(method="description", description="40歳の男性。", variation=1)
