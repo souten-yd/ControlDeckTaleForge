@@ -438,6 +438,9 @@ class CvService:
                     raise CvError("profile_unavailable") from None
                 except ValueError:
                     raise CvError("profile_invalid") from None
+                finally:
+                    if not self.fake:
+                        ai.close()
                 if session.cancel_requested():
                     self._patch_draft(draft_id, state="canceled")
                 if self._patch_draft(draft_id, state="suggested", phase="", input={**inp, "profile": suggestion}, error=None):
