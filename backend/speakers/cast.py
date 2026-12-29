@@ -84,11 +84,17 @@ def resolve_loose(cast: list, n: str) -> str | None:
 
 
 # ---------------------------------------------------------------- K1: people of each chunk
-def parse_people(txt: str) -> list[dict]:
+def parse_people(txt: str, *, body: str = "") -> list[dict]:
     out = []
     for line in txt.splitlines():
         c = [x.strip() for x in line.split("\t")]
-        if c[0] == "P" and len(c) >= 3 and c[1]:
+        # Some models join P to a name, then mix notes and quote ids into the remaining columns.
+        # Trust only a name attested in this chunk, never infer aliases from damaged columns.
+        if len(c) >= 3 and re.fullmatch(r"P[一-龯々ぁ-ゖァ-ヺー・]{1,40}", c[0]):
+            name = c[0][1:]
+            if name in body and any(c[1:]):
+                out.append({"name": name, "aliases": [], "desc": "", "spoke": c[-1] != "0"})
+        elif c[0] == "P" and len(c) >= 3 and c[1]:
             out.append({"name": c[1], "aliases": [a for a in re.split(r"[／/、]", c[2]) if a and a != "-"],
                         "desc": c[3] if len(c) > 3 else "", "spoke": (c[4] == "1") if len(c) > 4 else True})
     return out
@@ -98,7 +104,7 @@ def k1(call, doc: D.Doc, chunks: list, par: int) -> list[dict]:
     def run(ch, splittable):
         txt = call("K1", P.K1, D.chunk_task(ch, None) + "\n\n上の本文の人物（P 行）と変装（D 行）を出力せよ。",
                    max_tokens=1500, label=f"chunk {ch['n']}", splittable=splittable)
-        return {"n": ch["n"], "P": parse_people(txt), "D": parse_disguise(txt), "ids": ch["ids"]}
+        return {"n": ch["n"], "P": parse_people(txt, body=ch["body"]), "D": parse_disguise(txt), "ids": ch["ids"]}
 
     def join(parts):
         return {"n": parts[0]["n"], "P": [p for x in parts for p in x["P"]],
@@ -170,6 +176,23 @@ def separate_roles(rows, candidates):
     return pairs
 
 
+def _merge_indices(numbers: str, size: int) -> list[int]:
+    """Reject a malformed group as a whole. Numbers in explanations are not character indices."""
+    numbers = numbers.strip()
+    if re.fullmatch(r"\[[^\[\]]+\]", numbers):
+        numbers = numbers[1:-1]
+    indices = []
+    for token in re.split("[,、，]", numbers):
+        token = token.strip()
+        if not re.fullmatch(r"(?:\d{1,8}|\[\d{1,8}\])", token):
+            return []
+        i = int(token.strip("[]"))
+        if i >= size:
+            return []
+        indices.append(i)
+    return list(dict.fromkeys(indices))
+
+
 def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separate=()) -> list[dict]:
     """Pool the people of all chunks, then ask the model to group names of one person (thinking), up to 3 rounds
     while it still finds groups. `seeds` are people known before (series ledger / a person's earlier edits): they
@@ -208,24 +231,23 @@ def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separ
             return x
         # Retain original members across rounds, including groups renamed by the model.
         roles = [{e["name"], *(m["name"] for m in e["members"])} for e in ents] if separate else []
-        rep, merged = {}, 0
+        rep, proposed_names = {}, collections.defaultdict(set)
         for ln in txt.splitlines():
             c = ln.split("\t")
             if len(c) < 2:
                 continue
-            idx = [int(x) for x in re.findall(r"\d+", c[1]) if int(x) < len(ents)]
-            if len(idx) < 2:
-                continue
             proposed = clean_name(c[0])
+            idx = _merge_indices(c[1], len(ents))
+            if not proposed or len(idx) < 2:
+                continue
             if separate:
                 roots = {find(j) for j in idx}
                 names = {proposed}.union(*(roles[j] for j in roots))
                 if any(a in names and t in names for a, t in separate):
                     continue
                 roles[find(idx[0])] = names
-            for j in idx[1:]:
-                if find(j) != find(idx[0]):
-                    merged += 1
+            for j in idx:
+                proposed_names[j].add(proposed)
                 parent[find(j)] = find(idx[0])
             rep[find(idx[0])] = proposed
         groups = collections.defaultdict(list)
@@ -233,6 +255,11 @@ def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separ
             groups[find(i)].append(i)
         new = []
         for g, mem in groups.items():
+            # A repeated index under competing names can connect an entire cast by transitivity.
+            # Keep this component intact and still accept unrelated consistent groups.
+            if any(len(proposed_names[i]) > 1 for i in mem):
+                new.extend(ents[i] for i in mem)
+                continue
             names = [ents[i]["name"] for i in mem]
             seeds_in = [ents[i]["seed"] for i in mem if ents[i]["seed"]]
             name = (seeds_in[0]["name"] if seeds_in else
@@ -245,9 +272,9 @@ def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separ
                         "chunks": sum((ents[i]["chunks"] for i in mem), []), "spoke": True,
                         "members": [m for i in mem for m in ents[i]["members"]],
                         "seed": seeds_in[0] if seeds_in else None})
-        ents = new
-        if merged == 0:
+        if len(new) == len(ents):
             break
+        ents = new
     out = []
     for e in ents:
         item = {"name": e["name"], "aliases": sorted(e["aliases"]), "note": " / ".join(e["desc"])[:60], "style": "",

@@ -21,6 +21,34 @@ CAST = [{"name": "壮一君", "aliases": ["ぼく", "壮一", "長男"], "note":
 
 
 class Names(unittest.TestCase):
+    def test_conflicting_merge_component_does_not_swallow_other_people(self):
+        people = C.parse_people("\n".join(f"P\t{name}\t-" for name in ["澪", "船長", "遥", "助手", "空", "空さん"]))
+        rows = [{"n": 1, "P": people}]
+        lines = ["澪\t0,1", "遥\t1,2", "助手\t2,3", "空\t[4],[5]"]
+        for order in [lines, lines[::-1]]:
+            result = C.merge(lambda *a, **kw: "\n".join(order), rows, rounds=1)
+            self.assertEqual({p["name"] for p in result}, {"澪", "船長", "遥", "助手", "空"})
+            self.assertEqual(C.resolve(result, "空さん"), "空")
+
+    def test_bad_indices_cannot_rename_or_merge_people(self):
+        rows = [{"n": 1, "P": C.parse_people("P\t遥\t-\nP\t澪\t-")}]
+        for idx in ("0,0", "0,1,99", "0歳、1人", "-1,0", "[0,1", "0,1]"):
+            result = C.merge(lambda *a, **kw: "誤り\t" + idx, rows, rounds=1)
+            self.assertEqual([p["name"] for p in result], ["遥", "澪"])
+
+    def test_missing_person_separator_recovers_only_names_attested_in_the_target(self):
+        chunk = dict(n=1, ids=["q0001"], ctx="前の章の海斗。", body="澪が船長を呼んだ。⟦q0001⟧「戻って」")
+        answer = ("P澪<TAB>船長／- 説明<TAB>q0001 1\nP船長<TAB>澪<TAB>0\n"
+                  "P海斗<TAB>-<TAB>1\nP見知らぬ人<TAB>-<TAB>1\nP澪<TAB>不足\n"
+                  "P<TAB>水夫<TAB>船員<TAB>説明<TAB>1")
+        call = caller(Scripted([answer]))
+        row, = C.k1(call, None, [chunk], 1)
+        self.assertEqual(row["P"], [
+            dict(name="澪", aliases=[], desc="", spoke=True),
+            dict(name="船長", aliases=[], desc="", spoke=False),
+            dict(name="水夫", aliases=["船員"], desc="説明", spoke=True),
+        ])
+
     def test_two_disguise_detections_must_agree_on_the_speaking_roles_and_reveal(self):
         people = C.parse_people("P\t駅の係員\t案内人\nP\t旅人\t-")
         d = C.parse_disguise("D\t案内人\t旅人\tq0001\tq0003")[0]
