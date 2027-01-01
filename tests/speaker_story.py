@@ -77,12 +77,17 @@ class Script:
             idx = {m.group(2): int(m.group(1)) for m in re.finditer(r"\[(\d+)\] ([^ |]+) \|", user)}
             ids = [idx[v] for v in VARIANTS if v in idx]
             return f"那月昴\t{','.join(map(str, ids))}" if self.merge and len(ids) >= 2 else "なし"
+        if system == P.K3_VERIFY:
+            pairs = re.findall(r"\[(\d+)\]\n  A: ([^（]+)[^\n]*\n[^\n]*\n  B: ([^（]+)", user)
+            return "\n".join(f"{k}\t{'同' if {a, b} <= set(VARIANTS) else '別'}" for k, a, b in pairs)
         if system == P.K3_DIS_MERGE:
             return f"{self.k3_record[0]}\t{self.k3_record[1]}\t-\tq0014"
         if system == P.QL2_NEW:
             return "\n".join(f"{q}\t{self.q(q)[1] if self.q(q)[1] != '昴' or True else ''}\t{self.q(q)[3]}" for q in self.ids(user))
         if system in (P.C5_WIDE, P.T_REJUDGE):
             return "UNKNOWN\t0.5"
+        if system == P.SETTLE:
+            return "\n".join(f"{q}\tUNKNOWN\t0.5" for q in re.findall(r"⟦(q\d{4,})⟧", user))
         if system == P.C5_NEW:
             return "なし"
         if system == P.D_SCAN:

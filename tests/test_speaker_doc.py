@@ -50,6 +50,15 @@ class Doc(unittest.TestCase):
         self.assertEqual([[q.qid for q in r] for r in runs], [["q0002", "q0003", "q0004"]])
         self.assertEqual(len(D.find_runs(doc, 2)), 1)
 
+    def test_a_bracket_inside_a_sentence_is_pointed_out_to_the_judge(self):
+        text = "　彼らは「恩知らず」として覚えた。\n「はい」と答えた。\n　彼は言った。「いや」\n「では」\n"
+        doc = D.build({"text": text, "ruby": [], "chapters": [{"start": 0, "end": len(text), "title": ""}]})
+        self.assertEqual([q.text for q in doc.quotes if D.inside_sentence(doc, q)], ["恩知らず"])
+        ch = D.chunks(doc)[0]
+        self.assertIn("q0001", D.inside_note(ch))
+        self.assertNotIn("q0002", D.inside_note(ch))
+        self.assertEqual(D.inside_note({**ch, "inside": []}), "")
+
     def test_evidence_is_checked_against_the_text(self):
         book, utts, doc = build()
         self.assertEqual(D.verify_quote(doc, "窓の外は雨。"), doc.text.index("窓の外は雨。"))

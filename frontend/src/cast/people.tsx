@@ -148,7 +148,7 @@ export function PersonDetail({ person }: { person: Character }) {
       <ExpertOnly>
         <Facts items={[
           [t("cast.expert.fingerprint"), person.fingerprint
-            ? t("cast.expert.fingerprintValue", { first: person.fingerprint.first_person.join("/") || "-", endings: person.fingerprint.endings.join("/") || "-", example: person.fingerprint.example })
+            ? t("cast.expert.fingerprintValue", { first: person.fingerprint.first_person.join("/") || "-", endings: person.fingerprint.endings.join("/") || "-", calls: (person.fingerprint.calls ?? []).map(([form, who]) => `${form}=${who}`).join("/") || "-", example: person.fingerprint.example })
             : t("cast.expert.fingerprintNone")],
           [t("cast.expert.origin"), t(`cast.origin.${person.origin}`)],
         ]} />

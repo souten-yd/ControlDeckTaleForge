@@ -16,18 +16,20 @@ import sqlalchemy as sa
 from .. import generate, jobs
 from ..delegation import DelegationError, DelegationUnavailable
 from ..speakers.ai import AIError, AIUnavailable, HostAI
+from ..speakers.roster import EXTRAS
 from . import profile, tables as t
 from .direction import COLORS
 from .service import DEFAULT_SAMPLE, CvError, _design_seeds
 
 log = logging.getLogger("taleforge.cv.auto")
 KIND = "autocast"
-MAX_PEOPLE = 24
-DEFAULT_PEOPLE = 8
+MAX_PEOPLE = 40          # of one press; "the rest" takes the next ones
+COVER = 0.9              # one press goes on until this share of the spoken lines has a voice
 MIN_LINES = 3            # fewer lines than this stay with the narrator: a passer-by does not need an own voice
 CANDIDATES = 2           # SonicForge keeps the better one by its own checks
 NARRATOR_NAME = "ナレーター"
 NARRATOR_CAPTION = "35歳の女性。落ち着いた自然な声。穏やかな速さで話す。抑揚を抑えた端正な話し方。"
+EXTRA_GENDER = dict(zip(EXTRAS, ("male", "female", None)))      # many people in one: no single character to read
 NEUTRAL = "落ち着いた自然な声。穏やかな速さで話す。親しみやすい話し方。"
 
 
@@ -70,7 +72,7 @@ def make_narrator(cv, session) -> str:
 
 class AutoCast:
     """`narrator(work_id)` -> the voice in use or ""; `set_narrator(voice_id)` keeps the one made here;
-    `llm()` -> the model alias the user chose; `busy(work_id)` -> narration or an export is using the cast now."""
+    `llm(authorization)` -> the model alias the user chose, or the best measured one; `busy(work_id)` -> narration or an export is using the cast now."""
 
     def __init__(self, cv, store, *, narrator, set_narrator, llm, busy):
         self.cv, self.store, self.owner = cv, store, cv.owner
@@ -85,7 +87,23 @@ class AutoCast:
         return bool(run and run["thread"].is_alive())
 
     def targets(self, work_id: str) -> list[dict]:
-        return [p for p in self.cv.cast_voices(work_id)["characters"] if not p["cv"] and p["lines"] >= MIN_LINES]
+        return self._targets(self.cv.cast_voices(work_id)["characters"])
+
+    @staticmethod
+    def _targets(everyone: list) -> list[dict]:
+        return sorted((p for p in everyone if not p["cv"] and p["lines"] >= MIN_LINES), key=lambda p: -p["lines"])
+
+    def _batch(self, everyone: list) -> list[dict]:
+        """Who one press makes a voice for: the biggest parts first, until COVER of the lines are spoken by a voice."""
+        people = self._targets(everyone)
+        need = COVER * sum(p["lines"] for p in everyone) - sum(p["lines"] for p in everyone if p["cv"])
+        out = []
+        for p in people:
+            if need <= 0:
+                break
+            out.append(p)
+            need -= p["lines"]
+        return (out or people)[:MAX_PEOPLE]
 
     def _job(self, work_id: str) -> dict | None:
         rows = jobs.for_work(self.store, self.owner, work_id, KIND)
@@ -109,7 +127,8 @@ class AutoCast:
 
     def status(self, work_id: str) -> dict:
         self.cv.speakers._work(work_id)
-        return {**self._brief(work_id), "targets": len(self.targets(work_id))}
+        everyone = self.cv.cast_voices(work_id)["characters"]
+        return {**self._brief(work_id), "targets": len(self._targets(everyone)), "next": len(self._batch(everyone))}
 
     def activity(self, work_id: str) -> dict | None:
         b = self._brief(work_id)
@@ -120,13 +139,13 @@ class AutoCast:
 
     # ------------------------------------------------------------ running
 
-    def start(self, work_id: str, max_people: int = DEFAULT_PEOPLE, host_auth: str | None = None) -> dict:
+    def start(self, work_id: str, max_people: int | None = None, host_auth: str | None = None) -> dict:
         cv = self.cv
         cv.speakers._work(work_id)
         with self._lock:
             if self.running(work_id) or self.busy(work_id) or cv.speakers.status(work_id)["state"] in ("queued", "running"):
                 raise CvError("busy", status=409)
-            people = self.targets(work_id)[:max(1, min(int(max_people), MAX_PEOPLE))]
+            people = self.targets(work_id)[:max_people] if max_people else self._batch(cv.cast_voices(work_id)["characters"])
             if not people:
                 raise CvError("nothing_to_cast", status=409)
             session = cv._session(host_auth, "おまかせ配役")
@@ -153,14 +172,14 @@ class AutoCast:
         """A caption per person. Without an answer from the LLM the rhythm of the lines decides: casting goes on."""
         cv, out, usable = self.cv, {}, True
         ai = cv.speakers.ai if cv.fake else HostAI(
-            cv.settings.host_url, session.host_job.authorization, transport=cv._host_transport, model=self.llm() or profile.MODEL)
+            cv.settings.host_url, session.host_job.authorization, transport=cv._host_transport, model=self.llm(session.host_job.authorization()) or profile.MODEL)
         try:
             for p in people:
                 if stopped():
                     break
                 run["now"] = p["name"]
-                found = None
-                if usable:
+                found = {"gender": EXTRA_GENDER[p["name"]]} if p["name"] in EXTRA_GENDER else None
+                if usable and found is None:
                     try:
                         name, samples = profile.material(cv.speakers, work_id, p["id"])
                         found = profile.propose(ai, name, samples) if samples else None

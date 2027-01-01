@@ -71,7 +71,7 @@ function quotesOf(book: Book, utterances: Utterance[]): Quote[] {
   const out: Quote[] = [];
   let prev: Utterance | null = null, run = 0;
   for (const u of utterances) {
-    if (u.kind !== "dialogue") { prev = null; run += 1; continue; }
+    if (u.kind !== "dialogue" && u.kind !== "thought") { prev = null; run += 1; continue; }
     const joined = prev !== null && prev.chapter === u.chapter && !book.text.slice(prev.end, u.start).trim();
     if (joined) { const q = out[out.length - 1]; q.utts.push(u); q.text += u.text; }
     else out.push({ qid: `q${String(out.length + 1).padStart(4, "0")}`, idx: out.length, utts: [u], chapter: u.chapter, text: u.text, run });
@@ -193,7 +193,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
     for (const q of v.quotes) runs.set(q.run, (runs.get(q.run) ?? 0) + 1);
     const long = [...runs.values()].filter((size) => size >= 3).length;
     const att = k + Math.floor(0.12 * n) + 1;
-    const calls: Record<string, number> = { cast: 2 * k + 4, attribution: att * 2, style: att * 2, disguise: 3 * k + 2 + Math.floor(n / 10) + 1, tracking: tracking ? 2 * long + Math.floor(0.3 * n) : 0 };
+    const calls: Record<string, number> = { cast: 2 * k + 4, attribution: att, style: att + Math.floor(0.05 * n), disguise: 3 * k + 2 + Math.floor(n / 10) + 1, tracking: tracking ? 2 * long + Math.floor(0.3 * n) : 0 };
     // 1 回でも走らせた後は「この機械の実測」がある（試し版では 1 回の呼び出しを 7 秒とみなす）。
     const measured = [...store.values()].some((work) => work.run?.state === "succeeded");
     let total = 0, unknown = false;
@@ -327,7 +327,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
       if (same && work.run!.state === "succeeded") return status(id);
       if (same && work.run!.state === "interrupted") work.run!.state = "running";   // 続きから（済んだ呼び出しは送り直さない）
       else work.run = { state: "running", stage: 0, ticks: 0, calls: STAGES.map(() => 0), timer: 0, stopping: false, rev, summary: null,
-        config: { tracking: body.tracking ?? true, attention_threshold: body.attention_threshold ?? 0.9, parallel: body.parallel ?? 1 } };
+        config: { tracking: body.tracking ?? false, attention_threshold: body.attention_threshold ?? 0.9, parallel: body.parallel ?? 1 } };
       work.run!.timer = setTimeout(() => tick(id), TICK_MS) as unknown as number;
       return status(id);
     },

@@ -17,12 +17,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import httpx
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from backend.config import Settings
+from backend.speakers import models as speaker_models
 from backend.speakers.ai import AIError, HostAI
 from backend.store import Store
 
@@ -71,6 +73,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        none = mock.patch.object(speaker_models, "MEASURED", ())     # no measured model: nothing is recommended, nobody reads twice
+        none.start()
+        self.addCleanup(none.stop)
         self.settings = Settings(data_dir=Path(self.tmp.name), host_url="http://host.test", narrator_voice_id="voice:n")
         self.host = FakeHost()
         self.app = create_app(self.settings, Store(self.settings.db_path))
@@ -133,6 +138,28 @@ class Choosing(Base):
         self.sv.wait(self.wid)
         self.assertEqual({b.get("model") for b in self.host.completes}, {"qwen4-35b-a3b"})
         self.assertTrue(any(b["thinking"] for b in self.host.completes))
+
+    def test_with_nothing_chosen_the_best_measured_model_is_used_and_a_choice_still_wins(self):
+        from backend.speakers import models
+        with mock.patch.object(models, "MEASURED", ((r"small", 0.97, 9), (r"qwen4", 0.96, 9))):
+            got = self.c.get("/api/llm-models", headers=HEAD).json()
+            self.assertEqual((got["selected"], got["recommended"], [m["accuracy"] for m in got["models"]]), ("", "small-4b", [0.96, 0.97]))
+            self.run_all()
+            self.assertEqual(self.host.completes[0]["model"], "small-4b")
+            self.assertEqual({b.get("model") for b in self.host.completes}, {"small-4b", "qwen4-35b-a3b"})   # the other reads once more
+            self.host.completes.clear()
+            self.choose("qwen4-35b-a3b")
+            self.c.post(f"/api/works/{self.wid}/speakers/analysis", json={"fresh": True}, headers=HEAD)
+            self.sv.wait(self.wid)
+            self.assertEqual(self.host.completes[0]["model"], "qwen4-35b-a3b")
+
+    def test_a_model_nobody_measured_is_not_recommended(self):
+        from backend.speakers import models
+        row = {"alias": "new-9b", "display_name": "New 9B", "loaded": True}
+        with mock.patch.object(models, "MEASURED", ((r"known", 0.9, 9),)):
+            self.assertEqual(models.recommend([row]), "")
+            self.assertIsNone(models.accuracy(row))
+            self.assertEqual(models.recommend([row, {**row, "alias": "known-1", "loaded": False}]), "known-1")
 
     def test_without_a_readable_list_the_run_uses_what_was_saved_or_the_default(self):
         self.host.models_status = 404                       # a Host older than the model list

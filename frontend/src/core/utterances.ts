@@ -7,6 +7,7 @@ export const MAX_CHARS = 120;
 const OPEN: Record<string, string> = { "「": "」", "『": "』" };
 const CLOSE = new Set(Object.values(OPEN));
 const SENTENCE_END = /[。！？!?…]+[」』）)]*/g;
+const THOUGHT = /^[（(][^（）()]+[）)]$/;   // 行の全体が丸括弧: 心の声
 const READABLE = /[\p{L}\p{N}_]/u;
 const TRIM = " \t　\r";
 
@@ -127,6 +128,37 @@ export function speakText(text: string, s: number, e: number, sorted: Ruby[], ta
   return out + applyDictionary(text, pos, e, table);
 }
 
+const plain = (reading: string): string => reading.replace(/\s/g, "").replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));
+
+/** 読みを人が決める語。backend/utterances.py の reading_conflicts と同じ: 1 字ずつのルビは語につなぎ、
+ *  ルビなしでも出てくる 2 字以上の語だけ（1 字の漢字は語や送り仮名で読みが変わるので、本全体で 1 つに決めない）。 */
+export function readingConflicts(text: string, ruby: Ruby[]): Map<string, { reading: string; count: number }[]> {
+  const words = new Map<string, Map<string, number>>(), covered = new Set<number>();
+  const add = (span: [number, number, string]) => {
+    const surface = text.slice(span[0], span[1]);
+    const seen = words.get(surface) ?? new Map<string, number>();
+    const reading = [...seen.keys()].find((r) => plain(r) === plain(span[2])) ?? span[2];
+    seen.set(reading, (seen.get(reading) ?? 0) + 1);
+    words.set(surface, seen);
+  };
+  let cur: [number, number, string] | null = null;
+  for (const r of [...ruby].sort((a, b) => a.start - b.start)) {
+    for (let i = r.start; i < r.end; i += 1) covered.add(i);
+    if (cur && cur[1] === r.start) { cur = [cur[0], r.end, cur[2] + r.reading]; continue; }
+    if (cur) add(cur);
+    cur = [r.start, r.end, r.reading];
+  }
+  if (cur) add(cur);
+  const out = new Map<string, { reading: string; count: number }[]>();
+  for (const [surface, seen] of words) {
+    if ([...surface].length < 2 || seen.size < 2) continue;
+    let at = text.indexOf(surface);
+    while (at >= 0 && (covered.has(at) || !wholeWord(text, at, at + surface.length))) at = text.indexOf(surface, at + 1);
+    if (at >= 0) out.set(surface, [...seen].sort((a, b) => b[1] - a[1]).map(([reading, count]) => ({ reading, count })));
+  }
+  return out;
+}
+
 const squash = (value: string): string => value.split(/\s+/).filter(Boolean).join(" ");
 
 export function splitBook(book: Book, maxChars = MAX_CHARS): Utterance[] {
@@ -145,7 +177,8 @@ export function splitBook(book: Book, maxChars = MAX_CHARS): Utterance[] {
       if (ls >= le) continue;
       const heading = firstLine && squash(text.slice(ls, le)) === squash(String(ch.title));
       firstLine = false;
-      const kinds: [Utterance["kind"], number, number][] = heading ? [["heading", ls, le]] : pieces(text, ls, le);
+      const kinds: [Utterance["kind"], number, number][] = heading ? [["heading", ls, le]]
+        : THOUGHT.test(text.slice(ls, le)) ? [["thought", ls, le]] : pieces(text, ls, le);
       while (rubyFrom < ruby.length && ruby[rubyFrom].end <= ls) rubyFrom += 1;
       for (const [kind, ps0, pe0] of kinds) {
         const [ps, pe] = trim(text, ps0, pe0);

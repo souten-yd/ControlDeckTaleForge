@@ -7,9 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import cast as C
 from . import doc as D
+from . import habits
 from . import prompts as P
+from . import roster as R
 
 SPECIAL = ("MULTI", "NONE", "UNKNOWN")
+SETTLE_SPAN, SETTLE_GROUP, SETTLE_REACH = 2500, 8, 1500      # characters, lines, characters
 LOW_CONF = 0.7           # judged again below this (not the "needs attention" threshold)
 
 
@@ -29,8 +32,14 @@ def parse_lines(txt: str) -> dict:
     return got
 
 
+FORMAT_WORDS = {"タブ", "tab", "人物名", "話者", "話し手", "name", "speaker", "new", "不明", "-", "なし"}
+
+
 def group_answer(name: str, cast: list | None) -> str:
-    """Models sometimes return joined names instead of MULTI. Never split a known full name."""
+    """Models sometimes return joined names instead of MULTI, or copy a word of the format ("タブ") where the name goes.
+    Never split a known full name."""
+    if name.removeprefix("NEW:").strip().lower() in FORMAT_WORDS and not (cast and C.resolve(cast, name)):
+        return "UNKNOWN"
     if not cast or name in SPECIAL or not re.search("[と、＆&]", name):
         return name
     if C.resolve(cast, name) or C.ambiguous(cast, name):
@@ -45,7 +54,8 @@ def group_answer(name: str, cast: list | None) -> str:
 def ql2(call, chunks: list, cast: list | None, par: int, *, system: str, stage: str) -> dict:
     def run(ch, splittable):
         n = len(ch["ids"])
-        txt = call(stage, system, D.chunk_task(ch, cast) + f"\n\n上の対象の台詞 {n} 件について、1 行ずつ答えよ。",
+        here = R.present(ch, cast) if cast else cast
+        txt = call(stage, system, D.chunk_task(ch, here) + D.inside_note(ch) + f"\n\n上の対象の台詞 {n} 件について、1 行ずつ答えよ。",
                    max_tokens=40 * n + 100, label=f"chunk {ch['n']}", splittable=splittable)
         got = parse_lines(txt)
         return {q: {"speaker": group_answer(got.get(q, ("UNKNOWN", 0.0))[0], cast), "conf": got.get(q, ("UNKNOWN", 0.0))[1],
@@ -63,7 +73,7 @@ def ql2(call, chunks: list, cast: list | None, par: int, *, system: str, stage: 
 def _wide_judge(call, doc, cast, qid, cur, stage):
     body, near = D.wide(doc, qid, cur)
     txt = call(stage, P.C5_WIDE,
-               f"## 人物一覧\n{C.listing(cast)}\n\n## 近くの台詞の現在の割り当て\n{near}\n\n## 本文\n{body}\n\n対象の台詞 ⟦TARGET⟧ の話者を出力せよ。",
+               f"## 人物一覧\n{C.listing(R.present({'ctx': near, 'body': body}, cast))}\n\n## 近くの台詞の現在の割り当て\n{near}\n\n## 本文\n{body}\n\n対象の台詞 ⟦TARGET⟧ の話者を出力せよ。",
                max_tokens=60, label=qid)
     first = txt.strip().splitlines()[0] if txt.strip() else ""
     name, conf = C.split_name_conf(first)
@@ -110,7 +120,7 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
         cnt = collections.Counter(r["speaker"] for r in res.values())
         targets = [q for q, r in res.items() if q not in fixed and (
             r["speaker"] == "UNKNOWN" or r["conf"] < LOW_CONF or r["speaker"].startswith("NEW:")
-            or (cnt[r["speaker"]] <= 2 and r["speaker"] not in ("MULTI", "NONE")))]
+            or (cnt[r["speaker"]] <= 2 and r["speaker"] not in ("MULTI", "NONE", *R.EXTRAS)))]
         cur = {q: r["speaker"] for q, r in res.items()}
         with ThreadPoolExecutor(par) as ex:
             outs = list(ex.map(lambda q: _wide_judge(call, doc, cast, q, cur, f"{stage}_wide{rd}"), targets))
@@ -161,6 +171,10 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
                     cast.append({"name": c[0], "aliases": [], "note": (c[2] if len(c) > 2 else "")[:40], "style": "",
                                  "speaks": True, "members": []})
                     cast_changed += 1
+                elif c[1] == "MOB" and C.resolve(cast, R.EXTRAS[0]):
+                    sex = (c[2] if len(c) > 2 else "")[:1]
+                    for q in cands[c[0]]:
+                        res[q].update(speaker=R.EXTRAS[{"男": 0, "女": 1}.get(sex, 2)], surface=c[0])
                 elif c[1] == "DROP":
                     for q in cands[c[0]]:
                         res[q].update(speaker="UNKNOWN", conf=0.0, reason=f"{stage}_drop")
@@ -177,3 +191,52 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
         if rd == 0 and cast_changed == 0 and changed == 0:
             break
     return res, cast, hist
+
+
+SURE = 0.9
+SPLIT_CONF = 0.85        # a line on which the readings differ and the closer look gave no answer is never "sure"
+
+
+def settle(call, doc: D.Doc, cast: list, others: list, rows: dict, fixed: dict, par: int, stage: str = "C8_settle") -> dict:
+    """`rows`: the reading we keep; `others`: other readings of the same lines (the first pass, by another model when there is one).
+    Where one of them disagrees, the kept one is not sure, or the line calls the very person it is given to, a closer look (thinking, with the
+    candidates named) decides. Changes `rows`; returns counts."""
+    cur, who = {q: r["speaker"] for q, r in rows.items()}, {c["name"]: c for c in cast}
+    heard = {q: [cur[q], *(o[q]["speaker"] for o in others if q in o)] for q in rows}
+    odd = {q for q, s in cur.items() if s in who and habits.at_odds(who[s], doc.by_qid[q].text)}
+    split = [q for q in rows if q not in fixed and (len(set(heard[q])) > 1 or q in odd or rows[q]["conf"] < SURE)]
+
+    groups = []
+    for q in sorted(split, key=lambda q: doc.by_qid[q].m_start):      # lines of one scene are decided together
+        if groups and len(groups[-1]) < SETTLE_GROUP and doc.by_qid[q].m_start - doc.by_qid[groups[-1][0]].m_start < SETTLE_REACH:
+            groups[-1].append(q)
+        else:
+            groups.append([q])
+
+    def look(ids):
+        body, near = D.around(doc, ids, cur, SETTLE_SPAN)
+        asked = "\n".join(f"{q}\t候補: " + "、".join(dict.fromkeys(x for x in heard[q] if x != "UNKNOWN")) for q in ids)
+        txt = call(stage, P.SETTLE,
+                   f"## 人物一覧\n{C.listing(R.present({'ctx': near, 'body': body}, cast))}\n\n## 近くの台詞の現在の割り当て\n{near}"
+                   f"\n\n## 本文\n{body}\n\n## 対象の台詞とこれまでに出た候補\n{asked}\n\n対象の台詞 {len(ids)} 件の話者を出力せよ。",
+                   max_tokens=3000 + 400 * len(ids), thinking=True, label=ids[0])
+        got, out = parse_lines(txt), []
+        for q in ids:
+            name, conf = got.get(q, ("", 0.0))
+            name = group_answer(name, cast)
+            out.append((q, name if name in ("MULTI", "NONE") else C.resolve(cast, name.removeprefix("NEW:")), conf))
+        return out
+    with ThreadPoolExecutor(par) as ex:
+        outs = [x for part in ex.map(look, groups) for x in part]
+    changed = 0
+    for q, name, conf in outs:
+        r = rows[q]
+        if name is None:
+            r["conf"] = min(r["conf"], SPLIT_CONF)
+            continue
+        if name == r["speaker"]:
+            r["conf"] = conf                       # two looks at the line say the same: the closer one knows how sure it is
+            continue
+        changed += 1
+        r.update(speaker=name, conf=conf, reason=stage, surface=name)
+    return {"split": len(split), "calls": len(groups), "at_odds": len(odd), "changed": changed}

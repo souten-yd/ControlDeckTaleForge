@@ -23,6 +23,7 @@ from .config import Settings
 from .delegation import DelegationError, FakeSonicForge, HostDelegation
 from .host import HostError, HostRuntime
 from .speakers.ai import MODEL_ALIAS, AIUnavailable, host_models
+from .speakers import models as speaker_models
 from .novel_import import MAX_BYTES, ImportError_, import_bytes
 from .store import Store, imports as imports_table
 
@@ -82,14 +83,12 @@ def attention_items(book: dict) -> list[dict]:
     if book.get("chapters_need_review"):
         items.append({"id": "chapters", "kind": "chapters_guessed", "pos": -1, "chapter": None,
                       "count": len(chapters)})
-    surfaces: dict[str, list] = {}
-    for e in book.get("reading_entries") or []:
-        if e.get("conflict"):
-            surfaces.setdefault(e["surface"], []).append({"reading": e["reading"], "count": e["count"]})
+    surfaces = utterances.reading_conflicts(text, book.get("ruby") or [])
     first_at = {}
-    for r in book.get("ruby") or []:
-        if r["surface"] in surfaces:
-            first_at.setdefault(r["surface"], (r["start"], r["end"]))
+    for r in sorted(book.get("ruby") or [], key=lambda r: r["start"]):
+        for surface in surfaces:
+            if text.startswith(surface, r["start"]):
+                first_at.setdefault(surface, (r["start"], r["start"] + len(surface)))
     for surface, readings in surfaces.items():
         s, e = first_at.get(surface, (0, 0))
         items.append({"id": f"reading:{surface}", "kind": "reading_conflict", "pos": s,
@@ -159,7 +158,7 @@ class Workspace:
         saved = self.store.get_prefs(self.owner, "ui")
         return {"expert": bool(saved.get("expert", False)), "locale": str(saved.get("locale", "")),
                 "narrator_voice_id": str(saved.get("narrator_voice_id", "")),
-                "llm_model": str(saved.get("llm_model", ""))}   # "" = ControlDeck's default choice
+                "llm_model": str(saved.get("llm_model", ""))}   # "" = the best measured one, else ControlDeck's default
 
     def set_ui_prefs(self, value: dict) -> dict:
         cur = self.ui_prefs()
@@ -683,7 +682,7 @@ class Workspace:
             if scope == "chapter":
                 if rebuild_line is not None:
                     ci = next((i for i, rows in enumerate(self._plan(work_id)["per"])
-                               if any(u["id"] == rebuild_line and u["kind"] == "dialogue" for u in rows)), None)
+                               if any(u["id"] == rebuild_line and u["kind"] in ("dialogue", "thought") for u in rows)), None)
                     if ci is None:
                         raise WorkspaceError("not_found", status=404)
                     wp["chapter"] = ci
@@ -736,7 +735,7 @@ class Workspace:
         (used once, kept nowhere). A saved model that ControlDeck no longer lists is given up for the default, and the
         answer says so once (`removed`). When the list cannot be read the saved choice is kept as it is."""
         saved = self.ui_prefs()["llm_model"]
-        out = {"source": "unavailable", "models": [], "selected": saved, "removed": None, "reason": None}
+        out = {"source": "unavailable", "models": [], "selected": saved, "recommended": "", "removed": None, "reason": None}
         if self.fake or not authorization or not self.settings.host_url:
             return {**out, "reason": "not_configured"}
         try:
@@ -746,7 +745,8 @@ class Workspace:
         if saved and all(m["alias"] != saved for m in models):
             self.set_ui_prefs({"llm_model": ""})
             out.update(selected="", removed=saved)
-        return {**out, "source": "host", "models": models}
+        return {**out, "source": "host", "recommended": speaker_models.recommend(models),
+                "models": [{**m, "accuracy": speaker_models.accuracy(m)} for m in models]}
 
     def stop(self, work_id: str) -> dict:
         run = self._runs.get(work_id)

@@ -44,7 +44,7 @@ class Base(unittest.TestCase):
         return f"/api/works/{wid or self.wid}/speakers"
 
     def analyse(self, wid=None, **cfg):
-        r = self.c.post(self.base(wid) + "/analysis", json=cfg)
+        r = self.c.post(self.base(wid) + "/analysis", json={"tracking": True, **cfg})
         self.assertEqual(r.status_code, 200, r.text)
         self.sv.wait(wid or self.wid)
         return self.c.get(self.base(wid) + "/analysis").json()
@@ -172,6 +172,31 @@ class Analysis(Base):
         old = [l for l in self.lines().values() if l["persona"]]
         self.assertEqual({(l["speaker"]["name"], l["persona"]["name"], l["source"]) for l in old}, {("クロ", "老人", "K3dis")})
 
+    def test_a_second_model_that_never_starts_does_not_stop_the_run(self):
+        from unittest import mock
+        from backend.speakers import llm
+        from backend.speakers.ai import AIUnavailable
+
+        class Dead:
+            model = "dead"
+
+            def complete(self, *a, **k):
+                raise AIUnavailable("does not start", code="http_503")
+        self.ai.second = Dead()
+        with mock.patch.object(llm, "SECOND_WAIT_LIMIT", 0):
+            st = self.analyse(tracking=False)
+        self.assertEqual((st["state"], st["summary"]["second_error"], st["summary"]["readers"]), ("succeeded", "http_503", 1))
+
+    def test_a_second_model_makes_the_first_pass_and_the_chosen_one_reads_after_it(self):
+        other = type(self.ai)(self.ai.answer)
+        other.model, self.ai.second = "other", other
+        st = self.analyse(tracking=False)
+        self.assertEqual((st["state"], st["summary"]["readers"]), ("succeeded", 2))
+        per = st["per_stage"]
+        self.assertTrue({"C5_r0", "C8_C5_r0"} <= set(per))
+        self.assertEqual(len(other.calls), sum(v["calls"] for s, v in per.items() if s.startswith("C5_")))
+        self.assertFalse(any(c["thinking"] for c in other.calls))
+
     def test_tracking_off_skips_its_calls(self):
         st = self.analyse(tracking=False)
         self.assertNotIn("T_track", st["per_stage"])
@@ -183,7 +208,7 @@ class Analysis(Base):
         self.assertEqual(by["disguise"]["basis"], "evaluation_2026-12-18")
         self.assertIsNone(by["cast"]["seconds"])           # nothing measured yet: no invented number
         self.assertIsNone(e["seconds"])
-        self.assertEqual(self.c.get(self.base() + "/analysis/estimate", params={"tracking": False}).json()["stages"][-1]["calls"], 0)
+        self.assertEqual(self.c.get(self.base() + "/analysis/estimate").json()["stages"][-1]["calls"], 0)
         self.analyse()
         e2 = self.c.get(self.base() + "/analysis/estimate").json()
         self.assertEqual({s["basis"] for s in e2["stages"] if s["calls"]} <= {"measured", "evaluation_2026-12-18"}, True)

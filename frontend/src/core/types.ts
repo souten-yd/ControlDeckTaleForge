@@ -18,7 +18,7 @@ export interface Book {
 }
 export interface Utterance {
   id: string; chapter: number; seq: number; start: number; end: number;
-  kind: "heading" | "narration" | "dialogue"; text: string; speak: string;
+  kind: "heading" | "narration" | "dialogue" | "thought"; text: string; speak: string;
 }
 export class ImportFailure extends Error {
   code: string;

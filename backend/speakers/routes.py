@@ -7,7 +7,7 @@ from . import voice
 
 
 class AnalysisIn(BaseModel):
-    tracking: bool | None = None                    # exchange tracking (default on)
+    tracking: bool | None = None                    # exchange tracking (default off)
     attention_threshold: float | None = Field(default=None, ge=0, le=1)
     parallel: int | None = Field(default=None, ge=1, le=8)
     fresh: bool = False                             # false: continue an unfinished run of the same text
@@ -56,7 +56,7 @@ def add(app: FastAPI, sv, host_ai=None):
         return sv.status(work_id)
 
     @app.get(base + "/analysis/estimate")
-    def estimate(work_id: str, tracking: bool = True):
+    def estimate(work_id: str, tracking: bool = False):
         return sv.estimate(work_id, {"tracking": tracking})
 
     @app.post(base + "/analysis")

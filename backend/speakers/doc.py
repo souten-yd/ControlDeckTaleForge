@@ -27,6 +27,7 @@ class Quote:
     end: int           # end of the content (closing bracket excluded)
     close: int         # just after the closing bracket (== end when the quote is unclosed)
     text: str
+    thought: bool = False   # a line in round brackets: thought, not said (never part of an exchange)
     m_start: int = 0   # marker position in the marked text
     m_end: int = 0     # position of `close` in the marked text
 
@@ -53,11 +54,12 @@ def build(book: dict, utterances: list | None = None) -> Doc:
     groups: list[list[dict]] = []
     prev = None
     for u in utterances:
-        if u["kind"] != "dialogue":
+        if u["kind"] not in ("dialogue", "thought"):
             prev = None
             continue
-        cont = prev is not None and prev["chapter"] == u["chapter"] and \
-            not text[prev["end"]:u["start"]].strip(utt.TRIM + "\n")
+        gap = text[prev["end"]:u["start"]] if prev else ""
+        cont = prev is not None and prev["chapter"] == u["chapter"] and prev["kind"] == u["kind"] and \
+            not gap.strip(utt.TRIM + "\n") and not (u["kind"] == "thought" and "\n" in gap)
         if cont:
             groups[-1].append(u)
         else:
@@ -66,6 +68,9 @@ def build(book: dict, utterances: list | None = None) -> Doc:
     quotes = []
     for n, g in enumerate(groups, 1):
         a, b = g[0]["start"], g[-1]["end"]
+        if g[0]["kind"] == "thought":
+            quotes.append(Quote(qid_of(n), n, [u["id"] for u in g], g[0]["chapter"], a, a, b, b, text[a:b], True))
+            continue
         o = a - 1
         while o > 0 and text[o] in utt.TRIM:
             o -= 1
@@ -129,13 +134,37 @@ def chunks(doc: Doc) -> list[dict]:
         ids = MARK.findall(body)
         if ids:
             n += 1
-            out.append({"n": n, "ids": ids, "body": body, "ctx": ctx})
+            out.append({"n": n, "ids": ids, "body": body, "ctx": ctx,
+                        "inside": [q for q in ids if inside_sentence(doc, doc.by_qid[q])]})
         pos = end
     return out
 
 
+NOTE_MAX = 140
+
+
+def cast_note(c: dict) -> str:
+    return (c.get("note") or "")[:NOTE_MAX] + (c.get("style") or "")
+
+
 def cast_listing(cast: list) -> str:
-    return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])) or 'なし'}）{c.get('note', '')}" for c in cast)
+    """The one way the people are shown to the model, with how they speak. (Until 2027-01 the per-chunk judge had a copy
+    without the style, so the pass made to use the style asked the very same question again.)"""
+    return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])) or 'なし'}）{cast_note(c)}" for c in cast)
+
+
+def inside_sentence(doc: Doc, q: Quote) -> bool:
+    """Narration touches the bracket on both sides (… は「…」として …): measured on hand-labelled lines, 5 of 7 such
+    brackets were a term, a title or an emphasis that nobody says."""
+    return not q.thought and doc.text[q.open - 1:q.open].strip(" \n\u3000。！？!?」』）)—―─…") != "" and \
+        doc.text[q.close:q.close + 1].strip(" \n\u3000") != ""
+
+
+def inside_note(ch: dict) -> str:
+    """Tells the judge which brackets of this chunk stand inside a sentence ("" when none)."""
+    here = [q for q in ch["ids"] if q in ch.get("inside", ())]
+    return ("\n\n文の途中に置かれた括弧: " + ", ".join(here) + "。題名・語句の引用・強調・様子のたとえなら、誰の台詞でもないので NONE。"
+            "実際に声に出した言葉なら、その話者。") if here else ""
 
 
 def chunk_task(ch: dict, cast: list | None, label: str = "塊") -> str:
@@ -156,10 +185,24 @@ def wide(doc: Doc, qid: str, cur: dict, span: int = WIDE) -> tuple[str, str]:
     return body, "\n".join(f"{i}\t{cur.get(i, '-')}" for i in near[:40])
 
 
+def around(doc: Doc, ids: list, cur: dict, span: int) -> tuple[str, str]:
+    """Like `wide` for several quotes of one scene: their own markers stay, and the hints leave them out."""
+    t, keep = doc.marked, set(ids)
+    lo, hi = max(0, doc.by_qid[ids[0]].m_start - span), min(len(t), doc.by_qid[ids[-1]].m_start + span)
+    body = MARK.sub(lambda m: m.group(0) if m.group(1) in keep else "", t[lo:hi])
+    near = [i for i in MARK.findall(t[lo:hi]) if i not in keep]
+    return body, "\n".join(f"{i}\t{cur.get(i, '-')}" for i in near[:60])
+
+
 def find_runs(doc: Doc, minlen: int = 3) -> list[list[Quote]]:
     """Quotes with no narration between them (only blank space and at most two line breaks)."""
     runs, cur = [], []
-    for q in doc.quotes:
+    for q in [*doc.quotes, None]:
+        if q is None or q.thought:
+            if len(cur) >= minlen:
+                runs.append(cur)
+            cur = []
+            continue
         if cur:
             gap = doc.text[cur[-1].close:q.open]
             if not gap.strip(utt.TRIM + "\n") and gap.count("\n") <= MAX_RUN_GAP_LINES:
@@ -168,8 +211,6 @@ def find_runs(doc: Doc, minlen: int = 3) -> list[list[Quote]]:
             if len(cur) >= minlen:
                 runs.append(cur)
         cur = [q]
-    if len(cur) >= minlen:
-        runs.append(cur)
     return runs
 
 
@@ -222,7 +263,8 @@ def halve(ch: dict) -> list[dict]:
     for b, c in parts:
         ids = MARK.findall(b)
         if ids:
-            out.append({"n": ch["n"], "ids": ids, "body": b, "ctx": c})
+            out.append({"n": ch["n"], "ids": ids, "body": b, "ctx": c,
+                        "inside": ch.get("inside", [])})
     return out
 
 

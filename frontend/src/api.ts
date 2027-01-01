@@ -76,15 +76,17 @@ export interface Autocast {
   skipped: { character_id: string; name: string; reason: "shared_name" | "voice_failed" | "stopped" | string }[];
   /** まだ声が無く、対象になる主な人物の数。 */
   targets: number;
+  /** 次の 1 回で声を作る人数（台詞の 9 割に声が付くまで。残りは、もう一度押すと続く）。 */
+  next: number;
   error: { code: string } | null;
 }
 export interface VoiceList { source: "fake" | "default" | "browser"; voices: { id: string; name: string; cv_id?: string }[]; default: string }
 export interface GenerateBody { scope: Scope; rebuild_line?: string; edit?: { chapter: number; revision: string; line: string; voice_id?: string; reset?: boolean }; voice_id?: string; batch_size?: number; pause_ms?: number }
 export interface UiPrefs { expert: boolean; locale: string; narrator_voice_id: string; /** 話者の判定に使う LLM の alias。空なら ControlDeck の既定。 */ llm_model: string }
 /** ControlDeck に登録された手元の LLM。 */
-export interface LlmModel { alias: string; display_name: string; runtime: string; loaded: boolean; thinking: boolean; vision: boolean; context_tokens: number | null }
+export interface LlmModel { alias: string; display_name: string; runtime: string; loaded: boolean; thinking: boolean; vision: boolean; context_tokens: number | null; /** 話者の判定を測った正解率（0〜1）。測っていなければ null。 */ accuracy?: number | null }
 /** 選べる LLM と、いま使う物。`removed` は、選んでいたのに ControlDeck から無くなっていたモデル（既定に戻した）。 */
-export interface LlmChoice { source: "host" | "unavailable" | "demo"; models: LlmModel[]; selected: string; removed: string | null; reason: string | null }
+export interface LlmChoice { source: "host" | "unavailable" | "demo"; models: LlmModel[]; selected: string; /** 測った中で一番正確なモデル。選んでいないときはこれを使う。無ければ空。 */ recommended?: string; removed: string | null; reason: string | null }
 
 /** 章をその場で読み上げる口（試しの声）。本番は章ごとの音声ファイルを <audio> で鳴らす。 */
 export interface Speaker {

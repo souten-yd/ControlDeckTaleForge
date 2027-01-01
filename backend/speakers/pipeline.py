@@ -4,14 +4,16 @@ through `call` (cached per run), so running it again after a stop continues wher
 
   1 cast        K1 per chunk, K3 disguise look per chunk, name merging over the whole book (up to 3 rounds)
   2 attribution C5: per-chunk attribution + wide re-judging of the unsure ones (up to 2 rounds)
-  3 style       fingerprints from the sure lines (C8), then attribution again with them
+  3 style       how each person speaks, from the sure lines (C8), then attribution again with it; the lines on which the
+                two passes differ get a closer look
   4 disguise    K3 records, then the dedicated D stage
-  5 tracking    exchange tracking with a 5-way vote (switch `tracking`)
+  5 tracking    exchange tracking with a 5-way vote (switch `tracking`, off by default)
   6 finish      confidences, evidence, "needs attention" (lowest confidence first)
 """
 from dataclasses import dataclass, asdict
 
-from . import attrib, cast as C, disguise, doc as D, tracking
+from .ai import AIError
+from . import attrib, cast as C, disguise, doc as D, roster, tracking
 
 STAGES = ("cast", "attribution", "style", "disguise", "tracking", "finish")
 SPECIAL_IDS = {"UNKNOWN": "_unknown", "MULTI": "_multi", "NONE": "_none"}
@@ -20,13 +22,16 @@ T_CONF_CAP = 0.85        # a line the vote changed is never "sure"
 
 @dataclass
 class Config:
-    tracking: bool = True               # exchange tracking: on by default; the estimate is shown before starting
+    # Exchange tracking: off by default. On 432 hand-labelled lines of a long novel it changed 12 and was right on 6, for about
+    # five times the time (2027-01, docs/06 section 3). It stays for books that are mostly bare dialogue.
+    tracking: bool = False
     attention_threshold: float = 0.9    # below this confidence a line needs attention (unknown always does)
     # 1 unless the user chose: a model on the other machine, and Strata on this one, do not add up with more calls at once
     # (measured 2026-12 in ControlDeck: parallel slots do not raise the total for Strata). The Host's model list tells no slots.
     parallel: int = 1
-    rounds: int = 2                     # attribution passes with wide re-judging (evaluated: 2)
+    rounds: int = 1                     # per pass; the pass with how people speak is the second look at every line
     merge_rounds: int = 3
+    second: bool = True                 # a quick other model makes the first pass, when one is registered and measured
 
     @classmethod
     def from_dict(cls, d: dict | None):
@@ -54,20 +59,35 @@ def analyze(call, doc: D.Doc, cfg: Config, seeds: list, fixed: dict, progress=la
     k1 = C.k1(call, doc, chunks, par)
     dcands = C.disguise_candidates(call, chunks, par)
     separate = C.separate_roles(k1, dcands)
-    cast = C.merge(call, k1, seeds, cfg.merge_rounds, separate=separate)
+    k1 = roster.tidy(k1)
+    guard = roster.Guard(k1, doc.text)
+    cast = C.merge(call, k1, seeds, cfg.merge_rounds, separate=separate, guard=guard)
     cast = [c for c in cast if c.get("speaks", True)]
+    roster.clean_aliases(cast, guard, keep={s["name"]: s.get("aliases", []) for s in seeds})
+    cast += [e for e in roster.extras() if all(c["name"] != e["name"] for c in cast)]
     for c in cast:
         c["style"] = C.style_text(c.get("fingerprint")) if c.get("fingerprint") else ""
     k3_records = C.consolidate_disguise(call, dcands)
     stats["cast_k3"] = len(cast)
 
     progress("attribution")
-    rows, cast, h1 = attrib.c5(call, doc, chunks, cast, fixed, par, rounds=cfg.rounds, stage="C5")
+    # Two models err in different places: where they agree 99.5% of the lines were right, and 12 of the better one's 18
+    # mistakes were among the 4% on which they differ. So a quick model reads first, and the chosen one reads after it.
+    quick = call.second_reader() if cfg.second and hasattr(call, "second_reader") else None
+    try:
+        first, cast, h1 = attrib.c5(quick or call, doc, chunks, cast, fixed, par, rounds=cfg.rounds, stage="C5")
+    except AIError as e:
+        if not quick:
+            raise
+        quick, stats["second_error"] = None, e.code      # a help, not a condition: the chosen model reads both times
+        first, cast, h1 = attrib.c5(call, doc, chunks, cast, fixed, par, rounds=cfg.rounds, stage="C5")
+    stats["readers"] = 2 if quick else 1
 
     progress("style")
-    sure = {q: r for q, r in rows.items() if r["speaker"] not in attrib.SPECIAL}
+    sure = {q: r for q, r in first.items() if r["speaker"] not in attrib.SPECIAL}
     stats["fingerprints"] = C.add_fingerprints(cast, sure, quote_text, human_lines=human_lines)
     rows, cast, h2 = attrib.c5(call, doc, chunks, cast, fixed, par, rounds=cfg.rounds, stage="C8_C5")
+    stats["settled"] = attrib.settle(call, doc, cast, [first], rows, fixed, par)
     stats["attribution"] = {"pass1": h1, "pass2": h2}
 
     progress("disguise")
