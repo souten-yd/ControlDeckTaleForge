@@ -265,6 +265,7 @@ button.tf-rowbtn:hover { background: var(--fk-hover); }
 /* ── 本棚 ─────────────────────────────────────────────────────────────── */
 .tf-shelfpage { gap: calc(var(--fk-unit) * 5); }
 .tf-eyebrow { display: block; font-size: 11px; font-weight: 700; letter-spacing: .2em; color: var(--tf-foil); }
+.tf-eyebrow-plain { letter-spacing: .06em; color: var(--fk-muted); }
 .tf-hero {
   display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 18px; min-width: 0;
   padding: 18px; border-radius: 22px; color: var(--tf-ink); color-scheme: dark;
@@ -413,7 +414,7 @@ button.tf-chap-main:hover { background: var(--fk-hover); }
 .tf-script button {
   font: inherit; background: transparent; text-align: left; color: var(--tf-ink-dim); width: 100%; padding: 13px clamp(12px, 3vw, 28px);
   border: 0; border-left: 2px solid transparent; border-radius: 0 14px 14px 0; cursor: pointer; display: grid; gap: 5px; box-sizing: border-box;
-  word-break: normal; overflow-wrap: anywhere; opacity: .66; transition: opacity var(--fk-motion), background var(--fk-motion), color var(--fk-motion);
+  word-break: normal; overflow-wrap: anywhere; opacity: .74; transition: opacity var(--fk-motion), background var(--fk-motion), color var(--fk-motion);
 }
 .tf-script button:hover { opacity: .92; background: #ffffff0a; }
 .tf-script button:focus-visible { outline: 2px solid var(--tf-foil); outline-offset: -2px; opacity: 1; }
@@ -501,7 +502,8 @@ button.tf-chap-main:hover { background: var(--fk-hover); }
   .tf-side .tf-cover-title { font-size: 13px; }
   .tf-side-now { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding-left: 14px; border-left: 2px solid var(--tf-foil); }
   .tf-side-now small { font-size: 11px; letter-spacing: .14em; color: var(--tf-ink-dim); }
-  .tf-side-now b { font-family: var(--tf-serif); font-size: 26px; font-weight: 600; letter-spacing: .08em; line-height: 1.35; color: var(--tf-foil-strong); }
+  .tf-side-now b { font-family: var(--tf-serif); font-size: 26px; font-weight: 600; letter-spacing: .08em; line-height: 1.35; color: hsl(var(--tf-who, 40) 62% 78%); }
+  .tf-side-now { border-left-color: hsl(var(--tf-who, 40) 62% 74%); }
   .tf-side-now span { font-size: 13px; color: var(--tf-ink-dim); }
   .tf-linetools { grid-column: 1; grid-row: 3; align-self: start; margin: 0; }
   .tf-linetools .fk-row { justify-content: flex-start; }

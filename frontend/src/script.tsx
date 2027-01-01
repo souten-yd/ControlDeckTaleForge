@@ -10,6 +10,7 @@ import { HostMenuButton } from "./tale/shell";
 
 /** 話者ごとの色相（夜の地の上で読める淡い色にして使う）。名前で決まる。 */
 const HUES = [40, 200, 335, 150, 265, 18, 178, 300, 95, 225];
+const hue = (l: { speaker: string | null }) => (l.speaker ? { "--tf-who": String(HUES[titleHash(l.speaker) % HUES.length]) } as CSSProperties : undefined);
 const stamp = (s: number) => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
 
 export function ScriptPlayer({ work, index, mini = false }: { work: WorkDetail; index: number; mini?: boolean }) {
@@ -144,7 +145,7 @@ export function ScriptPlayer({ work, index, mini = false }: { work: WorkDetail; 
         {error ? <ErrorNotice error={error} /> : !script ? <p className="tf-stage-wait">{t("fk.loading")}</p> : <>
           <aside className="tf-side" aria-hidden="true">
             <Cover title={work.title} size="l" />
-            {line && <div className="tf-side-now" data-kind={line.kind}>
+            {line && <div className="tf-side-now" data-kind={line.kind} style={hue(line)}>
               <small>{t("player.line", { i: active + 1, n: script.lines.length })}</small>
               <b>{who(line)}</b>
               <span>CV　{line.voice || t("voice.default")}</span>
@@ -154,7 +155,7 @@ export function ScriptPlayer({ work, index, mini = false }: { work: WorkDetail; 
             <div className="tf-script" onWheel={() => setFollow(false)} onTouchMove={() => setFollow(false)} ref={page} style={{ fontSize: size }}>
               {script.lines.map((l, i) => (
                 <button key={l.id} type="button" aria-current={i === active} data-tf-line={i} data-kind={l.kind}
-                  style={l.speaker ? { "--tf-who": String(HUES[titleHash(l.speaker) % HUES.length]) } as CSSProperties : undefined} onClick={() => {
+                  style={hue(l)} onClick={() => {
                   setFollow(true);
                   setEditing(false);
                   setActive(i);

@@ -49,6 +49,7 @@ export function AutoCast({ workId, primary }: { workId: string; primary?: boolea
         </>
       )}
       {error ? <ErrorNotice error={error} /> : null}
+      {status.made.length > 0 && <small className="tf-eyebrow tf-eyebrow-plain">{t("autocast.made", { n: status.made.length })}</small>}
       {status.made.length > 0 && (
         <div className="tf-rows" aria-label={t("autocast.made", { n: status.made.length })}>
           {status.made.map((item) => {
@@ -68,6 +69,7 @@ export function AutoCast({ workId, primary }: { workId: string; primary?: boolea
       )}
       {!running && status.skipped.length > 0 && (
         <ul className="tf-skipped" aria-label={t("autocast.skipped")}>
+          <li><small className="tf-eyebrow tf-eyebrow-plain">{t("autocast.skipped")}</small></li>
           {status.skipped.map((item) => (
             <li key={item.character_id}><span>{item.name}</span><Badge tone={item.reason === "voice_failed" ? "danger" : undefined}>{t(`autocast.reason.${["shared_name", "voice_failed", "stopped"].includes(item.reason) ? item.reason : "other"}`)}</Badge></li>
           ))}
