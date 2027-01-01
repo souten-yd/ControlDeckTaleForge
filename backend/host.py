@@ -56,14 +56,15 @@ class HostRuntime:
     def _headers(self, authorization: str) -> dict:
         return {"Authorization": authorization, "X-Control-Deck-Addon-ID": CALLER}
 
-    def open_job(self, incoming_authorization: str, title: str) -> "HostJob":
+    def open_job(self, incoming_authorization: str, title: str, *, detached: bool = False) -> "HostJob":
         """Create the Host Job for one narration run with the (short-lived) token the Host put on the
-        user's request. The answer carries the job-scoped credential used from here on."""
+        user's request. The answer carries the job-scoped credential used from here on. `detached`: the token is
+        that of a running Host Job, and a separate Job of the same user is wanted (LineKey)."""
         if not self.base_url or not incoming_authorization:
             raise DelegationUnavailable("Host runtime is not configured", code="not_configured")
         try:
             r = self._client.post(f"{self.base_url}{API}/{CALLER}/jobs",
-                                  json={"title": title[:300], "local_only": True},
+                                  json={"title": title[:300], "local_only": True, **({"detached": True} if detached else {})},
                                   headers=self._headers(incoming_authorization))
         except httpx.HTTPError as e:
             raise DelegationUnavailable(f"Host unreachable: {type(e).__name__}", code="host_unreachable") from e
@@ -95,6 +96,35 @@ class HostRuntime:
         if r.status_code >= 500:
             return None
         return r.status_code not in (404, 405)
+
+
+class LineKey:
+    """One Host Job for all the books that wait for their turn. The Host lets a user have 8 running Jobs per Add-on, so a
+    waiting book holds none: its own Job is opened from this one when its turn comes, long after the token of the user's
+    request has expired. Opened by the first book that waits, closed when no book waits."""
+
+    def __init__(self, open_job):
+        self._open, self._lock, self._job, self._held = open_job, threading.Lock(), None, 0
+
+    def hold(self, authorization: str):
+        """Returns `(authorization(), release())`; `release` may be called more than once."""
+        with self._lock:
+            if self._job is None:
+                self._job = self._open(authorization)
+            self._held += 1
+            job, held = self._job, [True]
+
+        def release():
+            with self._lock:
+                if not held:
+                    return
+                held.clear()
+                self._held -= 1
+                if self._held:
+                    return
+                self._job = None
+            job.finish("succeeded")
+        return job.authorization, release
 
 
 class HostJob:

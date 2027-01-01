@@ -14,7 +14,7 @@ import { cv } from "./cv/state";
 import { CvStudio } from "./cv/studio";
 import { ActivityView, LibraryView, PageError, SettingsView } from "./library";
 import "./messages";
-import { AttentionSheet, RenameSheet } from "./sheets";
+import { AttentionSheet, LineSheet, RenameSheet } from "./sheets";
 import { app, isRunning, listeningChapter, navigate, reloadAll, stop, type View } from "./state";
 import { autocast, loadAutocast } from "./tale/autocast";
 import { connectHostShell } from "./hostshell";
@@ -78,6 +78,7 @@ function App() {
       {!studioOpen && view === "settings" && <SettingsView />}
       <AttentionSheet />
       <RenameSheet />
+      <LineSheet />
       {!studioOpen && <FixSheet work={work} />}
       <SeriesSheet />
       <CvSheet />

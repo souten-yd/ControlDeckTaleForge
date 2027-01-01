@@ -21,6 +21,8 @@ export interface AnalysisStatus {
   per_stage?: Record<string, StageStats>;
   error?: string | null;
   can_resume?: boolean;
+  /** 順番待ち（queued）のとき、前にいる本の数。 */
+  ahead?: number;
   /** 止める依頼を受けた（いまの呼び出しが終わると止まる）。 */
   stop_requested?: boolean;
   progress?: AnalysisProgress;
@@ -81,10 +83,15 @@ export interface LedgerEntry { name: string; aliases: string[]; note: string; vo
 /** 台詞の前後（地の文つき）。 */
 export interface ContextPiece { nearby?: string[]; nearby_uncast?: string[]; kind: "narration" | "line"; text: string; speaker?: string; target?: boolean }
 
+export interface LineUp { line: { work_id: string; position: number }[]; /** 列に入れられなかった本。 */ refused: { work_id: string; code: string }[] }
+
 export interface CastApi {
   status(workId: string): Promise<AnalysisStatus>;
   estimate(workId: string, tracking: boolean): Promise<Estimate>;
   start(workId: string, body: AnalysisConfig & { fresh?: boolean }): Promise<AnalysisStatus>;
+  /** 何冊かをまとめて列に入れる。サーバーが 1 冊ずつ続けて調べる（調べ終えた本は調べ直し、止まった本は続きから）。 */
+  startMany(workIds: string[]): Promise<LineUp>;
+  /** 止める。順番待ちの本は列から外れる。 */
   stop(workId: string): Promise<AnalysisStatus>;
   lines(workId: string, query?: LineQuery): Promise<LineList>;
   attention(workId: string, limit?: number): Promise<LineList>;
@@ -120,6 +127,7 @@ export function createRestCast(api: Transport): CastApi {
     status: (id) => api.get(`${base(id)}/analysis`),
     estimate: (id, tracking) => api.get(`${base(id)}/analysis/estimate${query({ tracking })}`),
     start: (id, body) => api.post(`${base(id)}/analysis`, body),
+    startMany: (ids) => api.post("/speakers/line", { work_ids: ids }),
     stop: (id) => api.post(`${base(id)}/analysis/stop`),
     lines: (id, q = {}) => api.get(`${base(id)}/lines${query({ ...q })}`),
     attention: (id, limit = 200) => api.get(`${base(id)}/attention${query({ limit })}`),

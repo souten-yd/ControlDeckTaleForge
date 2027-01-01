@@ -712,15 +712,15 @@ class Workspace:
             thread.start()
         return self.detail(work_id)
 
-    def _open_host_job(self, work_id: str, host_auth: str | None, kind: str = ""):
+    def _open_host_job(self, work_id: str | None, host_auth: str | None, kind: str = "", *, detached: bool = False):
         """One Host Job per run (always local_only). None when the Host route is not configured: the run
         then fails at the first batch with the existing named reason (not_configured)."""
         if not host_auth or not self.settings.host_url:
             return None
-        work = self.store.get_work(self.owner, work_id)
-        title = "TaleForge: " + (f"{kind}: " if kind else "") + clean_title(work["title"] if work else "")
+        work = self.store.get_work(self.owner, work_id) if work_id else None
+        title = "TaleForge: " + (f"{kind}: " if kind and work_id else kind) + clean_title(work["title"] if work else "")
         try:
-            return HostRuntime(self.settings.host_url, transport=self._host_transport).open_job(host_auth, title)
+            return HostRuntime(self.settings.host_url, transport=self._host_transport).open_job(host_auth, title, detached=detached)
         except DelegationError as e:
             raise WorkspaceError(e.code, "the Host is not reachable", status=502) from e
         except HostError as e:

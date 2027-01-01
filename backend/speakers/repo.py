@@ -47,6 +47,11 @@ class Repo:
                              .order_by(t.runs.c.created.desc())).mappings().all()
         return [self._run(r) for r in rows]
 
+    def delete_run(self, run_id):
+        """Only for a run that never began (no calls, no labels)."""
+        with self.engine.begin() as c:
+            c.execute(sa.delete(t.runs).where(t.runs.c.owner == self.owner, t.runs.c.id == run_id))
+
     def update_run(self, run_id, **values):
         for k in ("summary", "config"):
             if k in values:

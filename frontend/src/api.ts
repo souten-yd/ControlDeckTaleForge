@@ -61,8 +61,8 @@ export interface ImportStatus { id: string; name: string; state: "running" | "do
 /** いま動いている・利用者を待っている作業（どの画面からでも見える）。 */
 export interface ActivityItem {
   kind: "import" | "narration" | "analysis" | "m4b" | "voice" | "autocast"; id: string; title: string;
-  state: "running" | "paused" | "failed" | "waiting_choice"; progress: number | null;
-  work_id?: string; draft_id?: string; phase?: string; stopping?: boolean; error?: { code: string; message?: string } | null;
+  state: "running" | "queued" | "paused" | "failed" | "waiting_choice"; progress: number | null;
+  work_id?: string; draft_id?: string; phase?: string; stopping?: boolean; /** 順番待ち（queued）のとき、前にいる本の数。 */ ahead?: number | null; error?: { code: string; message?: string } | null;
 }
 export interface Activity { items: ActivityItem[]; running: number; attention: number }
 /** おまかせ配役（主な人物の声をサーバーがまとめて作って割り当てる。既に声のある人物には触らない）。 */

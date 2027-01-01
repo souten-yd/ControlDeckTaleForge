@@ -8,7 +8,7 @@ import { openStudio } from "./cv/state";
 import { ShelfView } from "./cv/shelf";
 import { cv, loadShelves } from "./cv/state";
 import { count, formatRest } from "./format";
-import { app, chooseLlm, deleteWork, dismissImport, isRunning, navigate, newBook, openWork, play, reloadLlm } from "./state";
+import { app, chooseLlm, deleteWork, dismissImport, leaveLine, isRunning, navigate, newBook, openWork, play, reloadLlm } from "./state";
 
 const TONE: Record<WorkState, "ok" | "warn" | "danger" | "accent" | undefined> = {
   imported: undefined, generating: "accent", paused: "warn", partial: "accent", done: "ok", failed: "danger",
@@ -34,6 +34,8 @@ function BookBadges({ work }: { work: WorkSummary }) {
     <span className="tf-book-badges">
       {work.attention > 0 && <Badge tone="warn">{t("attention.count", { n: count(work.attention) })}</Badge>}
       {work.speakers?.state === "succeeded" && work.speakers.attention > 0 && <Badge tone="warn">{t("cast.attention.count", { n: count(work.speakers.attention) })}</Badge>}
+      {work.speakers?.state === "running" && <Badge tone="accent">{t("line.badge.running")}</Badge>}
+      {work.speakers?.state === "queued" && <Badge>{t("line.badge.queued")}</Badge>}
       <Badge tone={TONE[work.state]}>{t(`library.state.${work.state}`)}</Badge>
     </span>
   );
@@ -108,7 +110,10 @@ export function LibraryView() {
         <>
           {current && <ContinueHero work={current} />}
           <Section title={t("shelf.title")} hint={works.length ? t("library.count", { n: works.length }) : undefined}
-            action={<Button size="sm" icon="plus" onClick={addBook}>{t("library.add")}</Button>}>
+            action={<Row>
+              {works.length > 1 && <Button size="sm" icon="search" data-tf-line-open onClick={() => app.set({ lineOpen: true })}>{t("line.open")}</Button>}
+              <Button size="sm" icon="plus" onClick={addBook}>{t("library.add")}</Button>
+            </Row>}>
             {!loaded ? <p className="fk-hint">{t("fk.loading")}</p>
               : works.length === 0 ? <EmptyState action={<Button variant="primary" onClick={addBook}>{t("library.add")}</Button>}>{t("library.empty")}</EmptyState>
               : <ul className="tf-shelf">{works.map((work) => <BookCard key={work.id} work={work} />)}</ul>}
@@ -119,7 +124,7 @@ export function LibraryView() {
   );
 }
 
-const ACTIVITY_TONE: Record<ActivityItem["state"], "ok" | "warn" | "danger" | "accent"> = { running: "accent", paused: "warn", failed: "danger", waiting_choice: "warn" };
+const ACTIVITY_TONE: Record<ActivityItem["state"], "ok" | "warn" | "danger" | "accent"> = { running: "accent", queued: "accent", paused: "warn", failed: "danger", waiting_choice: "warn" };
 const PHASES = new Set(["narrator", "voicing", "waking", "waiting_node", "saving", "profiling", "designing", "receiving", "cloning", "previewing"]);
 
 function ActivityRow({ item }: { item: ActivityItem }) {
@@ -132,12 +137,14 @@ function ActivityRow({ item }: { item: ActivityItem }) {
   return (
     <ListItem
       title={<button type="button" className="tf-link" data-tf-activity={item.kind} data-state={item.state} onClick={open}>{t(`activity.kind.${item.kind}`)}{title ? `: ${title}` : ""}</button>}
-      sub={item.state === "failed" && item.error ? describeError(item.error) : item.phase && PHASES.has(item.phase) ? t(`activity.phase.${item.phase}`) : undefined}
+      sub={item.state === "queued" ? t("cast.line.waiting", { n: count(item.ahead ?? 0) }) : item.state === "failed" && item.error ? describeError(item.error) : item.phase && PHASES.has(item.phase) ? t(`activity.phase.${item.phase}`) : undefined}
       side={<Row>
         <Badge tone={ACTIVITY_TONE[item.state]}>{t(`activity.state.${item.state}`)}</Badge>
         {item.kind === "import" && item.state === "failed"
           ? <Button size="sm" onClick={() => void dismissImport(item.id)}>{t("activity.dismiss")}</Button>
-          : <Button size="sm" onClick={open}>{t("activity.open")}</Button>}
+          : item.state === "queued" && item.work_id
+            ? <Button size="sm" data-tf-line-leave onClick={() => void leaveLine(item.work_id!)}>{t("line.leave")}</Button>
+            : <Button size="sm" onClick={open}>{t("activity.open")}</Button>}
       </Row>}>
       {item.state === "running" && <Progress value={item.progress} />}
     </ListItem>

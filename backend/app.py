@@ -8,6 +8,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import jobs as jobs_mod
 from . import ui
+from .host import LineKey
 from .config import Settings
 from .cv import routes as cv_routes
 from .cv.auto import AutoCast, make_narrator
@@ -21,7 +22,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 GRACE_SEC = 0.8     # a start request may wait this long for a quick finish; the work never depends on the request
 
 
@@ -98,6 +99,8 @@ def create_app(settings: Settings, store: Store | None = None,
     speakers = SpeakerService(store, owner, ai or HostAI(), rate_fn=ws._rate)
     app.state.speakers = speakers
 
+    line_key = LineKey(lambda auth: ws._open_host_job(None, auth, kind="人物と声の判定の順番待ち"))
+
     def host_ai(work_id: str, auth: str | None):
         """The speaker run calls the Host's ai.inference with the credential of its own Host Job (the same
         machinery as narration). Without a Host route (tests, fake mode, a direct call) the service's own AI is used."""
@@ -105,7 +108,27 @@ def create_app(settings: Settings, store: Store | None = None,
             return None
 
         def factory():
+            # The Host Job is opened with the user's request, so a refusal is told at once.
             job = ws._open_host_job(work_id, auth, kind="人物と声の判定")
+            return lambda: pick(job), lambda status, error: job.finish(status, error=error)
+
+        def later():
+            # Somebody is ahead: no Job of its own until its turn (LineKey).
+            authorization, release = line_key.hold(auth)
+            opened = []
+
+            def turn():
+                opened.append(ws._open_host_job(work_id, authorization(), kind="人物と声の判定", detached=True))
+                release()
+                return pick(opened[0])
+
+            def finish(status, error):
+                release()
+                for job in opened:
+                    job.finish(status, error=error)
+            return turn, finish
+
+        def pick(job):
             # The model the user chose (settings). Read the list once with the job's credential: a model that is gone
             # falls back to the default, one that cannot think is never asked to, a stopped one is woken by the Host.
             choice = ws.llm_choice(job.authorization() if job else None)
@@ -123,7 +146,8 @@ def create_app(settings: Settings, store: Store | None = None,
             speakers.set_llm(work_id, {"alias": alias, "display_name": picked["display_name"] if picked else "",
                                        "removed": choice["removed"], "thinking": picked["thinking"] if picked else None,
                                        "loaded_at_start": loaded}, host)
-            return host, lambda status, error: job.finish(status, error=error)
+            return host
+        factory.later = later
         return factory
     speaker_routes.add(app, speakers, host_ai)
     def cast_narrator(target, voice_id):
@@ -268,8 +292,9 @@ def create_app(settings: Settings, store: Store | None = None,
             st = auto.activity(w["id"])
             if st:
                 items.append({"kind": "autocast", "id": f"autocast-{w['id']}", "work_id": w["id"], "title": w["title"], **st})
+        items.sort(key=lambda i: i.get("ahead") or 0)     # the books in the line, in the order they will be read
         items += cv.activity_items()
-        return {"items": items, "running": sum(1 for i in items if i["state"] == "running"),
+        return {"items": items, "running": sum(1 for i in items if i["state"] in ("running", "queued")),
                 "attention": sum(1 for i in items if i["state"] in ("failed", "waiting_choice"))}
 
     @app.get("/api/works/{work_id}")
@@ -282,6 +307,8 @@ def create_app(settings: Settings, store: Store | None = None,
 
     @app.delete("/api/works/{work_id}")
     def delete_work(work_id: str):
+        if speakers.position(work_id):      # waiting in the line for its speaker analysis: it leaves first
+            speakers.stop(work_id)
         ws.delete_work(work_id)
         cv.forget_work(work_id)
         return {"deleted": work_id}

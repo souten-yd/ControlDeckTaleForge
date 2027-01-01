@@ -123,6 +123,20 @@ function Running({ status }: { status: AnalysisStatus }) {
   );
 }
 
+/** 順番待ち。ほかの本が終わると、サーバーが自分で始める。 */
+function Waiting({ status }: { status: AnalysisStatus }) {
+  const asked = cast.use((state) => state.stopAsked);
+  return (
+    <div className="fk-job" data-tf-cast-run data-job-state="queued">
+      <div className="fk-job-head">
+        <span className="fk-job-title">{t("cast.line.waiting", { n: count(status.ahead ?? 0) })}</span>
+        <Button size="sm" icon="stop" disabled={asked} data-tf-cast-stop onClick={() => void stopAnalysis()}>{t("line.leave")}</Button>
+      </div>
+      <p className="fk-hint">{t("cast.line.hint")}</p>
+    </div>
+  );
+}
+
 function Summary({ status }: { status: AnalysisStatus }) {
   const people = cast.use((state) => state.characters);
   const queue = cast.use((state) => state.queue);
@@ -182,7 +196,8 @@ export function AnalysisCard() {
   if (!loaded || !status) return <Card><Progress value={null} /></Card>;
   const progress = analysisProgress(status);
   let body;
-  if (castRunning(status)) body = <Running status={status} />;
+  if (status.state === "queued") body = <Waiting status={status} />;
+  else if (castRunning(status)) body = <Running status={status} />;
   else if (status.state === "interrupted" && !status.stale) {
     body = (
       <>
@@ -225,7 +240,8 @@ export function CastEntry() {
   const people = cast.use((state) => state.characters);
   const attention = cast.use((state) => state.attention);
   let line = t("cast.entry.none");
-  if (status && castRunning(status)) { const p = analysisProgress(status); line = t("cast.entry.running", { i: p.step, n: p.steps }); }
+  if (status?.state === "queued") line = t("cast.line.waiting", { n: count(status.ahead ?? 0) });
+  else if (status && castRunning(status)) { const p = analysisProgress(status); line = t("cast.entry.running", { i: p.step, n: p.steps }); }
   else if (status?.state === "interrupted" || status?.state === "failed") line = t("cast.entry.paused");
   else if (status && castDone(status)) line = t(attention ? "cast.entry.doneAttention" : "cast.entry.done", { people: people.length, n: attention });
   return (

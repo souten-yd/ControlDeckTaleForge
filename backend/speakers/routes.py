@@ -13,6 +13,10 @@ class AnalysisIn(BaseModel):
     fresh: bool = False                             # false: continue an unfinished run of the same text
 
 
+class LineIn(BaseModel):
+    work_ids: list[str] = Field(min_length=1, max_length=200)
+
+
 class CorrectIn(BaseModel):
     cv_ids: list[str] | None = Field(default=None, min_length=2, max_length=8)
     speaker: str = Field(min_length=1, max_length=64)        # character id, or _unknown / _multi / _none
@@ -66,6 +70,12 @@ def add(app: FastAPI, sv, host_ai=None):
         auth = request.headers.get("authorization") if request.headers.get("x-control-deck-addon-id") == "tale-forge" else None
         factory = host_ai(work_id, auth) if host_ai else None
         return await run_in_threadpool(lambda: sv.start(work_id, cfg, body.fresh, ai_factory=factory))
+
+    @app.post("/api/speakers/line")
+    async def start_many(body: LineIn, request: Request):
+        """Read several books one after another. Each gets its own Host Job from this one request."""
+        auth = request.headers.get("authorization") if request.headers.get("x-control-deck-addon-id") == "tale-forge" else None
+        return await run_in_threadpool(lambda: sv.start_many(body.work_ids, (lambda w: host_ai(w, auth)) if host_ai else None))
 
     @app.post(base + "/analysis/stop")
     def stop(work_id: str):

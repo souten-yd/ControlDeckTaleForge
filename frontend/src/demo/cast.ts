@@ -249,11 +249,22 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
     if (work.seriesId) sync(id);
   };
 
+  /* 本番と同じく、調べるのは 1 冊ずつ。残りは順番を待つ。 */
+  const queue: string[] = [];
+  const before = new Map<string, Run | null>();   // 列に入る前の解析（外したら戻す）
+  const next = (): void => {
+    if ([...store.values()].some((work) => work.run?.state === "running")) return;
+    const id = queue.shift(), run = id ? store.get(id)?.run : null;
+    if (!id) return;
+    if (!run) { next(); return; }
+    run.state = "running";
+    run.timer = setTimeout(() => tick(id), TICK_MS) as unknown as number;
+  };
   const tick = (id: string): void => {
     const work = store.get(id), run = work?.run;
     if (!work || !run) return;
     run.timer = 0;
-    if (run.stopping) { run.stopping = false; run.state = "interrupted"; return; }
+    if (run.stopping) { run.stopping = false; run.state = "interrupted"; next(); return; }
     const targets = plan(view(id), run.config.tracking).stages.map((s) => s.calls);
     const stage = run.stage;
     run.ticks += 1;
@@ -263,7 +274,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
       run.ticks = 0;
       run.stage += 1;
       if (STAGES[run.stage] === "tracking" && !run.config.tracking) run.stage += 1;
-      if (run.stage >= STAGES.length) { run.stage = STAGES.length - 1; persist(id); run.state = "succeeded"; return; }
+      if (run.stage >= STAGES.length) { run.stage = STAGES.length - 1; persist(id); run.state = "succeeded"; next(); return; }
     }
     run.timer = setTimeout(() => tick(id), TICK_MS) as unknown as number;
   };
@@ -277,6 +288,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
       work_id: id, run_id: "demo-run", state: run.state, stage: STAGES[run.stage], stage_index: run.stage, stages: [...STAGES], calls, seconds: calls * 7,
       per_stage: per, error: null, can_resume: run.state === "interrupted" || run.state === "failed", stop_requested: run.state === "running" && run.stopping,
       stale: run.rev !== revOf(v.quotes), config: run.config, summary: run.summary,
+      ...(run.state === "queued" ? { ahead: queue.indexOf(id) + 1 } : {}),
       ...(run.state === "running" ? { progress: computeProgress([...STAGES], STAGES[run.stage], run.config.tracking, per, plan(v, run.config.tracking)) } : {}),
     };
   };
@@ -317,21 +329,37 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
   };
 
   return {
-    forget(id) { const work = store.get(id); if (work?.run) clearTimeout(work.run.timer); store.delete(id); },
+    forget(id) { const work = store.get(id); if (work?.run) clearTimeout(work.run.timer); store.delete(id); const at = queue.indexOf(id); if (at >= 0) queue.splice(at, 1); next(); },
     status: async (id) => status(id),
     estimate: async (id, tracking) => plan(view(id), tracking),
     async start(id, body) {
       const v = view(id), work = v.work, rev = revOf(v.quotes);
-      if (work.run?.state === "running") return status(id);
+      if (work.run?.state === "running" || work.run?.state === "queued") return status(id);
       const same = work.run && !body.fresh && work.run.rev === rev;
       if (same && work.run!.state === "succeeded") return status(id);
-      if (same && work.run!.state === "interrupted") work.run!.state = "running";   // 続きから（済んだ呼び出しは送り直さない）
-      else work.run = { state: "running", stage: 0, ticks: 0, calls: STAGES.map(() => 0), timer: 0, stopping: false, rev, summary: null,
-        config: { tracking: body.tracking ?? false, attention_threshold: body.attention_threshold ?? 0.9, parallel: body.parallel ?? 1 } };
-      work.run!.timer = setTimeout(() => tick(id), TICK_MS) as unknown as number;
+      if (same && work.run!.state === "interrupted") work.run!.state = "queued";   // 続きから（済んだ呼び出しは送り直さない）
+      else { before.set(id, work.run); work.run = { state: "queued", stage: 0, ticks: 0, calls: STAGES.map(() => 0), timer: 0, stopping: false, rev, summary: null,
+        config: { tracking: body.tracking ?? false, attention_threshold: body.attention_threshold ?? 0.9, parallel: body.parallel ?? 1 } }; }
+      queue.push(id);
+      next();
       return status(id);
     },
-    async stop(id) { const run = cast(id).run; if (run?.state === "running") run.stopping = true; return status(id); },
+    async startMany(ids) {
+      for (const id of new Set(ids)) {
+        const now = status(id);
+        await this.start(id, { fresh: now.state === "succeeded" || Boolean(now.stale) });
+      }
+      return { line: [], refused: [] };
+    },
+    async stop(id) {
+      const work = cast(id), run = work.run;
+      if (run?.state === "running") run.stopping = true;
+      if (run?.state === "queued") {
+        queue.splice(queue.indexOf(id), 1);
+        if (run.ticks || run.stage) run.state = "interrupted"; else work.run = before.get(id) ?? null;
+      }
+      return status(id);
+    },
 
     async lines(id, query: LineQuery = {}) {
       const v = view(id);
