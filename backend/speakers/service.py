@@ -43,6 +43,8 @@ class SpeakerService:
         self._runs: dict[str, dict] = {}
         self._lock = threading.Lock()
         self.ensemble_lock = threading.Lock()
+        self._turn = threading.Condition()
+        self._waiting: list[str] = []         # work ids; the first one is being read. Memory only: after a restart each is resumable
         self._docs: dict[str, tuple] = {}
         self._llm: dict[str, tuple] = {}   # work id -> (what the run uses, the Host client): memory only
 
@@ -79,24 +81,27 @@ class SpeakerService:
         return bool(r and r["thread"].is_alive())
 
     def start(self, work_id: str, config: dict | None = None, fresh: bool = False, *, ai_factory=None) -> dict:
-        """`ai_factory()`: opens what this run calls (the Host Job and its job-scoped credential) and returns
-        `(ai, finish)`; `finish(status, error)` closes the Host Job. None uses the service's own `ai`."""
+        """Put this book in the line. One book is read at a time (they would share one model anyway): with nobody ahead it
+        begins at once, otherwise it is `queued` and begins by itself. `ai_factory()` opens what this run calls (the Host
+        Job and its job-scoped credential) and returns `(ai, finish)`, where `ai` may be a function called when the turn
+        comes; `finish(status, error)` closes the Host Job. `ai_factory.later()`, if it has one, is used for a book that waits. None uses the service's own `ai`."""
         utts, doc = self._doc(work_id)
         with self._lock:
             if self.alive(work_id):
                 return self.status(work_id)
             # open the Host Job first: when the Host refuses, nothing of this run has been written yet
-            ai, finish = ai_factory() if ai_factory else (self.ai, None)
+            waits = self.line()["line"] and getattr(ai_factory, "later", None)
+            ai, finish = (waits or ai_factory)() if ai_factory else (self.ai, None)
             rev = self._rev(utts, doc)
             runs = self.repo.runs_of(work_id)
-            run = None
+            run, new = None, False
             if runs and not fresh and runs[0]["input_rev"] == rev:
                 job = jobs.get(self.store, self.owner, runs[0]["job_id"])
                 if job and job["state"] == "succeeded":
                     if finish is not None:
                         finish("succeeded", None)        # nothing to run: close the Host Job just opened
                     return self.status(work_id)          # already analysed: only `fresh` runs it again
-                if job and job["state"] in ("interrupted", "failed"):
+                if job and job["state"] in ("queued", "interrupted", "failed"):   # queued: the server restarted before its turn
                     run = runs[0]
                     if run["config"].get("hintbook") and run["config"]["hintbook"] != hintbook.VERSION:
                         run = {**run, "config": {**run["config"], "hintbook": hintbook.VERSION}}
@@ -108,25 +113,58 @@ class SpeakerService:
                         if run["config"].get("parallel") != par:
                             run = {**run, "config": {**run["config"], "parallel": par}}
                             self.repo.update_run(run["id"], config=run["config"])
-                    jobs.transition(self.store, self.owner, job["id"], "queued")
+                    if job["state"] != "queued":
+                        jobs.transition(self.store, self.owner, job["id"], "queued")
             if run is None:
                 cfg = pipeline.Config.from_dict(config)
                 job = jobs.create(self.store, self.owner, work_id, "analysis", f"analysis:{work_id}:{uuid.uuid4().hex}",
                                   rev, total=len(pipeline.STAGES))
                 run = self.repo.create_run(work_id, job["id"], {**cfg.__dict__, "hintbook": hintbook.VERSION}, rev)
-            jobs.transition(self.store, self.owner, run["job_id"], "running")
+                new = True
+            self._llm.pop(work_id, None)                 # told again when the turn comes
             stop = threading.Event()
-            t = threading.Thread(target=self._run, args=(work_id, run, stop, ai, finish), daemon=True,
+            t = threading.Thread(target=self._take_turn, args=(work_id, run, stop, ai, finish, new), daemon=True,
                                  name=f"speakers-{work_id[:6]}")
             self._runs[work_id] = {"thread": t, "stop": stop}
+            with self._turn:
+                self._waiting.append(work_id)
+                if self._waiting[0] == work_id:             # nobody ahead: running from the first answer on
+                    jobs.transition(self.store, self.owner, run["job_id"], "running")
             t.start()
         return self.status(work_id)
+
+    def start_many(self, work_ids: list[str], factory_of=None) -> dict:
+        """One request for several books, in the order given: a stopped run goes on, a finished one is read again, a book
+        already in the line stays where it is. A book that cannot start is named and does not hold up the others."""
+        refused = []
+        for work_id in dict.fromkeys(work_ids):
+            try:
+                st = self.status(work_id)
+                again = st["state"] == "succeeded" or bool(st.get("stale"))
+                self.start(work_id, fresh=again, ai_factory=factory_of(work_id) if factory_of else None)
+            except Exception as e:   # a Host that refuses, a book deleted meanwhile
+                log.warning("a book could not join the line: %s", type(e).__name__)
+                refused.append({"work_id": work_id, "code": getattr(e, "code", None) or "analysis_failed"})
+        return {**self.line(), "refused": refused}
+
+    def line(self) -> dict:
+        with self._turn:
+            return {"line": [{"work_id": w, "position": i} for i, w in enumerate(self._waiting)]}
+
+    def position(self, work_id: str) -> int | None:
+        """How many books are ahead (0: its turn), None when it is not in the line."""
+        with self._turn:
+            return self._waiting.index(work_id) if work_id in self._waiting else None
 
     def stop(self, work_id: str) -> dict:
         self._work(work_id)
         r = self._runs.get(work_id)
         if r:
             r["stop"].set()
+            with self._turn:
+                self._turn.notify_all()
+            if self.position(work_id):                   # only waiting: it leaves at once, nothing is in hand
+                r["thread"].join(5)
         return self.status(work_id)
 
     def wait(self, work_id: str, timeout: float = 60.0):
@@ -134,8 +172,44 @@ class SpeakerService:
         if r:
             r["thread"].join(timeout)
 
+    def _take_turn(self, work_id, run, stop, ai, finish, new):
+        try:
+            with self._turn:
+                self._turn.wait_for(lambda: self._waiting[0] == work_id or stop.is_set())
+            if jobs.get(self.store, self.owner, run["job_id"])["state"] == "queued":
+                if stop.is_set():
+                    self._leave(work_id, run, finish, new)
+                    return
+                jobs.transition(self.store, self.owner, run["job_id"], "running")
+            self._run(work_id, run, stop, ai, finish)
+        finally:
+            with self._turn:
+                self._waiting.remove(work_id)
+                self._turn.notify_all()
+
+    def _leave(self, work_id, run, finish, new):
+        """Taken out of the line before its turn: as if it had not been asked. A run that had begun earlier stays resumable."""
+        if new:
+            jobs.transition(self.store, self.owner, run["job_id"], "cancelled")
+            self.repo.delete_run(run["id"])
+        else:
+            jobs.transition(self.store, self.owner, run["job_id"], "running")
+            jobs.transition(self.store, self.owner, run["job_id"], "interrupted")
+        if finish is not None:
+            finish("canceled", None)
+
     def _run(self, work_id, run, stop, ai=None, finish=None):
         job_id = run["job_id"]
+        if ai is not None and not hasattr(ai, "complete"):
+            try:
+                ai = ai()                                # the model is chosen now, not when the book joined the line
+            except Exception as e:
+                code = getattr(e, "code", None) or "host_unreachable"
+                log.warning("the model could not be opened: %s", type(e).__name__)
+                jobs.transition(self.store, self.owner, job_id, "failed", error=f"{code}: {type(e).__name__}")
+                if finish is not None:
+                    finish("failed", code)
+                return
         call = Caller(self.repo, ai or self.ai, self.owner, work_id, run["id"], stop=stop, backoff=self.backoff,
                       wait_limit=self.wait_limit, use_hintbook=bool(run["config"].get("hintbook")))
         self._runs[work_id]["call"] = call
@@ -286,7 +360,7 @@ class SpeakerService:
         run = runs[0]
         job = jobs.get(self.store, self.owner, run["job_id"])
         state = job["state"]
-        if state == "running" and not self.alive(work_id):
+        if state in ("running", "queued") and not self.alive(work_id):
             state = "interrupted"
         stats = self.repo.call_stats(run["id"])
         idx = pipeline.STAGES.index(run["stage"]) if run["stage"] in pipeline.STAGES else -1
@@ -310,6 +384,8 @@ class SpeakerService:
                 out["degraded"] = live.degraded()
         elif isinstance(run["summary"], dict) and run["summary"].get("degraded"):
             out["degraded"] = run["summary"]["degraded"]
+        if state == "queued":
+            out["ahead"] = self.position(work_id) or 0
         if state == "running":
             # The other machine cannot answer now (a game is on, its slot is full): the run waits and asks again by itself.
             out["waiting"] = r["call"].waiting() if r and r.get("call") else None
@@ -324,7 +400,7 @@ class SpeakerService:
             return None
         job = jobs.get(self.store, self.owner, runs[0]["job_id"])
         state = job["state"]
-        if state == "running" and not self.alive(work_id):
+        if state in ("running", "queued") and not self.alive(work_id):
             state = "interrupted"
         if state not in ("running", "queued", "interrupted", "failed"):
             return None
@@ -333,8 +409,9 @@ class SpeakerService:
         waiting = bool(state == "running" and r and r.get("call") and r["call"].waiting())
         waking = bool(state == "running" and info.get("loaded_at_start") is False and client is not None and not client.answered)
         idx = pipeline.STAGES.index(runs[0]["stage"]) if runs[0]["stage"] in pipeline.STAGES else 0
-        return {"state": {"running": "running", "queued": "running", "interrupted": "paused", "failed": "failed"}[state],
-                "phase": "waiting_node" if waiting else "waking" if waking else runs[0]["stage"] or "", "progress": idx / len(pipeline.STAGES) if state == "running" else None,
+        return {"state": {"running": "running", "queued": "queued", "interrupted": "paused", "failed": "failed"}[state],
+                "ahead": self.position(work_id) if state == "queued" else None,
+                "phase": "" if state == "queued" else "waiting_node" if waiting else "waking" if waking else runs[0]["stage"] or "", "progress": idx / len(pipeline.STAGES) if state == "running" else None,
                 "error": {"code": (job.get("error") or "analysis_failed").split(":")[0]} if state == "failed" else None}
 
     def overview(self, work_id: str) -> dict:
@@ -346,7 +423,7 @@ class SpeakerService:
             return {"state": "none", "stale": False, "attention": 0, "lines": 0}
         run = runs[0]
         state = jobs.get(self.store, self.owner, run["job_id"])["state"]
-        if state == "running" and not self.alive(work_id):
+        if state in ("running", "queued") and not self.alive(work_id):
             state = "interrupted"
         labels = self.repo.labels(work_id)
         return {"state": state, "stale": run["input_rev"] != self._rev(utts, doc), "attention": self._attention_quotes(labels),

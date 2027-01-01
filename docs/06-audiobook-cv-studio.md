@@ -76,12 +76,15 @@ M0 は D の後、E を飛ばして全発話をナレーターで読む。
 | 操作 | 道 |
 |---|---|
 | 解析を始める・続ける（`fresh` で作り直し）・止める・状態・見積り | `POST …/analysis`・`POST …/analysis/stop`・`GET …/analysis`（動いている間は `progress {value, rest_sec, step, steps}`、止める依頼を受けたら `stop_requested`）・`GET …/analysis/estimate?tracking=` |
+| 何冊かをまとめて列に入れる（`/api/works` の外） | `POST /api/speakers/line {work_ids}` → `{line: [{work_id, position}], refused: [{work_id, code}]}` |
 | 台詞（話者・persona・確信度・要対応・根拠・声の主） | `GET …/lines?attention=&speaker=&human=&chapter=`（`total`＝発話・`quotes`＝台詞）・`GET …/attention`（確信度の低い順）・`GET …/lines/{utt}/context`（前 4・後 2 の発話。地の文つき `{pieces:[{kind: narration\|line, text, speaker?, target?}]}`・同じ章だけ・見出し除く） |
 | 台詞を直す・取り消す | `PUT …/lines/{utt}`（speaker・persona・clear_persona）・`DELETE …/lines/{utt}` |
 | 人物 | `GET …/characters`・`POST …/characters`・`PUT …/characters/{id}` |
 | 統合・分離（可逆・`dry_run`） | `POST …/characters/merge`・`POST …/characters/{id}/split` |
 | 声の方針（`identity`／`appearance_then_identity`／`per_persona`） | `PUT …/characters/{id}/voice-policy`・`GET …/voice-plan` |
 | シリーズ台帳 | `POST/GET /api/series`・`GET/PUT /api/works/{id}/series`（`{work_id, series_id, series}`）・`GET /api/series/{id}/ledger`・`POST …/ledger/sync` |
+
+列: 読むのは一度に 1 冊（同じモデルを使うので、並べても速くならない）。待っている本の状態は `queued` と `ahead`（前の冊数）。失敗した本は次の本を止めない。列から外した本は、頼む前の結果に戻る。モデルは順番が来たときに選ぶので、途中で設定を変えれば次の本から効く。列はメモリだけで、再起動すると待っていた本も `interrupted` になり、もう一度まとめて入れると続きから進む。Host が 1 人に許す動いている Job は 8 件なので、待っている本は自分の Job を持たず、列全体で 1 件を持つ（`backend/host.py` の `LineKey`）。順番が来たら、その Job の資格から本の Job を開く。
 
 本の一覧 `GET /api/works`・詳細 `GET /api/works/{id}` には `speakers {state, stale, attention, lines}`（解析の状態と要対応の台詞の数）が付く。残り時間は、測ってある段だけの見積りの合計（無い段があれば `rest_sec: null`）。
 
@@ -100,8 +103,9 @@ M0 は D の後、E を飛ばして全発話をナレーターで読む。
 | Mistral 5 Nano | 97.1% | 157 秒 |
 | Qwen4-35B-A3B（llama.cpp） | 96.6% | 304 秒 |
 | GLM-5.3-Flash Maya-M Derisked | 90.4% | 3,140 秒 |
+| Mistral 5 Flash（Strata・IQ2_XXS・考えない） | 85.3% | 1,396 秒 |
 
-Mistral 5 Flash はエンジンの組み立てに失敗して測れていない。1 位と 2・3 位の差は誤差の範囲で、速さで 1 位を選んだ。
+Mistral 5 Flash は、考えさせると 1 区間だけで 362 秒かかり、答えを書く前に出力の上限（7,100 トークン）に達したので、考えない指定で測った（ほかのモデルと同じ条件）。時間は、ほかの試験も同じ機械で動いている中で測った。1 位と 2・3 位の差は誤差の範囲で、速さで 1 位を選んだ。
 - 流れの比べ（2 回目の読みと決め直しは Qwen3.8-Flash-Next、1 回目は Mistral 5 Nano。1,162 台詞の本は、調整に使わなかった区間を別に数えた）
 
 | 段 | 1,162 台詞の本（うち調整に使わない区間） | 432 台詞の本 |

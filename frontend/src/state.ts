@@ -25,6 +25,8 @@ interface AppState {
   importError: unknown;
   actionError: unknown;
   attentionOpen: boolean;
+  /** 「まとめて話者を調べる」を開いているか。 */
+  lineOpen?: boolean;
   rename: RenameTarget | null;
   /** いま聞いている章。 */
   playing: number | null;
@@ -237,7 +239,10 @@ export async function reloadActivity(): Promise<void> {
   clearTimeout(activityTimer);
   try {
     const activity = await backend().activity();
+    const marks = (a: Activity | null) => (a?.items ?? []).filter((item) => item.kind === "analysis").map((item) => item.id + item.state).join();
+    const moved = marks(app.get().activity) !== marks(activity);
     app.set({ activity });
+    if (moved && app.get().view === "library") void reloadWorks();   // 本棚の「調べています・順番待ち・要対応」
     // 開き直した画面: 読み取り中の取り込みがあれば、続きを出す。
     const running = activity.items.find((item) => item.kind === "import" && item.state === "running");
     if (running && !app.get().importId) followImport({ id: running.id, name: running.title, state: "running", work_id: null, error: null });
@@ -246,6 +251,17 @@ export async function reloadActivity(): Promise<void> {
   } catch { activityTimer = setTimeout(() => { void reloadActivity(); }, 6000) as unknown as number; }
 }
 setActivityChanged(() => { void reloadActivity(); });
+
+/** 選んだ本を、話者を調べる列に入れる。1 冊ずつ続けて調べるのはサーバー。入れられなかった本の番号を返す。 */
+export async function lineUp(ids: string[]): Promise<string[]> {
+  const got = await backend().cast.startMany(ids);
+  await Promise.all([reloadActivity(), reloadWorks()]);
+  return got.refused.map((item) => item.work_id);
+}
+export async function leaveLine(id: string): Promise<void> {
+  try { await backend().cast.stop(id); } catch { /* もう始まった・終わった。次の読み直しで分かる */ }
+  await Promise.all([reloadActivity(), reloadWorks()]);
+}
 
 export async function dismissImport(id: string): Promise<void> {
   try { await backend().dismissImport(id); } catch { /* もう無い */ }

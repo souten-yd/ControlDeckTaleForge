@@ -77,7 +77,8 @@ class Base(unittest.TestCase):
         self.fake = Gate(self.hold)
         self.fakes = [self.fake]
         # workers of a "previous process" are still threads here: let them end before the directory goes
-        self.addCleanup(lambda: [t.join(5) for t in threading.enumerate() if t.name.startswith(("taleforge-", "speakers-"))])
+        self.addCleanup(lambda: [t.join(5) for t in threading.enumerate() if t.name.startswith(("taleforge-", "speakers-"))
+                                 and not t.name.startswith("taleforge-hostjob-")])   # a keeper of another test sleeps for a minute
         self.addCleanup(lambda: [f.release.set() for f in self.fakes])
         self.boot()
 

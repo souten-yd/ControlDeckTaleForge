@@ -89,6 +89,7 @@
 .tf-crumb { display: flex; align-items: center; flex-wrap: wrap; gap: calc(var(--fk-unit) * 2) calc(var(--fk-unit) * 3); min-width: 0; }
 .tf-crumb h2 { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px calc(var(--fk-unit) * 2); }
 .tf-crumb h2 small { font-size: 13px; font-weight: 500; color: var(--fk-muted); overflow-wrap: anywhere; }
+.tf-linebooks { display: grid; gap: 12px; }
 .tf-sub { display: block; font-size: 12px; color: var(--fk-muted); line-height: 1.5; }
 
 /* 入口の 1 行（声の欄の「人物と声」・シリーズの台帳） */

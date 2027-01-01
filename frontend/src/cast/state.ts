@@ -205,7 +205,12 @@ export async function startAnalysis(options: { fresh?: boolean; threshold?: numb
 export async function stopAnalysis(): Promise<void> {
   const { workId } = cast.get();
   cast.set({ stopAsked: true });
-  try { cast.set({ status: await api().stop(workId) }); }
+  try {
+    const status = await api().stop(workId);
+    // 順番待ちの本は、その場で列から外れる（前の結果に戻る）。
+    cast.set({ status, ...(castRunning(status) ? {} : { stopAsked: false }) });
+    syncBusy();
+  }
   catch (error) { cast.set({ error, stopAsked: false }); }
   schedule();
 }
