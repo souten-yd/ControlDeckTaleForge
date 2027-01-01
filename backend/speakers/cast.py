@@ -351,7 +351,7 @@ def fingerprints(cast: list, auto: dict, human: dict | None = None) -> dict:
     """cast name -> what tells their lines from the others' (None with fewer than FP_MIN_LINES lines).
     auto / human: cast name -> texts surely theirs / fixed by hand (certain, and the preferred example)."""
     human = human or {}
-    lines = {n: [*auto.get(n, []), *human.get(n, [])] for n in {*auto, *human}}
+    lines = {n: [*auto.get(n, []), *human.get(n, [])] for n in sorted({*auto, *human})}
     how, out = habits.collect(cast, lines), {}
     for c in cast:
         n = c["name"]

@@ -185,6 +185,15 @@ def wide(doc: Doc, qid: str, cur: dict, span: int = WIDE) -> tuple[str, str]:
     return body, "\n".join(f"{i}\t{cur.get(i, '-')}" for i in near[:40])
 
 
+def around(doc: Doc, ids: list, cur: dict, span: int) -> tuple[str, str]:
+    """Like `wide` for several quotes of one scene: their own markers stay, and the hints leave them out."""
+    t, keep = doc.marked, set(ids)
+    lo, hi = max(0, doc.by_qid[ids[0]].m_start - span), min(len(t), doc.by_qid[ids[-1]].m_start + span)
+    body = MARK.sub(lambda m: m.group(0) if m.group(1) in keep else "", t[lo:hi])
+    near = [i for i in MARK.findall(t[lo:hi]) if i not in keep]
+    return body, "\n".join(f"{i}\t{cur.get(i, '-')}" for i in near[:60])
+
+
 def find_runs(doc: Doc, minlen: int = 3) -> list[list[Quote]]:
     """Quotes with no narration between them (only blank space and at most two line breaks)."""
     runs, cur = [], []

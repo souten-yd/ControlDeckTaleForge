@@ -86,6 +86,8 @@ class Script:
             return "\n".join(f"{q}\t{self.q(q)[1] if self.q(q)[1] != '昴' or True else ''}\t{self.q(q)[3]}" for q in self.ids(user))
         if system in (P.C5_WIDE, P.T_REJUDGE):
             return "UNKNOWN\t0.5"
+        if system == P.SETTLE:
+            return "\n".join(f"{q}\tUNKNOWN\t0.5" for q in re.findall(r"⟦(q\d{4,})⟧", user))
         if system == P.C5_NEW:
             return "なし"
         if system == P.D_SCAN:

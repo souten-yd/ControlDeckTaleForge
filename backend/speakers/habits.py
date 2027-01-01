@@ -26,7 +26,8 @@ def _phrases(text: str) -> set:
 
 
 def _own(mine: dict, size: dict, who: str) -> list:
-    """Things `who` says at least MIN_USES times and far more often per line than everybody else together."""
+    """(Every set is sorted before use: the text goes into the request, and a stopped run finds its answers by it.)
+    Things `who` says at least MIN_USES times and far more often per line than everybody else together."""
     rest = sum(size.values()) - size[who]
     out = []
     for x, per in mine.items():
@@ -53,11 +54,11 @@ def collect(cast: list, lines: dict) -> dict:
     text_of_names = re.compile("|".join(map(re.escape, sorted(forms, key=len, reverse=True)))) if forms else None
     for who, texts in lines.items():
         for t in texts:
-            for x in set(FIRST.findall(t)):
+            for x in sorted(set(FIRST.findall(t))):
                 selfs[who][x] += 1
-            for x in set(text_of_names.findall(t)) if text_of_names else ():
+            for x in sorted(set(text_of_names.findall(t))) if text_of_names else ():
                 uses[x][who] += 1
-            for x in _phrases(t):
+            for x in sorted(_phrases(t)):
                 ends[x][who] += 1
     out = {n: {"self": [], "calls": [], "called": [], "phrases": []} for n in {*lines, *(c["name"] for c in people)}}
     for who in lines:

@@ -50,6 +50,17 @@ class Habits(unittest.TestCase):
         for text in (task, C.listing(cast)):
             self.assertIn("「ねえさま」と呼ぶのはおもにユイ", text)
 
+    def test_the_text_is_the_same_in_every_process(self):
+        """続きの実行は依頼文が同じときだけ保存済みの答えを使える。集合の順序で並びが変わると全部やり直しになる（2027-01-02 に実測で発見）。"""
+        import json
+        import subprocess
+        import sys
+        code = ("import sys,json;sys.path.insert(0,'.');from backend.speakers import cast as C;c,l=json.loads(sys.argv[1]);"
+                "print(json.dumps(C.fingerprints(c,l,{'ハヤト':['俺と僕','僕と俺']})))")
+        got = {subprocess.run([sys.executable, "-c", code, json.dumps([CAST, LINES])], capture_output=True, text=True, check=True,
+                              env={"PYTHONHASHSEED": str(seed)}).stdout for seed in range(4)}
+        self.assertEqual(len(got), 1)
+
     def test_few_lines_give_nothing(self):
         self.assertIsNone(C.fingerprints(CAST, {"ユイ": ["はい", "いいえ"]})["ユイ"])
 

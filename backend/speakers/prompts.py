@@ -35,8 +35,7 @@ QL2_NEW = QL2.replace(QL2[QL2.index("- 一覧に"):].split("\n")[0], "- 一覧�
 assert "NEW:" in QL2_NEW
 
 # Lines on which two readings of the same book disagree: the candidates are checked one by one before the answer.
-SETTLE = C5_WIDE.replace("出力は 1 行だけ", "これまでの判定が割れた台詞である。候補の一人ずつについて、直前・直後の地の文、前後の台詞とのつながり、話し方・呼び方が合うかを確かめてから決める。\n出力は 1 行だけ")
-assert "候補の一人ずつ" in SETTLE
+SETTLE = 'あなたは日本語小説の台詞の話者を決める。「本文」は広い範囲で、判定の対象の台詞には ⟦q0001⟧ の形の印が付いている（他の台詞の印は消してある）。人物一覧と、近くの台詞の現在の割り当て（参考。誤りもある）を見て、対象の台詞を言った人物を決める。\n手がかり: 地の文の「と○○は言った」、会話の交互、呼びかけ（呼ばれた人は話者でない）、一人称・口調、場面にいる人物。\n対象は、これまでの判定が割れた台詞である。候補の一人ずつについて、直前・直後の地の文、前後の台詞とのつながり、話し方・呼び方が合うかを確かめてから決める。候補の外の人物が正しいこともある。\n出力は対象の台詞ごとに 1 行、タブ区切りで `台詞のid<TAB>人物名<TAB>自信(0〜1)`。人物名は一覧の name をそのまま。大勢が同時に言ったなら MULTI、台詞でないなら NONE、どうしても決められなければ UNKNOWN。説明は書かない。'
 
 # Keep the evaluated base instructions intact. The guide is part of the actual system message,
 # including its cache key, token estimate and all retries, before the user's book is appended.

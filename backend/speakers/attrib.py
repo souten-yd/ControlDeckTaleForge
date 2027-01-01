@@ -12,7 +12,7 @@ from . import prompts as P
 from . import roster as R
 
 SPECIAL = ("MULTI", "NONE", "UNKNOWN")
-SETTLE_SPAN = 2500
+SETTLE_SPAN, SETTLE_GROUP, SETTLE_REACH = 2500, 8, 1500      # characters, lines, characters
 LOW_CONF = 0.7           # judged again below this (not the "needs attention" threshold)
 
 
@@ -193,37 +193,50 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
     return res, cast, hist
 
 
-SPLIT_CONF = 0.85        # a line two readings disagree on is never "sure", unless the closer look agrees with the later one
+SURE = 0.9
+SPLIT_CONF = 0.85        # a line on which the readings differ and the closer look gave no answer is never "sure"
 
 
 def settle(call, doc: D.Doc, cast: list, others: list, rows: dict, fixed: dict, par: int, stage: str = "C8_settle") -> dict:
     """`rows`: the reading we keep; `others`: other readings of the same lines (the first pass, by another model when there is one).
-    Where one of them disagrees, or the line calls the very person it is given to, a closer look (thinking, with the
+    Where one of them disagrees, the kept one is not sure, or the line calls the very person it is given to, a closer look (thinking, with the
     candidates named) decides. Changes `rows`; returns counts."""
     cur, who = {q: r["speaker"] for q, r in rows.items()}, {c["name"]: c for c in cast}
     heard = {q: [cur[q], *(o[q]["speaker"] for o in others if q in o)] for q in rows}
     odd = {q for q, s in cur.items() if s in who and habits.at_odds(who[s], doc.by_qid[q].text)}
-    split = [q for q in rows if q not in fixed and (len(set(heard[q])) > 1 or q in odd)]
+    split = [q for q in rows if q not in fixed and (len(set(heard[q])) > 1 or q in odd or rows[q]["conf"] < SURE)]
 
-    def look(q):
-        body, near = D.wide(doc, q, {k: v for k, v in cur.items() if k != q}, SETTLE_SPAN)
-        names = "、".join(dict.fromkeys(x for x in heard[q] if x != "UNKNOWN"))
+    groups = []
+    for q in sorted(split, key=lambda q: doc.by_qid[q].m_start):      # lines of one scene are decided together
+        if groups and len(groups[-1]) < SETTLE_GROUP and doc.by_qid[q].m_start - doc.by_qid[groups[-1][0]].m_start < SETTLE_REACH:
+            groups[-1].append(q)
+        else:
+            groups.append([q])
+
+    def look(ids):
+        body, near = D.around(doc, ids, cur, SETTLE_SPAN)
+        asked = "\n".join(f"{q}\t候補: " + "、".join(dict.fromkeys(x for x in heard[q] if x != "UNKNOWN")) for q in ids)
         txt = call(stage, P.SETTLE,
                    f"## 人物一覧\n{C.listing(R.present({'ctx': near, 'body': body}, cast))}\n\n## 近くの台詞の現在の割り当て\n{near}"
-                   f"\n\n## 本文\n{body}\n\nこれまでに出た候補: {names}\n対象の台詞 ⟦TARGET⟧ の話者を出力せよ。",
-                   max_tokens=3000, thinking=True, label=q)
-        lines = txt.strip().splitlines()
-        name, conf = C.split_name_conf(lines[-1]) if lines else ("", None)
-        name = group_answer(name, cast)
-        return q, name if name in ("MULTI", "NONE") else C.resolve(cast, name.removeprefix("NEW:")), 0.5 if conf is None else conf
+                   f"\n\n## 本文\n{body}\n\n## 対象の台詞とこれまでに出た候補\n{asked}\n\n対象の台詞 {len(ids)} 件の話者を出力せよ。",
+                   max_tokens=3000 + 400 * len(ids), thinking=True, label=ids[0])
+        got, out = parse_lines(txt), []
+        for q in ids:
+            name, conf = got.get(q, ("", 0.0))
+            name = group_answer(name, cast)
+            out.append((q, name if name in ("MULTI", "NONE") else C.resolve(cast, name.removeprefix("NEW:")), conf))
+        return out
     with ThreadPoolExecutor(par) as ex:
-        outs = list(ex.map(look, split))
+        outs = [x for part in ex.map(look, groups) for x in part]
     changed = 0
     for q, name, conf in outs:
         r = rows[q]
-        if name is None or name == r["speaker"]:
-            r["conf"] = r["conf"] if name else min(r["conf"], SPLIT_CONF)
+        if name is None:
+            r["conf"] = min(r["conf"], SPLIT_CONF)
+            continue
+        if name == r["speaker"]:
+            r["conf"] = conf                       # two looks at the line say the same: the closer one knows how sure it is
             continue
         changed += 1
-        r.update(speaker=name, conf=min(conf, SPLIT_CONF), reason=stage, surface=name)
-    return {"split": len(split), "at_odds": len(odd), "changed": changed}
+        r.update(speaker=name, conf=conf, reason=stage, surface=name)
+    return {"split": len(split), "calls": len(groups), "at_odds": len(odd), "changed": changed}

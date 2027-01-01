@@ -45,7 +45,7 @@ class Replay:
         if system == P.QL2_NEW:
             self.stages.append("QL2")
             return "\n".join(f"{q}\t{r[q]['persona']}\t{r[q]['conf']}" for q in self._ids(user))
-        if system == P.C5_WIDE or system == P.T_REJUDGE:
+        if system in (P.C5_WIDE, P.SETTLE, P.T_REJUDGE):
             self.stages.append("wide")
             return "UNKNOWN\t0.5"
         if system == P.D_SCAN:
