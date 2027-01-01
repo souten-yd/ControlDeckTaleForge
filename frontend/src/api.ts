@@ -60,11 +60,24 @@ export interface WorkDetail extends WorkSummary {
 export interface ImportStatus { id: string; name: string; state: "running" | "done" | "failed"; work_id: string | null; error: { code: string } | null }
 /** いま動いている・利用者を待っている作業（どの画面からでも見える）。 */
 export interface ActivityItem {
-  kind: "import" | "narration" | "analysis" | "m4b" | "voice"; id: string; title: string;
+  kind: "import" | "narration" | "analysis" | "m4b" | "voice" | "autocast"; id: string; title: string;
   state: "running" | "paused" | "failed" | "waiting_choice"; progress: number | null;
   work_id?: string; draft_id?: string; phase?: string; stopping?: boolean; error?: { code: string; message?: string } | null;
 }
 export interface Activity { items: ActivityItem[]; running: number; attention: number }
+/** おまかせ配役（主な人物の声をサーバーがまとめて作って割り当てる。既に声のある人物には触らない）。 */
+export interface Autocast {
+  state: "none" | "running" | "stopping" | "done" | "failed" | "interrupted";
+  phase: "" | "narrator" | "profiling" | "voicing";
+  done: number; total: number;
+  /** いま作っている人物の名前（無ければ空）。 */
+  now: string;
+  made: { character_id: string; name: string; cv_id: string; cv_name: string }[];
+  skipped: { character_id: string; name: string; reason: "shared_name" | "voice_failed" | "stopped" | string }[];
+  /** まだ声が無く、対象になる主な人物の数。 */
+  targets: number;
+  error: { code: string } | null;
+}
 export interface VoiceList { source: "fake" | "default" | "browser"; voices: { id: string; name: string; cv_id?: string }[]; default: string }
 export interface GenerateBody { scope: Scope; rebuild_line?: string; edit?: { chapter: number; revision: string; line: string; voice_id?: string; reset?: boolean }; voice_id?: string; batch_size?: number; pause_ms?: number }
 export interface UiPrefs { expert: boolean; locale: string; narrator_voice_id: string; /** 話者の判定に使う LLM の alias。空なら ControlDeck の既定。 */ llm_model: string }
@@ -112,6 +125,7 @@ export interface Backend {
   narration?(id: string, body: Narration): Promise<WorkDetail>;
   generate(id: string, body: GenerateBody): Promise<WorkDetail>;
   stop(id: string): Promise<WorkDetail>;
+  autocast?: { get(id: string): Promise<Autocast>; start(id: string, body?: { max_people?: number }): Promise<Autocast>; stop(id: string): Promise<Autocast> };
   audioUrl?(id: string, index: number): string;
   m4bUrl?(id: string): string;
   speaker?: Speaker;
@@ -154,6 +168,11 @@ export function createRestBackend(): Backend {
     narration: (id, body) => api.put(`${work(id)}/narration`, body),
     generate: (id, body) => api.post(`${work(id)}/generate`, body),
     stop: (id) => api.post(`${work(id)}/stop`),
+    autocast: {
+      get: (id) => api.get(`${work(id)}/autocast`),
+      start: (id, body = {}) => api.post(`${work(id)}/autocast`, body),
+      stop: (id) => api.post(`${work(id)}/autocast/stop`),
+    },
     audioUrl: (id, index) => api.url(`${work(id)}/chapters/${index}/audio`),
     m4bUrl: (id) => api.url(`${work(id)}/m4b`),
     cast: createRestCast(api),

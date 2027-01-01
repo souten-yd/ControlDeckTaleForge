@@ -2,7 +2,8 @@
  *  ファイルは読むだけで、通信は 1 つもしない。声はブラウザの読み上げ（Web Speech API）で、
  *  「作る」の進み具合は見本（束ごとに時間を置いて進める）。 */
 import { connectHost, createPrefs, ForgeError } from "@forge/kit";
-import type { ActivityItem, Backend, ChapterState, GenerateBody, Progress, Scope, Speaker, UiPrefs, VoiceList, WorkDetail, WorkSummary } from "../api";
+import type { CastRow } from "../cv/api";
+import type { ActivityItem, Autocast, Backend, ChapterState, GenerateBody, Progress, Scope, Speaker, UiPrefs, VoiceList, WorkDetail, WorkSummary } from "../api";
 import { attentionItems, cleanTitle, guessTitle, importBytes } from "../core/book";
 import { ImportFailure, type Book, type Utterance } from "../core/types";
 import { splitBook } from "../core/utterances";
@@ -206,7 +207,50 @@ export function createDemoBackend(): Backend {
     return { book: work.book, utterances: work.per.flat(), sample: work.sample, rate: work.counted && work.spent > 0 ? work.spent / work.counted : null };
   });
   const cv = createDemoCv(cast);
+  // おまかせ配役の見本。本番と同じ形の答えを返し、声は試し版の CV スタジオの口で 1 人ずつ作る（サーバー役が続けて進める）。
+  const casts = new Map<string, Autocast & { stop: boolean }>();
+  const castTargets = async (id: string) => castDone(id) ? (await cv.castVoices(id)).characters.filter((row) => row.lines > 0 && !row.cv) : [];
+  const castDone = (id: string) => cast.overview(id).state === "succeeded";
+  const castStatus = async (id: string): Promise<Autocast> => {
+    get(id);
+    const { stop: _stop, ...now } = casts.get(id) ?? { state: "none" as const, phase: "" as const, done: 0, total: 0, now: "", made: [], skipped: [], targets: 0, error: null, stop: false };
+    return { ...now, made: [...now.made], skipped: [...now.skipped], targets: now.state === "running" || now.state === "stopping" ? now.targets : Math.min(24, (await castTargets(id)).length) };
+  };
+  async function runCast(id: string, people: CastRow[]): Promise<void> {
+    const job = casts.get(id)!;
+    for (const person of people) {
+      if (job.stop) { job.skipped.push({ character_id: person.id, name: person.name, reason: "stopped" }); continue; }
+      Object.assign(job, { phase: "voicing", now: person.name });
+      try {
+        let draft = await cv.startDraft({ method: "description", description: `${person.name}に合う、聞き取りやすい声。`, name: `${person.name}の声` });
+        while (draft.state === "running") { await sleep(250); draft = await cv.draft(draft.id); }
+        draft = await cv.saveDraft(draft.id, { name: `${person.name}の声`, assign_to: { work_id: id, character_id: person.id } });
+        while (draft.state === "saving") { await sleep(150); draft = await cv.draft(draft.id); }
+        if (draft.state !== "saved" || !draft.cv_id) throw new Error("voice_failed");
+        job.made.push({ character_id: person.id, name: person.name, cv_id: draft.cv_id, cv_name: `${person.name}の声` });
+      } catch { job.skipped.push({ character_id: person.id, name: person.name, reason: "voice_failed" }); }
+      job.done += 1;
+    }
+    Object.assign(job, { state: job.stop ? "interrupted" : "done", phase: "", now: "", stop: false });
+  }
   return {
+    autocast: {
+      get: castStatus,
+      async start(id, body = {}) {
+        get(id);
+        if (casts.get(id)?.state === "running" || casts.get(id)?.state === "stopping") fail("busy", 409);
+        const people = (await castTargets(id)).slice(0, Math.max(1, Math.min(24, body.max_people ?? 8)));
+        if (!people.length) fail("nothing_to_cast", 409);
+        casts.set(id, { state: "running", phase: "profiling", done: 0, total: people.length, now: "", made: [], skipped: [], targets: people.length, error: null, stop: false });
+        void runCast(id, people);
+        return castStatus(id);
+      },
+      async stop(id) {
+        const job = casts.get(id);
+        if (job && job.state === "running") Object.assign(job, { state: "stopping", stop: true });
+        return castStatus(id);
+      },
+    },
     demo: true,
     host,
     cast,
@@ -222,6 +266,11 @@ export function createDemoBackend(): Backend {
         if (d.state === "generating" || d.state === "paused" || d.state === "failed") {
           items.push({ kind: "narration", id: work.id, work_id: work.id, title: work.title, state: d.state === "generating" ? "running" : d.state,
             progress: d.progress.utterances_target ? d.progress.utterances_done / d.progress.utterances_target : null, error: d.progress.error });
+        }
+        const casting = casts.get(work.id);
+        if (casting && (casting.state === "running" || casting.state === "stopping")) {
+          items.push({ kind: "autocast", id: `autocast-${work.id}`, work_id: work.id, title: work.title, state: "running", phase: casting.phase,
+            progress: casting.total ? casting.done / casting.total : null });
         }
         const analysis = cast.overview(work.id).state;
         if (analysis === "running" || analysis === "queued" || analysis === "interrupted" || analysis === "failed") {

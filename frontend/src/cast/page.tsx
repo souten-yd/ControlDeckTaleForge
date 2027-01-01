@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Badge, Button, Field, Notice, Progress, Row, Sheet, Stack, Tabs, TextInput, t, useLocale } from "@forge/kit";
 import { backend, type WorkDetail } from "../api";
 import { AnalysisCard } from "./analysis";
+import { AutoCast } from "../tale/autocastcard";
 import { LinesTab } from "./lines";
 import { PeopleTab } from "./people";
 import { cast, castDone, castRunning, chooseSeries, closeCast, closeSeries, createSeries, setTab, syncLedger } from "./state";
@@ -23,6 +24,7 @@ export function CastPage({ work }: { work: WorkDetail }) {
       </div>
       {backend().demo && <Notice tone="info">{t("cast.demo")}</Notice>}
       <div className={ready ? undefined : "tf-narrow"}><AnalysisCard /></div>
+      {ready && <AutoCast workId={work.id} primary />}
       {ready && (
         <>
           <Tabs label={t("cast.tabs")} value={tab} onChange={setTab}

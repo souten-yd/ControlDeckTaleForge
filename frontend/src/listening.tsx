@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type CSSProperties, type RefObject } from "react";
 import { describeError, t, toast } from "@forge/kit";
 import { backend, type ChapterScript, type Listening, type ListeningPoint, type WorkDetail } from "./api";
 import { app, play } from "./state";
@@ -18,11 +18,21 @@ function persist(id: string, patch: Listening) {
     .catch(error => { toast(describeError(error), "danger"); });
 }
 
+const PlayGlyph = () => <svg viewBox="0 0 32 32" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M9 5l18 11-18 11Z" /></svg>;
+
+/** 本の主の操作「聴く」。聴きかけなら続きから、まだなら最初のできた章から。 */
 export function Resume({ work }: { work: WorkDetail }) {
+  if (!backend().script) return null;
   const p = work.listening?.position;
-  if (!p || !backend().script || work.chapters[p.chapter]?.state !== "done") return null;
-  return <button className="tf-resume" data-tf-resume onClick={() => play(p.chapter, p)}>
-    <b>▶　{t(p.book_end ? "read.again" : "read.resume")}</b><span>{work.chapters[p.chapter].title} · {clock(p.seconds)}</span>
+  if (p && work.chapters[p.chapter]?.state === "done") {
+    return <button type="button" className="tf-gold tf-resume" data-tf-resume onClick={() => play(p.chapter, p)}>
+      <PlayGlyph /><b>{t(p.book_end ? "read.again" : "read.resume")}</b><span>{work.chapters[p.chapter].title} · {clock(p.seconds)}</span>
+    </button>;
+  }
+  const first = work.chapters.find(c => c.state !== "empty");
+  if (p || first?.state !== "done") return null;
+  return <button type="button" className="tf-gold tf-resume" data-tf-listen onClick={() => play(first.index)}>
+    <PlayGlyph /><b>{t("read.listen")}</b><span>{first.title}</span>
   </button>;
 }
 
@@ -46,10 +56,10 @@ export function Immersive() {
       document.removeEventListener("keydown", escape);
     };
   }, []);
-  return <button className="tf-expand" data-tf-full aria-pressed={!!full} onClick={full ? exit : enter}>
+  return <button type="button" className="tf-expand" data-tf-full aria-pressed={!!full} onClick={full ? exit : enter}>
     <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
       <path d={full ? "M2 8h6V2M16 2v6h6M2 16h6v6M16 22v-6h6" : "M2 9V2h7M15 2h7v7M2 15v7h7M15 22h7v-7"}/>
-    </svg>{t(full ? "read.exit" : "read.full")}
+    </svg><span>{t(full ? "read.exit" : "read.full")}</span>
   </button>;
 }
 
@@ -190,14 +200,44 @@ export function Controls({ work, index, audio, script, next, autoStart }: {
     const timer = window.setInterval(tick, 1000);
     return () => clearInterval(timer);
   }, [until]);
+  // 下からの板は、見出しをつまんで下へ引くと閉じる（指に付いて動く。離した位置が浅ければ戻る）。
+  const drawer = useRef<HTMLDivElement>(null);
+  const pull = useRef<{ y: number; id: number } | null>(null);
+  const drag = {
+    onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.target instanceof Element && e.target.closest("button")) return;
+      pull.current = { y: e.clientY, id: e.pointerId };
+      e.currentTarget.setPointerCapture(e.pointerId);
+      if (drawer.current) drawer.current.style.transition = "none";
+    },
+    onPointerMove: (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (pull.current?.id !== e.pointerId || !drawer.current) return;
+      drawer.current.style.setProperty("--tf-pull", Math.max(0, e.clientY - pull.current.y) + "px");
+    },
+    onPointerUp: (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (pull.current?.id !== e.pointerId) return;
+      const moved = e.clientY - pull.current.y;
+      pull.current = null;
+      if (drawer.current) { drawer.current.style.transition = ""; drawer.current.style.removeProperty("--tf-pull"); }
+      if (moved > 70) show(null);
+    },
+    onPointerCancel: () => { pull.current = null; if (drawer.current) { drawer.current.style.transition = ""; drawer.current.style.removeProperty("--tf-pull"); } },
+  };
+  useEffect(() => {
+    // 目次は、いまの章が見える位置から始める（長い本でも探さなくてよい）。
+    const box = drawer.current;
+    const now = panel === "chapters" ? box?.querySelector<HTMLElement>('[aria-current="true"]') : null;
+    if (box && now) box.scrollTop = now.offsetTop - box.clientHeight / 2;
+  }, [panel]);
   const timer = until > 0 ? clock(Math.ceil((until - now) / 1000)) : until === -1 ? t("read.end") : "";
   return <div className="tf-console">
-    {panel && <div className="tf-drawer" data-tf-panel={panel}>
-      <div className="tf-drawer-head"><b>{t(`read.${panel}`)}</b><button onClick={() => show(null)}>{t("fk.close")}</button></div>
+    {panel && <div className="tf-scrim" onClick={() => show(null)} />}
+    {panel && <div className="tf-drawer" data-tf-panel={panel} role="group" aria-label={t(`read.${panel}`)} ref={drawer}>
+      <div className="tf-drawer-head" {...drag}><i aria-hidden="true" /><b>{t(`read.${panel}`)}</b><button type="button" onClick={() => show(null)}>{t("fk.close")}</button></div>
       {panel === "chapters" ? <>
         <button data-tf-start disabled={first?.state !== "done"} onClick={() => first && go(first.index)}>↤　{t("read.start")}</button>
         {work.chapters.map(c => <button key={c.index} disabled={c.state !== "done"} aria-current={index === c.index}
-          onClick={() => go(c.index)}>{c.title}</button>)}
+          onClick={() => go(c.index)}><i aria-hidden="true">{String(c.index + 1).padStart(2, "0")}</i><span>{c.title}</span></button>)}
       </> : panel === "marks" ? <>
         <button data-tf-add-mark disabled={marks.length >= 200} onClick={() => {
           const mark = point(audio.current!);
@@ -227,7 +267,7 @@ export function Controls({ work, index, audio, script, next, autoStart }: {
         <label>{t("read.continuous")}<input type="checkbox" checked={continuous} onChange={e => save({ continuous: e.target.checked })}/></label>
       </>}
     </div>}
-    <div className="tf-seek"><time>{clock(elapsed)}</time><input type="range" min={0} max={duration} step={.1}
+    <div className="tf-seek" style={{ "--tf-played": duration ? Math.min(1, elapsed / duration) : 0 } as CSSProperties}><time>{clock(elapsed)}</time><input type="range" min={0} max={duration} step={.1}
       aria-label={t("read.seek")} value={Math.min(duration, elapsed)} onChange={e => jump(+e.target.value)}/>
       <time>−{clock((duration - elapsed) / speed)}</time></div>
     <div className="tf-transport">
@@ -238,7 +278,9 @@ export function Controls({ work, index, audio, script, next, autoStart }: {
       <button disabled={next === undefined} aria-label={t("script.next")} onClick={() => next !== undefined && go(next)}><TransportIcon kind="next"/></button>
     </div>
     <div className="tf-tools">{(["chapters","marks","settings"] as const).map(key =>
-      <button key={key} data-tf-tool={key} aria-expanded={panel === key} onClick={() => show(panel === key ? null : key)}>
+      <button key={key} type="button" data-tf-tool={key} aria-expanded={panel === key} onClick={() => show(panel === key ? null : key)}>
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d={key === "chapters" ? "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" : key === "marks" ? "M7 4h10v16l-5-4-5 4Z" : "M4 8h9M17 8h3M4 16h3M11 16h9M15 5.5v5M9 13.5v5"} /></svg>
         {t(`read.${key}`)}{key === "settings" ? " · " + (timer || speed + "×") : key === "marks" && marks.length > 0 ? " · " + marks.length : ""}
       </button>)}</div>
   </div>;

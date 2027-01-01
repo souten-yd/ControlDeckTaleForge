@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { expertStore, MiniProgress, setExpert, setLocale, Shell, t, useLocale, type NavItem } from "@forge/kit";
+import { useEffect } from "react";
+import { expertStore, MiniProgress, setExpert, setLocale, t, useLocale, type NavItem } from "@forge/kit";
 import { backend } from "./api";
 import "./cast/messages";
 import { FixSheet } from "./cast/lines";
@@ -14,7 +15,12 @@ import { CvStudio } from "./cv/studio";
 import { ActivityView, LibraryView, PageError, SettingsView } from "./library";
 import "./messages";
 import { AttentionSheet, RenameSheet } from "./sheets";
-import { app, isRunning, navigate, reloadAll, stop, type View } from "./state";
+import { app, isRunning, listeningChapter, navigate, reloadAll, stop, type View } from "./state";
+import { autocast, loadAutocast } from "./tale/autocast";
+import { connectHostShell } from "./hostshell";
+import { ScriptPlayer } from "./script";
+import "./tale/messages";
+import { TaleShell } from "./tale/shell";
 
 /** 試し版では「状況」に開発の状況を出す。 */
 let statusView: (() => ReactNode) | null = null;
@@ -48,12 +54,25 @@ function App() {
       job={{ id: `cast-${work.id}`, title: t("cast.run.title", { i: analysisProgress(analysis).step, n: analysisProgress(analysis).steps, stage: t(`cast.stage.${analysis.stage || "cast"}`) }),
         state: "running", cancelRequested: stopAsked || Boolean(analysis.stop_requested), progress: analysisProgress(analysis).value }} />
   ) : undefined;
+  // 聴いている章は、ほかの画面へ移っても鳴り続ける（同じ部品を、舞台か下の小さな帯として出す）。
+  const playing = app.use((state) => state.playing);
+  const playerOpen = app.use((state) => state.playerOpen);
+  const listening = listeningChapter(work, playing);
+  const stage = listening !== null && playerOpen && view === "create" && !studioOpen && !castOpen;
+  // おまかせ配役もサーバーの仕事。開き直した画面は、状況の一覧から続きを拾う。
+  const casting = activity?.items.some((item) => item.kind === "autocast" && item.work_id === work?.id && item.state === "running");
+  useEffect(() => { if (casting && work && autocast.get().workId !== work.id) void loadAutocast(work.id); }, [casting, work?.id]);
   return (
-    <Shell title="TaleForge" nav={nav} current={view === "settings" ? null : view} onNavigate={navigate}
-      settingsActive={view === "settings"} onSettings={() => navigate(view === "settings" ? "create" : "settings")} mini={mini}>
-      {!studioOpen && view !== "create" && <PageError />}
+    <TaleShell nav={nav} current={view === "settings" ? null : view} onNavigate={navigate} stage={stage}
+      settingsActive={view === "settings"} onSettings={() => navigate(view === "settings" ? "create" : "settings")}
+      docked={stage ? 0 : (listening !== null ? 1 : 0) + (mini ? 1 : 0)}
+      dock={<>
+        {work && listening !== null && <ScriptPlayer key={work.id + listening} work={work} index={listening} mini={!stage} />}
+        {!stage && mini}
+      </>}>
+      {!stage && !studioOpen && view !== "create" && <PageError />}
       {studioOpen && <CvStudio />}
-      {!studioOpen && view === "create" && <CreateView />}
+      {!stage && !studioOpen && view === "create" && <CreateView />}
       {!studioOpen && view === "library" && <LibraryView />}
       {!studioOpen && view === "activity" && (statusView ? statusView() : <ActivityView />)}
       {!studioOpen && view === "settings" && <SettingsView />}
@@ -63,7 +82,7 @@ function App() {
       <SeriesSheet />
       <CvSheet />
       <CvPicker />
-    </Shell>
+    </TaleShell>
   );
 }
 
@@ -73,6 +92,7 @@ export function boot(options: { status?: () => ReactNode } = {}): void {
   if (!container) return;
   statusView = options.status ?? null;
   const { host, prefs } = backend();
+  connectHostShell(host);
   if (container.dataset.startView === "settings") app.set({ view: "settings" });
 
   // エキスパートと言語はサーバー側の好みに覚える（不透明 origin の枠ではブラウザに何も残せない）。
@@ -94,6 +114,10 @@ export function boot(options: { status?: () => ReactNode } = {}): void {
   void host.ready.then(() => {
     container.setAttribute("aria-busy", "false");
     document.getElementById("skeleton")?.remove();
-    void reloadAll();
+    // 本があれば、開いた最初の画面は本棚（聴く・続きを作るの入口）。作っている最中の本があるときは「作る」のまま。
+    void reloadAll().then(() => {
+      const state = app.get();
+      if (state.view === "create" && state.works.length > 0 && !isRunning(state.work) && !state.importing) navigate("library");
+    });
   });
 }
