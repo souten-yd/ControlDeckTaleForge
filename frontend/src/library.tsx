@@ -167,19 +167,23 @@ function LlmField() {
   const llm = app.use((state) => state.llm);
   if (!llm) return null;
   const picked = llm.models.find((model) => model.alias === llm.selected);
+  const best = llm.models.find((model) => model.alias === llm.recommended);
   const label = (model: (typeof llm.models)[number]) =>
-    [model.display_name, t(model.loaded ? "llm.loaded" : "llm.stopped"), contextText(model.context_tokens)].filter(Boolean).join(t("list.dot"));
+    [model.display_name, model.accuracy ? t("llm.accuracy", { n: Math.round(model.accuracy * 1000) / 10 }) : "", t(model.loaded ? "llm.loaded" : "llm.stopped"), contextText(model.context_tokens)].filter(Boolean).join(t("list.dot"));
   return (
     <Field label={t("llm.title")} hint={t("llm.hint")}>
       <Stack gap={2}>
         {llm.removed && <Notice tone="warn"><span data-tf-llm-removed>{t("llm.removed", { name: llm.removed })}</span></Notice>}
         {llm.models.length > 0 ? (
           <Select aria-label={t("llm.title")} data-tf-llm value={llm.selected} onChange={(alias) => void chooseLlm(alias)}
-            options={[{ value: "", label: t("llm.default") }, ...llm.models.map((model) => ({ value: model.alias, label: label(model) }))]} />
+            options={[{ value: "", label: best ? t("llm.auto", { name: best.display_name }) : t("llm.default") }, ...llm.models.map((model) => ({ value: model.alias, label: label(model) }))]} />
         ) : (
           <Notice tone="info" actions={<Button size="sm" onClick={() => void reloadLlm()}>{t("fk.refresh")}</Button>}>
             {t(llm.reason === "not_configured" ? "llm.unavailable.outside" : "llm.unavailable")}{llm.selected ? t("llm.unavailable.kept", { name: llm.selected }) : ""}
           </Notice>
+        )}
+        {picked && best && picked !== best && (best.accuracy ?? 0) > (picked.accuracy ?? 0) && (
+          <Notice tone="info" actions={<Button size="sm" data-tf-llm-best onClick={() => void chooseLlm("")}>{t("llm.useBest")}</Button>}>{t("llm.better", { name: best.display_name })}</Notice>
         )}
         {picked && !picked.loaded && <p className="fk-hint">{t("llm.wakeHint")}</p>}
         {picked && !picked.thinking && <p className="fk-hint">{t("llm.noThinking")}</p>}

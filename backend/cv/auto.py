@@ -72,7 +72,7 @@ def make_narrator(cv, session) -> str:
 
 class AutoCast:
     """`narrator(work_id)` -> the voice in use or ""; `set_narrator(voice_id)` keeps the one made here;
-    `llm()` -> the model alias the user chose; `busy(work_id)` -> narration or an export is using the cast now."""
+    `llm(authorization)` -> the model alias the user chose, or the best measured one; `busy(work_id)` -> narration or an export is using the cast now."""
 
     def __init__(self, cv, store, *, narrator, set_narrator, llm, busy):
         self.cv, self.store, self.owner = cv, store, cv.owner
@@ -172,7 +172,7 @@ class AutoCast:
         """A caption per person. Without an answer from the LLM the rhythm of the lines decides: casting goes on."""
         cv, out, usable = self.cv, {}, True
         ai = cv.speakers.ai if cv.fake else HostAI(
-            cv.settings.host_url, session.host_job.authorization, transport=cv._host_transport, model=self.llm() or profile.MODEL)
+            cv.settings.host_url, session.host_job.authorization, transport=cv._host_transport, model=self.llm(session.host_job.authorization()) or profile.MODEL)
         try:
             for p in people:
                 if stopped():

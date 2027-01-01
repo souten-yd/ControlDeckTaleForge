@@ -82,7 +82,7 @@ class PrefsIn(BaseModel):
     expert: bool | None = None
     locale: str | None = Field(default=None, max_length=5)
     narrator_voice_id: str | None = Field(default=None, max_length=200)
-    llm_model: str | None = Field(default=None, max_length=96)   # alias of a local LLM of ControlDeck; "" = its default
+    llm_model: str | None = Field(default=None, max_length=96)   # alias of a local LLM of ControlDeck; "" = the best measured one
 
 
 def create_app(settings: Settings, store: Store | None = None,
@@ -108,8 +108,9 @@ def create_app(settings: Settings, store: Store | None = None,
             # The model the user chose (settings). Read the list once with the job's credential: a model that is gone
             # falls back to the default, one that cannot think is never asked to, a stopped one is woken by the Host.
             choice = ws.llm_choice(job.authorization() if job else None)
-            picked = next((m for m in choice["models"] if m["alias"] == choice["selected"]), None)
-            alias = choice["selected"] if picked or choice["source"] != "host" else ""
+            wanted = choice["selected"] or choice["recommended"]
+            picked = next((m for m in choice["models"] if m["alias"] == wanted), None)
+            alias = wanted if picked or choice["source"] != "host" else ""
             loaded = picked["loaded"] if picked else (any(m["loaded"] for m in choice["models"]) if choice["source"] == "host" else None)
             host = HostAI(settings.host_url, job.authorization, transport=ws._host_transport, model=alias or None,
                           thinking_supported=picked["thinking"] if picked else True,
@@ -136,7 +137,7 @@ def create_app(settings: Settings, store: Store | None = None,
     ws.make_narrator_fn = lambda job: make_narrator(cv, cv.session_of(job))
     auto = AutoCast(cv, store, narrator=lambda w: ws.work_prefs(w)["voice_id"] or ws.default_voice(),
                     set_narrator=lambda v: ws.set_ui_prefs({"narrator_voice_id": v}),
-                    llm=lambda: ws.ui_prefs()["llm_model"], busy=ws.busy)
+                    llm=lambda auth: (lambda c: c["selected"] or c["recommended"])(ws.llm_choice(auth)), busy=ws.busy)
     app.state.autocast = auto
     ws.casting_fn = auto.running
 

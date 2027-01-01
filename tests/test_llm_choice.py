@@ -134,6 +134,29 @@ class Choosing(Base):
         self.assertEqual({b.get("model") for b in self.host.completes}, {"qwen4-35b-a3b"})
         self.assertTrue(any(b["thinking"] for b in self.host.completes))
 
+    def test_with_nothing_chosen_the_best_measured_model_is_used_and_a_choice_still_wins(self):
+        from unittest import mock
+        from backend.speakers import models
+        with mock.patch.object(models, "MEASURED", ((r"small", 0.95), (r"qwen4", 0.9))):
+            got = self.c.get("/api/llm-models", headers=HEAD).json()
+            self.assertEqual((got["selected"], got["recommended"], [m["accuracy"] for m in got["models"]]), ("", "small-4b", [0.9, 0.95]))
+            self.run_all()
+            self.assertEqual({b.get("model") for b in self.host.completes}, {"small-4b"})
+            self.host.completes.clear()
+            self.choose("qwen4-35b-a3b")
+            self.c.post(f"/api/works/{self.wid}/speakers/analysis", json={"fresh": True}, headers=HEAD)
+            self.sv.wait(self.wid)
+            self.assertEqual({b.get("model") for b in self.host.completes}, {"qwen4-35b-a3b"})
+
+    def test_a_model_nobody_measured_is_not_recommended(self):
+        from unittest import mock
+        from backend.speakers import models
+        row = {"alias": "new-9b", "display_name": "New 9B", "loaded": True}
+        with mock.patch.object(models, "MEASURED", ((r"known", 0.9),)):
+            self.assertEqual(models.recommend([row]), "")
+            self.assertIsNone(models.accuracy(row))
+            self.assertEqual(models.recommend([row, {**row, "alias": "known-1", "loaded": False}]), "known-1")
+
     def test_without_a_readable_list_the_run_uses_what_was_saved_or_the_default(self):
         self.host.models_status = 404                       # a Host older than the model list
         got = self.c.get("/api/llm-models", headers=HEAD).json()

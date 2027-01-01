@@ -288,8 +288,8 @@ export function createDemoBackend(): Backend {
     },
     prefs: createPrefs<UiPrefs>({ defaults: saved, load: async () => saved, save: async (value) => { saved = { ...value }; } }),
     // 試し版は LLM を呼ばない。選ぶ欄の形だけを見せる（見本の 2 つ）。
-    llmModels: async () => ({ source: "demo", selected: saved.llm_model, removed: null, reason: null, models: [
-      { alias: "sample-large", display_name: "見本の LLM（大）", runtime: "llama.cpp", loaded: true, thinking: true, vision: false, context_tokens: 131072 },
+    llmModels: async () => ({ source: "demo", selected: saved.llm_model, recommended: "sample-large", removed: null, reason: null, models: [
+      { alias: "sample-large", display_name: "見本の LLM（大）", runtime: "llama.cpp", loaded: true, thinking: true, vision: false, context_tokens: 131072, accuracy: 0.95 },
       { alias: "sample-small", display_name: "見本の LLM（小）", runtime: "strata", loaded: false, thinking: false, vision: false, context_tokens: 32768 },
     ] }),
     async voices(): Promise<VoiceList> {
