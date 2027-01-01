@@ -367,7 +367,7 @@ class SpeakerService:
         att = k + int(0.12 * n) + 1
         plan = {
             "cast": ("K1,K3", k + k + 4), "attribution": ("C5_", att * cfg.rounds),
-            "style": ("C8_", att * cfg.rounds + (k if cfg.second else 0) + int(0.05 * n)), "disguise": ("D_", 3 * w + 2 + n // 10 + 1),
+            "style": ("C8_", att * cfg.rounds + int(0.05 * n)), "disguise": ("D_", 3 * w + 2 + n // 10 + 1),
             "tracking": ("T_", 2 * runs + int(0.3 * n)) if cfg.tracking else ("T_", 0),
         }
         out, total, unknown = [], 0.0, False

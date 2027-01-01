@@ -193,21 +193,11 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
     return res, cast, hist
 
 
-def second_reading(call, chunks: list, cast: list, par: int, stage: str = "C8_second") -> dict:
-    """The same lines read once by another model. Two models err in different places: where they agree almost every line
-    is right, and most of the wrong ones are among the few on which they differ (docs/06 section 3)."""
-    rows = ql2(call, chunks, cast, par, system=P.QL2_NEW, stage=stage)
-    for r in rows.values():
-        if r["speaker"] not in SPECIAL:
-            r["speaker"] = C.resolve(cast, r["speaker"].removeprefix("NEW:")) or "UNKNOWN"
-    return {q: r for q, r in rows.items() if r["speaker"] != "UNKNOWN"}
-
-
 SPLIT_CONF = 0.85        # a line two readings disagree on is never "sure", unless the closer look agrees with the later one
 
 
 def settle(call, doc: D.Doc, cast: list, others: list, rows: dict, fixed: dict, par: int, stage: str = "C8_settle") -> dict:
-    """`rows`: the reading we keep; `others`: other readings of the same lines (without how people speak, by another model).
+    """`rows`: the reading we keep; `others`: other readings of the same lines (the first pass, by another model when there is one).
     Where one of them disagrees, or the line calls the very person it is given to, a closer look (thinking, with the
     candidates named) decides. Changes `rows`; returns counts."""
     cur, who = {q: r["speaker"] for q, r in rows.items()}, {c["name"]: c for c in cast}

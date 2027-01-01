@@ -193,7 +193,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
     for (const q of v.quotes) runs.set(q.run, (runs.get(q.run) ?? 0) + 1);
     const long = [...runs.values()].filter((size) => size >= 3).length;
     const att = k + Math.floor(0.12 * n) + 1;
-    const calls: Record<string, number> = { cast: 2 * k + 4, attribution: att, style: att + k + Math.floor(0.05 * n), disguise: 3 * k + 2 + Math.floor(n / 10) + 1, tracking: tracking ? 2 * long + Math.floor(0.3 * n) : 0 };
+    const calls: Record<string, number> = { cast: 2 * k + 4, attribution: att, style: att + Math.floor(0.05 * n), disguise: 3 * k + 2 + Math.floor(n / 10) + 1, tracking: tracking ? 2 * long + Math.floor(0.3 * n) : 0 };
     // 1 回でも走らせた後は「この機械の実測」がある（試し版では 1 回の呼び出しを 7 秒とみなす）。
     const measured = [...store.values()].some((work) => work.run?.state === "succeeded");
     let total = 0, unknown = false;

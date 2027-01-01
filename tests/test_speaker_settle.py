@@ -67,16 +67,16 @@ class Settle(unittest.TestCase):
 
 class Second(unittest.TestCase):
     def setUp(self):
-        self.saved, models.MEASURED = models.MEASURED, ((r"alpha", .97), (r"beta", .96), (r"gamma", .91))
+        self.saved, models.MEASURED = models.MEASURED, ((r"alpha", .97, 500), (r"beta", .96, 100), (r"gamma", .91, 50), (r"slow", .98, 900))
 
     def tearDown(self):
         models.MEASURED = self.saved
 
-    def test_the_best_measured_other_family(self):
-        ms = [{"alias": a, "display_name": a, "loaded": False} for a in ("alpha-1", "alpha-2", "gamma", "beta", "delta")]
+    def test_the_quickest_good_measured_other_family(self):
+        ms = [{"alias": a, "display_name": a, "loaded": False} for a in ("alpha-1", "alpha-2", "gamma", "slow", "beta", "delta")]
         self.assertEqual(models.second(ms, "alpha-1")["alias"], "beta")
         self.assertEqual(models.second(ms, "beta")["alias"], "alpha-1")
-        self.assertEqual(models.second(ms, "delta")["alias"], "alpha-1")
+        self.assertEqual(models.second(ms, "delta")["alias"], "beta")
         self.assertIsNone(models.second(ms[:2], "alpha-1"))
         self.assertIsNone(models.second(ms, "gone"))
 

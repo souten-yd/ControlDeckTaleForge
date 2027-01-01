@@ -18,6 +18,7 @@ from .ai import AI, AIContextExceeded, AIEmptyAnswer, AIError, AIUnavailable, Ne
 MAX_TOKENS = 8192
 THINK_TIMEOUT, PLAIN_TIMEOUT = 300, 120
 WAIT_LIMIT = 6 * 3600       # seconds one call may wait for a machine that cannot answer
+SECOND_WAIT_LIMIT = 600     # the second reader is a help: a model that does not start is given up after this, not after hours
 MIN_WAIT = 1.0              # never ask again sooner than this, whatever the Host advised
 # A thinking call whose answer body is empty (it spent the whole budget thinking) is sent ONCE again with thinking off
 # (2026-12-20 measured on the game PC: a larger budget of 8192 was also spent entirely on thinking, so it does not help).
@@ -58,12 +59,12 @@ class Caller:
         return {"retry_in_sec": max(0, round(w["until"] - now)), "reason": w["code"], "attempt": w["attempt"],
                 "waited_sec": round(max(now - x["since"] for x in ws)), "limit_sec": round(self.wait_limit)}
 
-    def _wait(self, e: AIError, attempt: int, started: float) -> None:
+    def _wait(self, e: AIError, attempt: int, started: float, limit: float) -> None:
         """Sleep before asking again (raises `e` when waiting cannot help or the limit is spent; Stopped on stop)."""
         advised = getattr(e, "retry_after", None)
         delay = min(MAX_ONE_WAIT, max(MIN_WAIT, advised)) if advised is not None else min(60.0, self.backoff * 2 ** (attempt - 1))
         now = time.monotonic()
-        if now - started + delay > self.wait_limit:
+        if now - started + delay > limit:
             raise e
         tid = threading.get_ident()
         with self._lock:
@@ -85,7 +86,7 @@ class Caller:
                     raise Stopped() from e
                 if not e.retryable or (isinstance(e, AIUnavailable) and not e.transient):
                     raise
-                self._wait(e, attempt, started)
+                self._wait(e, attempt, started, min(self.wait_limit, SECOND_WAIT_LIMIT) if ai else self.wait_limit)
 
     def second_reader(self):
         """The same door with another model behind it (None when the run has only one): its answers are cached apart."""
