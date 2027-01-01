@@ -72,12 +72,12 @@ class Caller:
         if self.stop.wait(delay):
             raise Stopped()
 
-    def _send(self, messages, max_tokens: int, thinking: bool, started: float):
+    def _send(self, messages, max_tokens: int, thinking: bool, started: float, ai=None):
         """One call to the model; waits and asks again when the machine cannot answer (see the module doc)."""
         attempt = 0
         while True:
             try:
-                return self.ai.complete(messages, max_tokens=max_tokens, thinking=thinking,
+                return (ai or self.ai).complete(messages, max_tokens=max_tokens, thinking=thinking,
                                         timeout_seconds=THINK_TIMEOUT if thinking else PLAIN_TIMEOUT)
             except AIError as e:
                 attempt += 1
@@ -86,6 +86,11 @@ class Caller:
                 if not e.retryable or (isinstance(e, AIUnavailable) and not e.transient):
                     raise
                 self._wait(e, attempt, started)
+
+    def second_reader(self):
+        """The same door with another model behind it (None when the run has only one): its answers are cached apart."""
+        other = getattr(self.ai, "second", None)
+        return SecondReader(self, other) if other is not None else None
 
     def degraded(self) -> dict:
         """What was done to keep the run going (for the record and the screen): counts only, never book text."""
@@ -101,12 +106,12 @@ class Caller:
             setattr(self, field, getattr(self, field) + 1)
 
     def __call__(self, stage: str, system: str, user: str, *, max_tokens: int = 900, thinking: bool = False,
-                 label: str = "", splittable: bool = False) -> str:
+                 label: str = "", splittable: bool = False, ai=None) -> str:
         """`splittable`: the caller can halve its chunk, so a request that cannot be answered as it is (too long for the
         context, or empty) raises NeedsSplit for it to divide. Otherwise such a request is left "not judged": it returns
         an empty answer (never sent again, never cached) and is counted, so one chunk never stops the whole run."""
         try:
-            reply = self._call(stage, system, user, max_tokens=max_tokens, thinking=thinking, label=label)
+            reply = self._call(stage, system, user, max_tokens=max_tokens, thinking=thinking, label=label, ai=ai)
             # Some models echo the schema separator literally. Preserve the raw reply in the cache.
             return reply.replace("<TAB>", "\t")
         except NeedsSplit as e:
@@ -118,13 +123,13 @@ class Caller:
                 self.unjudged.append({"stage": stage, "label": label, "reason": e.code})
             return ""
 
-    def _call(self, stage: str, system: str, user: str, *, max_tokens: int, thinking: bool, label: str) -> str:
+    def _call(self, stage: str, system: str, user: str, *, max_tokens: int, thinking: bool, label: str, ai=None) -> str:
         if self.stop.is_set():
             raise Stopped()
         if not self.use_hintbook:
             system = hintbook.original(system)
         max_tokens = min(max_tokens, MAX_TOKENS)
-        key = hashlib.sha256(json.dumps([system, user, max_tokens, thinking], ensure_ascii=False).encode()).hexdigest()
+        key = hashlib.sha256(json.dumps([system, user, max_tokens, thinking, *([ai.model] if ai else [])], ensure_ascii=False).encode()).hexdigest()
         hit = self.repo.get_call(self.run_id, key)
         if hit is not None and not (thinking and not hit.strip()):   # an empty thinking answer kept by an older run is asked again
             with self._lock:
@@ -133,11 +138,11 @@ class Caller:
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         t0, started = time.time(), time.monotonic()
         try:
-            res = self._send(messages, max_tokens, thinking, started)
+            res = self._send(messages, max_tokens, thinking, started, ai)
             # Every thinking stage asks for a non-empty answer (`なし` when there is nothing), so an empty body means the
             # model used up max_tokens thinking. Ask again, once, with thinking off; still empty -> NeedsSplit.
             if thinking and not res.text.strip():
-                res = self._send(messages, max_tokens, False, started)
+                res = self._send(messages, max_tokens, False, started, ai)
                 self.note("empty_retries")
                 if not res.text.strip():
                     raise AIEmptyAnswer()
@@ -152,3 +157,14 @@ class Caller:
         if self.on_call:
             self.on_call(stage)
         return res.text
+
+
+class SecondReader:
+    def __init__(self, caller: Caller, ai):
+        self.caller, self.ai = caller, ai
+
+    def note(self, field: str) -> None:
+        self.caller.note(field)
+
+    def __call__(self, *args, **kwargs) -> str:
+        return self.caller(*args, ai=self.ai, **kwargs)

@@ -64,7 +64,7 @@ export interface LineList { ensembles?: number; total: number; quotes: number; o
 export interface LineQuery { quote_utt?: string; chapter?: number; attention?: boolean; speaker?: string; human?: boolean; offset?: number; limit?: number }
 
 export type VoicePolicy = "identity" | "appearance_then_identity" | "per_persona";
-export interface Fingerprint { first_person: string[]; endings: string[]; example: string; lines: number }
+export interface Fingerprint { first_person: string[]; endings: string[]; calls?: [string, string][]; example: string; lines: number }
 export interface Character {
   id: string; name: string; aliases: string[]; note: string; origin: "auto" | "human" | "ledger";
   merged_into: string | null; voice_policy: VoicePolicy; fingerprint: Fingerprint | null;

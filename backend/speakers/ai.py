@@ -124,6 +124,7 @@ class HostAI:
         self.model = model or None                  # None: the Host's default choice
         self.thinking_supported = thinking_supported  # False: the chosen model cannot think, so it is never asked to
         self.context_tokens = context_tokens        # the chosen model's context (the Host's model list); None: unknown
+        self.second: HostAI | None = None           # another model that reads the lines once more (speakers/models.py)
         self.answered = False                       # until the first answer the model may still be waking
         self._client = httpx.Client(timeout=MAX_TIMEOUT + 15, follow_redirects=False, transport=transport)
 

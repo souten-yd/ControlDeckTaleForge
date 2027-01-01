@@ -49,7 +49,7 @@ class Replay(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_all(self, **cfg):
-        r = self.c.post(f"/api/works/{self.wid}/speakers/analysis", json=cfg)
+        r = self.c.post(f"/api/works/{self.wid}/speakers/analysis", json={"tracking": True, **cfg})
         self.assertEqual(r.status_code, 200, r.text)
         self.sv.wait(self.wid)
         st = self.c.get(f"/api/works/{self.wid}/speakers/analysis").json()

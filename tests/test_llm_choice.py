@@ -141,12 +141,13 @@ class Choosing(Base):
             got = self.c.get("/api/llm-models", headers=HEAD).json()
             self.assertEqual((got["selected"], got["recommended"], [m["accuracy"] for m in got["models"]]), ("", "small-4b", [0.9, 0.95]))
             self.run_all()
-            self.assertEqual({b.get("model") for b in self.host.completes}, {"small-4b"})
+            self.assertEqual(self.host.completes[0]["model"], "small-4b")
+            self.assertEqual({b.get("model") for b in self.host.completes}, {"small-4b", "qwen4-35b-a3b"})   # the other reads once more
             self.host.completes.clear()
             self.choose("qwen4-35b-a3b")
             self.c.post(f"/api/works/{self.wid}/speakers/analysis", json={"fresh": True}, headers=HEAD)
             self.sv.wait(self.wid)
-            self.assertEqual({b.get("model") for b in self.host.completes}, {"qwen4-35b-a3b"})
+            self.assertEqual(self.host.completes[0]["model"], "qwen4-35b-a3b")
 
     def test_a_model_nobody_measured_is_not_recommended(self):
         from unittest import mock

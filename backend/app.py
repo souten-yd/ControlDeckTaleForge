@@ -15,6 +15,7 @@ from .cv.service import CvError, CvService
 from .delegation import Delegation, FakeSonicForge, HostDelegation
 from .novel_import import MAX_BYTES
 from .speakers import routes as speaker_routes
+from .speakers import models as speaker_models
 from .speakers.ai import AI, HostAI
 from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
@@ -115,6 +116,10 @@ def create_app(settings: Settings, store: Store | None = None,
             host = HostAI(settings.host_url, job.authorization, transport=ws._host_transport, model=alias or None,
                           thinking_supported=picked["thinking"] if picked else True,
                           context_tokens=picked["context_tokens"] if picked else None)
+            other = speaker_models.second(choice["models"], alias)
+            if other:
+                host.second = HostAI(settings.host_url, job.authorization, transport=ws._host_transport, model=other["alias"],
+                                     thinking_supported=other["thinking"], context_tokens=other["context_tokens"])
             speakers.set_llm(work_id, {"alias": alias, "display_name": picked["display_name"] if picked else "",
                                        "removed": choice["removed"], "thinking": picked["thinking"] if picked else None,
                                        "loaded_at_start": loaded}, host)

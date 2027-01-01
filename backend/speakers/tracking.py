@@ -32,7 +32,7 @@ def run(call, doc: D.Doc, cast: list, rows: dict, protected: set, par: int) -> t
 
     def lst_of(text):
         """The people around these lines (the whole cast when it is small)."""
-        return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])[:6]) or 'なし'}）{C.cast_note(c)[:60]}"
+        return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])[:6]) or 'なし'}）{(c.get('note') or '')[:60]}{c.get('style') or ''}"
                          for c in R.present({"ctx": "", "body": text}, cast))
     t = doc.marked
     base = {q: r["speaker"] for q, r in rows.items()}

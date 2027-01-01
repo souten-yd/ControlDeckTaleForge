@@ -140,8 +140,17 @@ def chunks(doc: Doc) -> list[dict]:
     return out
 
 
+NOTE_MAX = 140
+
+
+def cast_note(c: dict) -> str:
+    return (c.get("note") or "")[:NOTE_MAX] + (c.get("style") or "")
+
+
 def cast_listing(cast: list) -> str:
-    return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])) or 'なし'}）{c.get('note', '')}" for c in cast)
+    """The one way the people are shown to the model, with how they speak. (Until 2027-01 the per-chunk judge had a copy
+    without the style, so the pass made to use the style asked the very same question again.)"""
+    return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])) or 'なし'}）{cast_note(c)}" for c in cast)
 
 
 def inside_sentence(doc: Doc, q: Quote) -> bool:

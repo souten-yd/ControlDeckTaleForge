@@ -80,7 +80,7 @@ interface CastState {
 
 const blankSeries = (): SeriesState => ({ open: false, list: [], currentId: undefined, ledger: null, busy: false });
 const blank = (): CastState => ({
-  open: false, workId: "", loaded: false, status: null, estimate: null, tracking: true, stopAsked: false, characters: [], plan: null,
+  open: false, workId: "", loaded: false, status: null, estimate: null, tracking: false, stopAsked: false, characters: [], plan: null,
   queue: [], ensembles: 0, attention: 0, tab: "people", personId: "", filter: "attention", filterSpeaker: "", filterChapter: -1,
   lines: [], linesTotal: 0, linesLoaded: 0, linesBusy: false, fix: null, context: {}, pending: null, undo: null, series: blankSeries(), error: null,
 });

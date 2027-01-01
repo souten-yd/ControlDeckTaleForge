@@ -34,6 +34,10 @@ T_REJUDGE = 'あなたは日本語小説の台詞の話者を決める。「本�
 QL2_NEW = QL2.replace(QL2[QL2.index("- 一覧に"):].split("\n")[0], "- 一覧に無い人物が話している場合は `NEW:本文での呼び名` と書く（一覧の人物の別の呼び方かもしれないときは一覧の name を選ぶ）。決められない台詞は UNKNOWN。")
 assert "NEW:" in QL2_NEW
 
+# Lines on which two readings of the same book disagree: the candidates are checked one by one before the answer.
+SETTLE = C5_WIDE.replace("出力は 1 行だけ", "これまでの判定が割れた台詞である。候補の一人ずつについて、直前・直後の地の文、前後の台詞とのつながり、話し方・呼び方が合うかを確かめてから決める。\n出力は 1 行だけ")
+assert "候補の一人ずつ" in SETTLE
+
 # Keep the evaluated base instructions intact. The guide is part of the actual system message,
 # including its cache key, token estimate and all retries, before the user's book is appended.
 
@@ -44,6 +48,7 @@ K3_DIS_MERGE += SUFFIXES["K3_DIS_MERGE"]
 K3_VERIFY += SUFFIXES["K3_VERIFY"]
 QL2_NEW += SUFFIXES["QL2_NEW"]
 C5_WIDE += SUFFIXES["C5_WIDE"]
+SETTLE += SUFFIXES["C5_WIDE"]
 C5_NEW += SUFFIXES["C5_NEW"]
 D_SCAN += SUFFIXES["D_SCAN"]
 D_MERGE += SUFFIXES["D_MERGE"]

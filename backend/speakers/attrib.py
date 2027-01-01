@@ -7,10 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import cast as C
 from . import doc as D
+from . import habits
 from . import prompts as P
 from . import roster as R
 
 SPECIAL = ("MULTI", "NONE", "UNKNOWN")
+SETTLE_SPAN = 2500
 LOW_CONF = 0.7           # judged again below this (not the "needs attention" threshold)
 
 
@@ -30,8 +32,14 @@ def parse_lines(txt: str) -> dict:
     return got
 
 
+FORMAT_WORDS = {"タブ", "tab", "人物名", "話者", "話し手", "name", "speaker", "new", "不明", "-", "なし"}
+
+
 def group_answer(name: str, cast: list | None) -> str:
-    """Models sometimes return joined names instead of MULTI. Never split a known full name."""
+    """Models sometimes return joined names instead of MULTI, or copy a word of the format ("タブ") where the name goes.
+    Never split a known full name."""
+    if name.removeprefix("NEW:").strip().lower() in FORMAT_WORDS and not (cast and C.resolve(cast, name)):
+        return "UNKNOWN"
     if not cast or name in SPECIAL or not re.search("[と、＆&]", name):
         return name
     if C.resolve(cast, name) or C.ambiguous(cast, name):
@@ -183,3 +191,49 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
         if rd == 0 and cast_changed == 0 and changed == 0:
             break
     return res, cast, hist
+
+
+def second_reading(call, chunks: list, cast: list, par: int, stage: str = "C8_second") -> dict:
+    """The same lines read once by another model. Two models err in different places: where they agree almost every line
+    is right, and most of the wrong ones are among the few on which they differ (docs/06 section 3)."""
+    rows = ql2(call, chunks, cast, par, system=P.QL2_NEW, stage=stage)
+    for r in rows.values():
+        if r["speaker"] not in SPECIAL:
+            r["speaker"] = C.resolve(cast, r["speaker"].removeprefix("NEW:")) or "UNKNOWN"
+    return {q: r for q, r in rows.items() if r["speaker"] != "UNKNOWN"}
+
+
+SPLIT_CONF = 0.85        # a line two readings disagree on is never "sure", unless the closer look agrees with the later one
+
+
+def settle(call, doc: D.Doc, cast: list, others: list, rows: dict, fixed: dict, par: int, stage: str = "C8_settle") -> dict:
+    """`rows`: the reading we keep; `others`: other readings of the same lines (without how people speak, by another model).
+    Where one of them disagrees, or the line calls the very person it is given to, a closer look (thinking, with the
+    candidates named) decides. Changes `rows`; returns counts."""
+    cur, who = {q: r["speaker"] for q, r in rows.items()}, {c["name"]: c for c in cast}
+    heard = {q: [cur[q], *(o[q]["speaker"] for o in others if q in o)] for q in rows}
+    odd = {q for q, s in cur.items() if s in who and habits.at_odds(who[s], doc.by_qid[q].text)}
+    split = [q for q in rows if q not in fixed and (len(set(heard[q])) > 1 or q in odd)]
+
+    def look(q):
+        body, near = D.wide(doc, q, {k: v for k, v in cur.items() if k != q}, SETTLE_SPAN)
+        names = "、".join(dict.fromkeys(x for x in heard[q] if x != "UNKNOWN"))
+        txt = call(stage, P.SETTLE,
+                   f"## 人物一覧\n{C.listing(R.present({'ctx': near, 'body': body}, cast))}\n\n## 近くの台詞の現在の割り当て\n{near}"
+                   f"\n\n## 本文\n{body}\n\nこれまでに出た候補: {names}\n対象の台詞 ⟦TARGET⟧ の話者を出力せよ。",
+                   max_tokens=3000, thinking=True, label=q)
+        lines = txt.strip().splitlines()
+        name, conf = C.split_name_conf(lines[-1]) if lines else ("", None)
+        name = group_answer(name, cast)
+        return q, name if name in ("MULTI", "NONE") else C.resolve(cast, name.removeprefix("NEW:")), 0.5 if conf is None else conf
+    with ThreadPoolExecutor(par) as ex:
+        outs = list(ex.map(look, split))
+    changed = 0
+    for q, name, conf in outs:
+        r = rows[q]
+        if name is None or name == r["speaker"]:
+            r["conf"] = r["conf"] if name else min(r["conf"], SPLIT_CONF)
+            continue
+        changed += 1
+        r.update(speaker=name, conf=min(conf, SPLIT_CONF), reason=stage, surface=name)
+    return {"split": len(split), "at_odds": len(odd), "changed": changed}

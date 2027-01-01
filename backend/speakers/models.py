@@ -9,11 +9,20 @@ import re
 MEASURED: tuple[tuple[str, float], ...] = ()
 
 
+def _family(model: dict) -> tuple[str, float] | None:
+    return next((row for row in MEASURED if re.search(row[0], f"{model['alias']} {model['display_name']}", re.I)), None)
+
+
 def accuracy(model: dict) -> float | None:
-    for pattern, share in MEASURED:
-        if re.search(pattern, f"{model['alias']} {model['display_name']}", re.I):
-            return share
-    return None
+    row = _family(model)
+    return row[1] if row else None
+
+
+def second(models: list[dict], first: str) -> dict | None:
+    """Another measured family than `first` for the second reading: the most accurate one left."""
+    mine = [_family(m) for m in models if m["alias"] == first]
+    rest = [m for m in models if mine and _family(m) and _family(m) != mine[0]]
+    return max(rest, key=lambda m: (accuracy(m), m["loaded"]), default=None)
 
 
 def recommend(models: list[dict]) -> str:

@@ -44,7 +44,7 @@ class Base(unittest.TestCase):
         return f"/api/works/{wid or self.wid}/speakers"
 
     def analyse(self, wid=None, **cfg):
-        r = self.c.post(self.base(wid) + "/analysis", json=cfg)
+        r = self.c.post(self.base(wid) + "/analysis", json={"tracking": True, **cfg})
         self.assertEqual(r.status_code, 200, r.text)
         self.sv.wait(wid or self.wid)
         return self.c.get(self.base(wid) + "/analysis").json()
@@ -183,7 +183,7 @@ class Analysis(Base):
         self.assertEqual(by["disguise"]["basis"], "evaluation_2026-12-18")
         self.assertIsNone(by["cast"]["seconds"])           # nothing measured yet: no invented number
         self.assertIsNone(e["seconds"])
-        self.assertEqual(self.c.get(self.base() + "/analysis/estimate", params={"tracking": False}).json()["stages"][-1]["calls"], 0)
+        self.assertEqual(self.c.get(self.base() + "/analysis/estimate").json()["stages"][-1]["calls"], 0)
         self.analyse()
         e2 = self.c.get(self.base() + "/analysis/estimate").json()
         self.assertEqual({s["basis"] for s in e2["stages"] if s["calls"]} <= {"measured", "evaluation_2026-12-18"}, True)

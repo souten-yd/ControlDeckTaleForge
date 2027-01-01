@@ -313,7 +313,7 @@ class SpeakerService:
         if state == "running":
             # The other machine cannot answer now (a game is on, its slot is full): the run waits and asks again by itself.
             out["waiting"] = r["call"].waiting() if r and r.get("call") else None
-            out["progress"] = P.compute(list(pipeline.STAGES), run["stage"], run["config"].get("tracking", True) is not False,
+            out["progress"] = P.compute(list(pipeline.STAGES), run["stage"], run["config"].get("tracking", False) is True,
                                         stats["stages"], self.estimate(work_id, run["config"]))
         return out
 
@@ -367,7 +367,7 @@ class SpeakerService:
         att = k + int(0.12 * n) + 1
         plan = {
             "cast": ("K1,K3", k + k + 4), "attribution": ("C5_", att * cfg.rounds),
-            "style": ("C8_C5", att * cfg.rounds), "disguise": ("D_", 3 * w + 2 + n // 10 + 1),
+            "style": ("C8_", att * cfg.rounds + (k if cfg.second else 0) + int(0.05 * n)), "disguise": ("D_", 3 * w + 2 + n // 10 + 1),
             "tracking": ("T_", 2 * runs + int(0.3 * n)) if cfg.tracking else ("T_", 0),
         }
         out, total, unknown = [], 0.0, False
@@ -727,11 +727,11 @@ class SpeakerService:
                 hum.setdefault(cid, []).append(q.text)
             elif lb["conf"] >= C.FP_MIN_CONF:
                 auto.setdefault(cid, []).append(q.text)
-        changed = []
-        for cid, c in chars.items():
-            if c.get("merged_into"):
-                continue
-            fp = C.fingerprint(auto.get(cid, []), hum.get(cid, []))
+        changed, people = [], {cid: c for cid, c in chars.items() if not c.get("merged_into")}
+        name = {cid: c["name"] for cid, c in people.items()}
+        fps = C.fingerprints(list(people.values()), *({name[i]: t for i, t in x.items() if i in name} for x in (auto, hum)))
+        for cid, c in people.items():
+            fp = fps.get(c["name"])
             if fp != c.get("fingerprint") and (fp or hum.get(cid)):
                 changed.append(dict(c, fingerprint=fp))
         if changed:

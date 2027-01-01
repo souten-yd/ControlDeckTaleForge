@@ -7,19 +7,13 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 
 from . import doc as D
+from . import habits
 from . import prompts as P
 
-FIRST_PERSON = re.compile(r"(おれ|俺|僕|ぼく|わたくし|わたし|私|あたし|わし|あたくし|ワタシ|ボク|オレ)")
 FP_MIN_LINES, FP_MIN_CONF = 3, 0.9
-NOTE_MAX = 140
 
 
-def cast_note(c: dict) -> str:
-    return ((c.get("note") or "") + (c.get("style") or ""))[:NOTE_MAX]
-
-
-def listing(cast: list) -> str:
-    return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])) or 'なし'}）{cast_note(c)}" for c in cast)
+cast_note, listing = D.cast_note, D.cast_listing
 
 
 # A model sometimes copies a whole line of the cast listing ("- 壮一君（別名: ぼく、壮一）note") instead of the name.
@@ -352,24 +346,29 @@ def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separ
     return out
 
 
-# ---------------------------------------------------------------- C8: speaking-style fingerprints
-def fingerprint(quotes: list[str], human: list[str] | None = None) -> dict | None:
-    """First person and sentence endings of one person from lines known to be theirs; None when too few lines.
-    Lines a person fixed by hand count as certain and are the preferred example."""
-    human = human or []
-    qs = list(quotes) + list(human)
-    if len(qs) < FP_MIN_LINES:
-        return None
-    fp = collections.Counter(m for q in qs for m in FIRST_PERSON.findall(q)).most_common(2)
-    end = collections.Counter(re.sub(r"[。！？!?…、 　]+$", "", q)[-2:] for q in qs).most_common(3)
-    ex = (human[-1] if human else sorted(qs, key=len)[len(qs) // 2])[:25]
-    return {"first_person": [x for x, _ in fp], "endings": [x for x, _ in end if x], "example": ex, "lines": len(qs)}
+# ---------------------------------------------------------------- C8: how each person speaks
+def fingerprints(cast: list, auto: dict, human: dict | None = None) -> dict:
+    """cast name -> what tells their lines from the others' (None with fewer than FP_MIN_LINES lines).
+    auto / human: cast name -> texts surely theirs / fixed by hand (certain, and the preferred example)."""
+    human = human or {}
+    lines = {n: [*auto.get(n, []), *human.get(n, [])] for n in {*auto, *human}}
+    how, out = habits.collect(cast, lines), {}
+    for c in cast:
+        n = c["name"]
+        qs, h = lines.get(n, []), how.get(n) or {}
+        if c.get("extra"):
+            continue
+        if len(qs) < FP_MIN_LINES:
+            out[n] = None
+            continue
+        ex = (human[n][-1] if human.get(n) else sorted(qs, key=len)[len(qs) // 2])[:25]
+        out[n] = {"first_person": h["self"], "endings": h["phrases"], "calls": h["calls"], "called": h["called"],
+                  "example": ex, "lines": len(qs)}
+    return out
 
 
 def style_text(fp: dict | None) -> str:
-    if not fp:
-        return ""
-    return f" 〔口調: 一人称={'/'.join(fp['first_person']) or '-'}、語尾={'/'.join(fp['endings'])}、例「{fp['example']}」〕"
+    return habits.text(fp)
 
 
 def add_fingerprints(cast: list, rows: dict, quote_text: dict, human_lines: dict | None = None) -> int:
@@ -378,12 +377,8 @@ def add_fingerprints(cast: list, rows: dict, quote_text: dict, human_lines: dict
     for qid, r in rows.items():
         if r["conf"] >= FP_MIN_CONF and qid in quote_text:
             mine[r["speaker"]].append(quote_text[qid])
-    n = 0
+    got = fingerprints(cast, mine, human_lines)
     for c in cast:
-        if c.get("extra"):
-            continue
-        fp = fingerprint(mine.get(c["name"], []), (human_lines or {}).get(c["name"]))
-        if fp:
-            c["fingerprint"], c["style"] = fp, style_text(fp)
-            n += 1
-    return n
+        if got.get(c["name"]):
+            c["fingerprint"], c["style"] = got[c["name"]], style_text(got[c["name"]])
+    return sum(1 for v in got.values() if v)
