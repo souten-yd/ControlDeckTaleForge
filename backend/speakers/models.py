@@ -14,6 +14,7 @@ MEASURED: tuple[tuple[str, float, int], ...] = (
     (r"glm-5\.3-flash|glm-m\b", 0.982, 1292),
     (r"mistral-?\s?5-?\s?nano", 0.971, 157),
     (r"qwen-?4-35b", 0.966, 304),
+    (r"mistral-?\s?5-?\s?flash", 0.853, 1396),
 )
 SECOND_MIN = 0.95      # a weaker reader marks lines at random
 
