@@ -27,6 +27,9 @@ function LineBadges({ line }: { line: Line }) {
   );
 }
 
+/** 台詞は「」で包む。心の声は丸括弧ごと本文なので、そのまま。 */
+const spoken = (text: string): string => /^[（(].*[）)]$/s.test(text) ? text : `「${text}」`;
+
 /* ── 台詞の一覧（要対応・すべて・直した） ───────────────────────────────── */
 export function LinesTab({ work }: { work: WorkDetail }) {
   const lines = cast.use((state) => state.lines);
@@ -61,7 +64,7 @@ export function LinesTab({ work }: { work: WorkDetail }) {
           <button key={line.qid} type="button" className="tf-rowbtn tf-linebtn" data-tf-line={line.qid} onClick={() => openFix(lines, index, false)}>
             <span className="tf-rowbtn-main">
               <small>{speakerLabel(line)}{t("list.dot")}{title(line.chapter)}</small>
-              <span className="tf-clamp">「{line.text}」</span>
+              <span className="tf-clamp">{spoken(line.text)}</span>
             </span>
             <span className="tf-rowbtn-side"><LineBadges line={line} /></span>
           </button>
@@ -110,7 +113,7 @@ function Context({ pieces }: { pieces: ContextPiece[] | undefined }) {
     <div className="tf-quote tf-context" data-tf-context ref={box}>
       {pieces.map((piece, index) => piece.kind === "narration"
         ? <p key={index}>{piece.text}</p>
-        : <p key={index} data-target={piece.target ? "true" : undefined}>{!piece.target && piece.speaker && <small>{piece.speaker}</small>}{piece.target ? <mark>「{piece.text}」</mark> : <>「{piece.text}」</>}</p>)}
+        : <p key={index} data-target={piece.target ? "true" : undefined}>{!piece.target && piece.speaker && <small>{piece.speaker}</small>}{piece.target ? <mark>{spoken(piece.text)}</mark> : <>{spoken(piece.text)}</>}</p>)}
     </div>
   );
 }

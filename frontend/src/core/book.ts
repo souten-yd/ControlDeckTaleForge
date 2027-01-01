@@ -3,6 +3,7 @@ import { parseAozora, readingEntries } from "./aozora";
 import { detect } from "./chapters";
 import { importEpub } from "./epub";
 import { ImportFailure, type Book, type Chapter } from "./types";
+import { readingConflicts } from "./utterances";
 
 export const MAX_BYTES = 100 * 1024 ** 2;
 const MAX_TEXT = 8 * 1024 ** 2;
@@ -85,14 +86,11 @@ export function attentionItems(book: Book): AttentionItem[] {
   const choices: Record<string, string> = Object.fromEntries((book.reading_dict || []).map((e) => [e.surface, e.reading]));
   const items: (AttentionItem & { pos: number })[] = [];
   if (book.chapters_need_review) items.push({ id: "chapters", kind: "chapters_guessed", pos: -1, chapter: null, count: book.chapters.length, resolved: false });
-  const surfaces = new Map<string, { reading: string; count: number }[]>();
-  for (const e of book.reading_entries) {
-    if (!e.conflict) continue;
-    if (!surfaces.has(e.surface)) surfaces.set(e.surface, []);
-    surfaces.get(e.surface)!.push({ reading: e.reading, count: e.count });
-  }
+  const surfaces = readingConflicts(book.text, book.ruby);
   const firstAt = new Map<string, [number, number]>();
-  for (const r of book.ruby) if (surfaces.has(r.surface) && !firstAt.has(r.surface)) firstAt.set(r.surface, [r.start, r.end]);
+  for (const r of [...book.ruby].sort((a, b) => a.start - b.start)) for (const surface of surfaces.keys()) {
+    if (!firstAt.has(surface) && book.text.startsWith(surface, r.start)) firstAt.set(surface, [r.start, r.start + surface.length]);
+  }
   for (const [surface, readings] of surfaces) {
     const [s, e] = firstAt.get(surface) ?? [0, 0];
     items.push({ id: `reading:${surface}`, kind: "reading_conflict", pos: s, chapter: chapterAt(book.chapters, s), surface, readings, chosen: choices[surface] ?? null, context: context(book.text, s, e), resolved: false });

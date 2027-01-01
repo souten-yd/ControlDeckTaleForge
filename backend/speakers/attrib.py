@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import cast as C
 from . import doc as D
 from . import prompts as P
+from . import roster as R
 
 SPECIAL = ("MULTI", "NONE", "UNKNOWN")
 LOW_CONF = 0.7           # judged again below this (not the "needs attention" threshold)
@@ -45,7 +46,8 @@ def group_answer(name: str, cast: list | None) -> str:
 def ql2(call, chunks: list, cast: list | None, par: int, *, system: str, stage: str) -> dict:
     def run(ch, splittable):
         n = len(ch["ids"])
-        txt = call(stage, system, D.chunk_task(ch, cast) + f"\n\n上の対象の台詞 {n} 件について、1 行ずつ答えよ。",
+        here = R.present(ch, cast) if cast else cast
+        txt = call(stage, system, D.chunk_task(ch, here) + f"\n\n上の対象の台詞 {n} 件について、1 行ずつ答えよ。",
                    max_tokens=40 * n + 100, label=f"chunk {ch['n']}", splittable=splittable)
         got = parse_lines(txt)
         return {q: {"speaker": group_answer(got.get(q, ("UNKNOWN", 0.0))[0], cast), "conf": got.get(q, ("UNKNOWN", 0.0))[1],
@@ -63,7 +65,7 @@ def ql2(call, chunks: list, cast: list | None, par: int, *, system: str, stage: 
 def _wide_judge(call, doc, cast, qid, cur, stage):
     body, near = D.wide(doc, qid, cur)
     txt = call(stage, P.C5_WIDE,
-               f"## 人物一覧\n{C.listing(cast)}\n\n## 近くの台詞の現在の割り当て\n{near}\n\n## 本文\n{body}\n\n対象の台詞 ⟦TARGET⟧ の話者を出力せよ。",
+               f"## 人物一覧\n{C.listing(R.present({'ctx': near, 'body': body}, cast))}\n\n## 近くの台詞の現在の割り当て\n{near}\n\n## 本文\n{body}\n\n対象の台詞 ⟦TARGET⟧ の話者を出力せよ。",
                max_tokens=60, label=qid)
     first = txt.strip().splitlines()[0] if txt.strip() else ""
     name, conf = C.split_name_conf(first)
@@ -110,7 +112,7 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
         cnt = collections.Counter(r["speaker"] for r in res.values())
         targets = [q for q, r in res.items() if q not in fixed and (
             r["speaker"] == "UNKNOWN" or r["conf"] < LOW_CONF or r["speaker"].startswith("NEW:")
-            or (cnt[r["speaker"]] <= 2 and r["speaker"] not in ("MULTI", "NONE")))]
+            or (cnt[r["speaker"]] <= 2 and r["speaker"] not in ("MULTI", "NONE", *R.EXTRAS)))]
         cur = {q: r["speaker"] for q, r in res.items()}
         with ThreadPoolExecutor(par) as ex:
             outs = list(ex.map(lambda q: _wide_judge(call, doc, cast, q, cur, f"{stage}_wide{rd}"), targets))
@@ -161,6 +163,10 @@ def c5(call, doc: D.Doc, chunks: list, cast: list, fixed: dict, par: int, *, rou
                     cast.append({"name": c[0], "aliases": [], "note": (c[2] if len(c) > 2 else "")[:40], "style": "",
                                  "speaks": True, "members": []})
                     cast_changed += 1
+                elif c[1] == "MOB" and C.resolve(cast, R.EXTRAS[0]):
+                    sex = (c[2] if len(c) > 2 else "")[:1]
+                    for q in cands[c[0]]:
+                        res[q].update(speaker=R.EXTRAS[{"男": 0, "女": 1}.get(sex, 2)], surface=c[0])
                 elif c[1] == "DROP":
                     for q in cands[c[0]]:
                         res[q].update(speaker="UNKNOWN", conf=0.0, reason=f"{stage}_drop")

@@ -36,6 +36,7 @@ SECTIONS = {
 ROUTES = {
     "K1": ("identity", "roles"), "K3_MERGE": ("identity",),
     "K3_DISGUISE": ("mask",), "K3_DIS_MERGE": ("mask", "identity"),
+    "K3_VERIFY": ("identity",),
     "QL2_NEW": ("speaker", "kind"), "C5_WIDE": ("speaker", "exchange", "review"),
     "C5_NEW": ("identity", "new"),
     "D_SCAN": ("mask",), "D_MERGE": ("mask", "identity"), "D_JUDGE": ("mask",),

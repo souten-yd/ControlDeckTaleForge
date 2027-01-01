@@ -113,7 +113,7 @@ export function ScriptPlayer({ work, index, mini = false }: { work: WorkDetail; 
   }, [script]);
   const toggle = () => { const el = audio.current; if (el?.paused) void el.play().catch(e => toast(describeError(e), "danger")); else el?.pause(); };
   const chapter = work.chapters[index];
-  const who = (l: ChapterScript["lines"][number]) => l.speaker || t(l.kind === "dialogue" ? "script.unknown" : "script.narrator");
+  const who = (l: ChapterScript["lines"][number]) => l.speaker || t(l.kind === "dialogue" || l.kind === "thought" ? "script.unknown" : "script.narrator");
   return (
     <div className="tf-reading" ref={root} data-editing={editing} data-full={!!full} data-mini={mini} data-tf-script
       role="region" aria-label={t("read.player")}>

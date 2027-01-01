@@ -82,14 +82,12 @@ def attention_items(book: dict) -> list[dict]:
     if book.get("chapters_need_review"):
         items.append({"id": "chapters", "kind": "chapters_guessed", "pos": -1, "chapter": None,
                       "count": len(chapters)})
-    surfaces: dict[str, list] = {}
-    for e in book.get("reading_entries") or []:
-        if e.get("conflict"):
-            surfaces.setdefault(e["surface"], []).append({"reading": e["reading"], "count": e["count"]})
+    surfaces = utterances.reading_conflicts(text, book.get("ruby") or [])
     first_at = {}
-    for r in book.get("ruby") or []:
-        if r["surface"] in surfaces:
-            first_at.setdefault(r["surface"], (r["start"], r["end"]))
+    for r in sorted(book.get("ruby") or [], key=lambda r: r["start"]):
+        for surface in surfaces:
+            if text.startswith(surface, r["start"]):
+                first_at.setdefault(surface, (r["start"], r["start"] + len(surface)))
     for surface, readings in surfaces.items():
         s, e = first_at.get(surface, (0, 0))
         items.append({"id": f"reading:{surface}", "kind": "reading_conflict", "pos": s,
@@ -683,7 +681,7 @@ class Workspace:
             if scope == "chapter":
                 if rebuild_line is not None:
                     ci = next((i for i, rows in enumerate(self._plan(work_id)["per"])
-                               if any(u["id"] == rebuild_line and u["kind"] == "dialogue" for u in rows)), None)
+                               if any(u["id"] == rebuild_line and u["kind"] in ("dialogue", "thought") for u in rows)), None)
                     if ci is None:
                         raise WorkspaceError("not_found", status=404)
                     wp["chapter"] = ci

@@ -76,6 +76,8 @@ export interface Autocast {
   skipped: { character_id: string; name: string; reason: "shared_name" | "voice_failed" | "stopped" | string }[];
   /** まだ声が無く、対象になる主な人物の数。 */
   targets: number;
+  /** 次の 1 回で声を作る人数（台詞の 9 割に声が付くまで。残りは、もう一度押すと続く）。 */
+  next: number;
   error: { code: string } | null;
 }
 export interface VoiceList { source: "fake" | "default" | "browser"; voices: { id: string; name: string; cv_id?: string }[]; default: string }

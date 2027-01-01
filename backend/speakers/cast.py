@@ -193,10 +193,60 @@ def _merge_indices(numbers: str, size: int) -> list[int]:
     return list(dict.fromkeys(indices))
 
 
-def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separate=()) -> list[dict]:
+def _guarded(call, ents: list, proposals: list, guard) -> list:
+    """The proposed groups reduced to the joins that hold: refused when the extraction kept the names apart, taken when
+    the names or the extraction support them, asked about pair by pair otherwise. Joins the form of the names already
+    proves are added. Returned groups do not overlap."""
+    from . import roster
+
+    names = [{e["name"], *(m["name"] for m in e["members"])} for e in ents]
+    parent = list(range(len(ents)))
+
+    def find(x):
+        while parent[x] != x:
+            x = parent[x]
+        return x
+
+    def apart(i, j):
+        return any(guard.apart(a, b) for a in names[i] for b in names[j])
+
+    def join(i, j):
+        i, j = find(i), find(j)
+        if i != j and not apart(i, j):
+            parent[j] = i
+            names[i] |= names[j]
+    at = {e["name"]: i for i, e in enumerate(ents)}
+    for i, e in enumerate(ents):
+        for full in {f for t in {roster.base(e["name"]), e["name"]} for f in {t, *guard.full.get(t, ())}}:
+            if full in at and at[full] != i and guard.sure(e["name"], full):
+                join(at[full], i)
+    ask = []
+    for _, idx in proposals:
+        head = max(idx, key=lambda i: len(ents[i]["chunks"]))
+        for i in idx:
+            if find(i) == find(head) or apart(find(i), find(head)):
+                continue
+            if any(guard.supported(a, b) for a in names[find(i)] for b in names[find(head)]):
+                join(head, i)
+            else:
+                ask.append((head, i))
+    yes = roster.verify(call, [(ents[a], ents[b]) for a, b in ask], guard) if ask else set()
+    for k in sorted(yes):
+        join(*ask[k])
+    groups = collections.defaultdict(list)
+    for i in range(len(ents)):
+        groups[find(i)].append(i)
+    # The name readers see most is the one shown; between equals, the one the model called the most formal.
+    formal = {name for name, _ in proposals}
+    return [(max((ents[i] for i in g), key=lambda e: (len(e["chunks"]), e["name"] in formal))["name"], g)
+            for g in groups.values() if len(g) > 1]
+
+
+def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separate=(), guard=None) -> list[dict]:
     """Pool the people of all chunks, then ask the model to group names of one person (thinking), up to 3 rounds
     while it still finds groups. `seeds` are people known before (series ledger / a person's earlier edits): they
-    enter the listing as ordinary entries and keep their name and id when a group contains them."""
+    enter the listing as ordinary entries and keep their name and id when a group contains them.
+    `guard` (roster.Guard): what the extraction knows about pairs; it refuses a join, or has it confirmed first."""
     pool = collections.OrderedDict()
     for r in rows:
         for p in r["P"]:
@@ -232,14 +282,18 @@ def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separ
         # Retain original members across rounds, including groups renamed by the model.
         roles = [{e["name"], *(m["name"] for m in e["members"])} for e in ents] if separate else []
         rep, proposed_names = {}, collections.defaultdict(set)
+        proposals = []
         for ln in txt.splitlines():
             c = ln.split("\t")
             if len(c) < 2:
                 continue
             proposed = clean_name(c[0])
             idx = _merge_indices(c[1], len(ents))
-            if not proposed or len(idx) < 2:
-                continue
+            if proposed and len(idx) > 1:
+                proposals.append((proposed, idx))
+        if guard:
+            proposals = _guarded(call, ents, proposals, guard)
+        for proposed, idx in proposals:
             if separate:
                 roots = {find(j) for j in idx}
                 names = {proposed}.union(*(roles[j] for j in roots))
@@ -288,7 +342,8 @@ def merge(call, rows: list, seeds: list | None = None, rounds: int = 3, *, separ
     out = []
     for e in ents:
         item = {"name": e["name"], "aliases": sorted(e["aliases"]), "note": " / ".join(e["desc"])[:60], "style": "",
-                "speaks": True, "members": [m for m in e["members"] if m["name"] != e["name"]]}
+                "speaks": True, "members": [m for m in e["members"] if m["name"] != e["name"]], "weight": len(set(e["chunks"])),
+                "chunks": sorted(set(e["chunks"]))}
         if e["seed"]:
             for k in ("id", "fingerprint", "voice_policy", "ledger"):
                 if e["seed"].get(k):
@@ -325,6 +380,8 @@ def add_fingerprints(cast: list, rows: dict, quote_text: dict, human_lines: dict
             mine[r["speaker"]].append(quote_text[qid])
     n = 0
     for c in cast:
+        if c.get("extra"):
+            continue
         fp = fingerprint(mine.get(c["name"], []), (human_lines or {}).get(c["name"]))
         if fp:
             c["fingerprint"], c["style"] = fp, style_text(fp)

@@ -71,7 +71,7 @@ function quotesOf(book: Book, utterances: Utterance[]): Quote[] {
   const out: Quote[] = [];
   let prev: Utterance | null = null, run = 0;
   for (const u of utterances) {
-    if (u.kind !== "dialogue") { prev = null; run += 1; continue; }
+    if (u.kind !== "dialogue" && u.kind !== "thought") { prev = null; run += 1; continue; }
     const joined = prev !== null && prev.chapter === u.chapter && !book.text.slice(prev.end, u.start).trim();
     if (joined) { const q = out[out.length - 1]; q.utts.push(u); q.text += u.text; }
     else out.push({ qid: `q${String(out.length + 1).padStart(4, "0")}`, idx: out.length, utts: [u], chapter: u.chapter, text: u.text, run });

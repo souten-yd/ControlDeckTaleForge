@@ -55,7 +55,7 @@ class AssignIn(BaseModel):
 
 
 class AutoIn(BaseModel):
-    max_people: int = Field(default=8, ge=1, le=24)
+    max_people: int | None = Field(default=None, ge=1, le=40)       # None: as many as the book needs
 
 
 def host_auth(request: Request) -> str | None:

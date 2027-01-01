@@ -19,6 +19,7 @@ MAX_CHARS = 120   # conservative single-take length; SonicForge's schema sets no
 OPEN = {"「": "」", "『": "』"}
 CLOSE = frozenset(OPEN.values())
 SENTENCE_END = re.compile(r"[。！？!?…]+[」』）)]*")
+THOUGHT = re.compile(r"[（(][^（）()]+[）)]")      # a whole line in round brackets: what somebody thinks
 READABLE = re.compile(r"\w")
 TRIM = " \t　\r"
 
@@ -158,6 +159,47 @@ def speak_text(text, s, e, ruby, dictionary=None):
     return "".join(out)
 
 
+def reading_conflicts(text, ruby):
+    """The words whose reading a person has to settle: {surface: [{"reading","count"}]}.
+
+    Ruby always wins where it is given, so a word matters only when it also stands without ruby. Ruby set character by
+    character is joined to the word first (一|ひと 人|り is 一人, not two readings of 一). A single character is never asked
+    about: its reading changes with the word and the kana after it, and one reading for the whole book would be wrong."""
+    words, cur, covered = {}, None, set()
+    for r in sorted(ruby, key=lambda r: r["start"]):
+        covered.update(range(r["start"], r["end"]))
+        if cur and cur[1] == r["start"]:
+            cur = [cur[0], r["end"], cur[2] + r["reading"]]
+            continue
+        if cur:
+            _count(words, text, cur)
+        cur = [r["start"], r["end"], r["reading"]]
+    if cur:
+        _count(words, text, cur)
+    out = {}
+    for surface, seen in words.items():
+        if len(surface) < 2 or len(seen) < 2:
+            continue
+        at = text.find(surface)
+        while at >= 0 and (at in covered or not _whole_word(text, at, at + len(surface))):
+            at = text.find(surface, at + 1)
+        if at >= 0:
+            out[surface] = [{"reading": r, "count": n} for r, n in sorted(seen.items(), key=lambda x: -x[1])]
+    return out
+
+
+def _count(words, text, span):
+    """One more reading of a word; the same sounds in the other kana, or spaced, are the same reading."""
+    seen = words.setdefault(text[span[0]:span[1]], {})
+    plain = _plain(span[2])
+    reading = next((r for r in seen if _plain(r) == plain), span[2])
+    seen[reading] = seen.get(reading, 0) + 1
+
+
+def _plain(reading):
+    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in reading if not c.isspace())
+
+
 def readings_for(utterance, entries):
     """Dictionary entries (import's reading_entries) whose surface occurs in this utterance's text.
     Conflicting surfaces are listed with all candidates for a human; they are never guessed.
@@ -188,7 +230,9 @@ def split_book(book, *, max_chars=MAX_CHARS):
                 continue
             heading = first_line and " ".join(text[ls:le].split()) == " ".join(str(ch["title"]).split())
             first_line = False
-            kinds = [("heading", ls, le)] if heading else _pieces(text, ls, le)
+            # A thought keeps its span (brackets included), so the ids of a book made before this stay the same.
+            kinds = [("heading", ls, le)] if heading else [("thought", ls, le)] if THOUGHT.fullmatch(text, ls, le) \
+                else _pieces(text, ls, le)
             for kind, ps, pe in kinds:
                 ps, pe = _trim(text, ps, pe)
                 for s, e in _split_long(text, ps, pe, max_chars):

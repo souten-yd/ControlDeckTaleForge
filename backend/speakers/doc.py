@@ -27,6 +27,7 @@ class Quote:
     end: int           # end of the content (closing bracket excluded)
     close: int         # just after the closing bracket (== end when the quote is unclosed)
     text: str
+    thought: bool = False   # a line in round brackets: thought, not said (never part of an exchange)
     m_start: int = 0   # marker position in the marked text
     m_end: int = 0     # position of `close` in the marked text
 
@@ -53,11 +54,12 @@ def build(book: dict, utterances: list | None = None) -> Doc:
     groups: list[list[dict]] = []
     prev = None
     for u in utterances:
-        if u["kind"] != "dialogue":
+        if u["kind"] not in ("dialogue", "thought"):
             prev = None
             continue
-        cont = prev is not None and prev["chapter"] == u["chapter"] and \
-            not text[prev["end"]:u["start"]].strip(utt.TRIM + "\n")
+        gap = text[prev["end"]:u["start"]] if prev else ""
+        cont = prev is not None and prev["chapter"] == u["chapter"] and prev["kind"] == u["kind"] and \
+            not gap.strip(utt.TRIM + "\n") and not (u["kind"] == "thought" and "\n" in gap)
         if cont:
             groups[-1].append(u)
         else:
@@ -66,6 +68,9 @@ def build(book: dict, utterances: list | None = None) -> Doc:
     quotes = []
     for n, g in enumerate(groups, 1):
         a, b = g[0]["start"], g[-1]["end"]
+        if g[0]["kind"] == "thought":
+            quotes.append(Quote(qid_of(n), n, [u["id"] for u in g], g[0]["chapter"], a, a, b, b, text[a:b], True))
+            continue
         o = a - 1
         while o > 0 and text[o] in utt.TRIM:
             o -= 1
@@ -159,7 +164,12 @@ def wide(doc: Doc, qid: str, cur: dict, span: int = WIDE) -> tuple[str, str]:
 def find_runs(doc: Doc, minlen: int = 3) -> list[list[Quote]]:
     """Quotes with no narration between them (only blank space and at most two line breaks)."""
     runs, cur = [], []
-    for q in doc.quotes:
+    for q in [*doc.quotes, None]:
+        if q is None or q.thought:
+            if len(cur) >= minlen:
+                runs.append(cur)
+            cur = []
+            continue
         if cur:
             gap = doc.text[cur[-1].close:q.open]
             if not gap.strip(utt.TRIM + "\n") and gap.count("\n") <= MAX_RUN_GAP_LINES:
@@ -168,8 +178,6 @@ def find_runs(doc: Doc, minlen: int = 3) -> list[list[Quote]]:
             if len(cur) >= minlen:
                 runs.append(cur)
         cur = [q]
-    if len(cur) >= minlen:
-        runs.append(cur)
     return runs
 
 

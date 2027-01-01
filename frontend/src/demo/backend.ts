@@ -213,8 +213,9 @@ export function createDemoBackend(): Backend {
   const castDone = (id: string) => cast.overview(id).state === "succeeded";
   const castStatus = async (id: string): Promise<Autocast> => {
     get(id);
-    const { stop: _stop, ...now } = casts.get(id) ?? { state: "none" as const, phase: "" as const, done: 0, total: 0, now: "", made: [], skipped: [], targets: 0, error: null, stop: false };
-    return { ...now, made: [...now.made], skipped: [...now.skipped], targets: now.state === "running" || now.state === "stopping" ? now.targets : Math.min(24, (await castTargets(id)).length) };
+    const { stop: _stop, ...now } = casts.get(id) ?? { state: "none" as const, phase: "" as const, done: 0, total: 0, now: "", made: [], skipped: [], targets: 0, next: 0, error: null, stop: false };
+    const targets = now.state === "running" || now.state === "stopping" ? now.targets : (await castTargets(id)).length;
+    return { ...now, made: [...now.made], skipped: [...now.skipped], targets, next: Math.min(40, targets) };
   };
   async function runCast(id: string, people: CastRow[]): Promise<void> {
     const job = casts.get(id)!;
@@ -239,9 +240,9 @@ export function createDemoBackend(): Backend {
       async start(id, body = {}) {
         get(id);
         if (casts.get(id)?.state === "running" || casts.get(id)?.state === "stopping") fail("busy", 409);
-        const people = (await castTargets(id)).slice(0, Math.max(1, Math.min(24, body.max_people ?? 8)));
+        const people = (await castTargets(id)).slice(0, Math.max(1, Math.min(40, body.max_people ?? 40)));
         if (!people.length) fail("nothing_to_cast", 409);
-        casts.set(id, { state: "running", phase: "profiling", done: 0, total: people.length, now: "", made: [], skipped: [], targets: people.length, error: null, stop: false });
+        casts.set(id, { state: "running", phase: "profiling", done: 0, total: people.length, now: "", made: [], skipped: [], targets: people.length, next: 0, error: null, stop: false });
         void runCast(id, people);
         return castStatus(id);
       },

@@ -41,9 +41,9 @@ export function AutoCast({ workId, primary }: { workId: string; primary?: boolea
           {status.targets > 0 && (
             <div className="tf-autocast-ask">
               <Button variant={primary ? "primary" : "default"} block icon="sparkle" disabled={busy} data-tf-autocast-start onClick={() => void startAutocast()}>
-                {t(status.made.length || status.state === "interrupted" || status.state === "failed" ? "autocast.more" : "autocast.start", { n: status.targets })}
+                {t(status.made.length || status.state === "interrupted" || status.state === "failed" ? "autocast.more" : "autocast.start", { n: status.next })}
               </Button>
-              <p className="fk-hint">{t("autocast.hint")}</p>
+              <p className="fk-hint">{t("autocast.hint")}{status.targets > status.next ? t("autocast.rest", { n: status.targets - status.next }) : ""}</p>
             </div>
           )}
         </>

@@ -11,7 +11,7 @@ through `call` (cached per run), so running it again after a stop continues wher
 """
 from dataclasses import dataclass, asdict
 
-from . import attrib, cast as C, disguise, doc as D, tracking
+from . import attrib, cast as C, disguise, doc as D, roster, tracking
 
 STAGES = ("cast", "attribution", "style", "disguise", "tracking", "finish")
 SPECIAL_IDS = {"UNKNOWN": "_unknown", "MULTI": "_multi", "NONE": "_none"}
@@ -54,8 +54,12 @@ def analyze(call, doc: D.Doc, cfg: Config, seeds: list, fixed: dict, progress=la
     k1 = C.k1(call, doc, chunks, par)
     dcands = C.disguise_candidates(call, chunks, par)
     separate = C.separate_roles(k1, dcands)
-    cast = C.merge(call, k1, seeds, cfg.merge_rounds, separate=separate)
+    k1 = roster.tidy(k1)
+    guard = roster.Guard(k1, doc.text)
+    cast = C.merge(call, k1, seeds, cfg.merge_rounds, separate=separate, guard=guard)
     cast = [c for c in cast if c.get("speaks", True)]
+    roster.clean_aliases(cast, guard, keep={s["name"]: s.get("aliases", []) for s in seeds})
+    cast += [e for e in roster.extras() if all(c["name"] != e["name"] for c in cast)]
     for c in cast:
         c["style"] = C.style_text(c.get("fingerprint")) if c.get("fingerprint") else ""
     k3_records = C.consolidate_disguise(call, dcands)

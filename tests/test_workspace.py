@@ -23,14 +23,14 @@ BOOK = """みなとの灯台
 
 第一章　朝［＃「第一章　朝」は中見出し］
 
-　灯台守《とうだいもり》の朝は早い。風《かぜ》が鳴っていた。
+　灯台守《とうだいもり》の朝は早い。明日《あした》が鳴っていた。
 「おはよう」と少女は言った。
 　海は静かだった。
 「いい天気」
 
 第二章　夜［＃「第二章　夜」は中見出し］
 
-　風《ふう》の音がやんだ。※印の残る行。
+　明日《あす》の音がやんだ。明日。※印の残る行。
 「おやすみ」
 """
 PLAIN = "区切りの印が無い文章です。\n" + "海は静かだった。\n" * 30
@@ -90,7 +90,7 @@ class Api(unittest.TestCase):
         self.assertEqual(d["ruby_count"], 3)
         kinds = {i["kind"]: i for i in d["attention_items"]}
         self.assertEqual(set(kinds), {"reading_conflict", "gaiji_unresolved"})
-        self.assertEqual({r["reading"] for r in kinds["reading_conflict"]["readings"]}, {"かぜ", "ふう"})
+        self.assertEqual({r["reading"] for r in kinds["reading_conflict"]["readings"]}, {"あした", "あす"})
         self.assertEqual(kinds["gaiji_unresolved"]["context"]["mark"], "※")
         self.assertEqual(d["attention"], 2)
         self.assertEqual(d["progress"]["state"], "idle")
@@ -255,10 +255,10 @@ class Api(unittest.TestCase):
     def test_marks_are_fixed_one_at_a_time(self):
         d = self.put().json()
         wid = d["id"]
-        d = self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:風", "reading": "かぜ"}).json()
+        d = self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:明日", "reading": "あした"}).json()
         self.assertEqual(d["attention"], 1)
-        self.assertEqual(next(i for i in d["attention_items"] if i["kind"] == "reading_conflict")["chosen"], "かぜ")
-        bad = self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:風", "reading": "ちがう"})
+        self.assertEqual(next(i for i in d["attention_items"] if i["kind"] == "reading_conflict")["chosen"], "あした")
+        bad = self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:明日", "reading": "ちがう"})
         self.assertEqual(bad.status_code, 422)
         gaiji = next(i for i in d["attention_items"] if i["kind"] == "gaiji_unresolved")
         d = self.c.post(f"/api/works/{wid}/attention", json={"id": gaiji["id"]}).json()
@@ -267,18 +267,18 @@ class Api(unittest.TestCase):
     def test_a_chosen_reading_reaches_the_unmarked_same_word_and_what_is_sent(self):
         """TF-I08 (c): the choice lands in the book's reading dictionary and the narration uses it where the
         book gave no ruby (ruby-marked places keep the book's own reading); a later choice replaces it."""
-        text = "第一章　風［＃「第一章　風」は中見出し］\n\n　風《かぜ》が鳴る。\n　風《ふう》の便り。\n　台風と風。\n"
+        text = "第一章　明日［＃「第一章　明日」は中見出し］\n\n　明日《あした》が鳴る。\n　明日《あす》の便り。\n　台明日と明日。\n"
         wid = self.put(text=text).json()["id"]
-        self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:風", "reading": "ふう"})
-        self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:風", "reading": "かぜ"})
+        self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:明日", "reading": "あす"})
+        self.c.post(f"/api/works/{wid}/attention", json={"id": "reading:明日", "reading": "あした"})
         book = self.ws.store.get_book("local", wid)
-        self.assertEqual(book["reading_dict"], [{"surface": "風", "reading": "かぜ", "source": "ruby_conflict",
+        self.assertEqual(book["reading_dict"], [{"surface": "明日", "reading": "あした", "source": "ruby_conflict",
                                                  "decided_by": "local"}])
         self.run_to_end(wid, "all")
         sent = [it["input"]["text"] for call in self.fake.calls for it in call["body"]["items"]]
-        self.assertIn("台風とかぜ。", sent)
-        self.assertIn("ふうの便り。", sent)
-        self.assertIn("かぜが鳴る。", sent)
+        self.assertIn("台明日とあした。", sent)
+        self.assertIn("あすの便り。", sent)
+        self.assertIn("あしたが鳴る。", sent)
 
     def test_guessed_chapters_are_marked_and_can_be_renamed_or_joined(self):
         d = self.put(text="印の無い本文。\n" + "波の音がした。\n" * 2500, name="long.txt").json()

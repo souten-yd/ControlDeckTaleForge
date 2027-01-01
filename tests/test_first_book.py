@@ -136,6 +136,28 @@ class AutoCasting(Base):
         self.assertTrue(all(c["local_only"] for c in self.fake.calls))
         self.code(self.c.post(self.path), 409, "nothing_to_cast")
 
+    def test_one_press_covers_most_of_the_lines_and_the_rest_follow(self):
+        def row(name, lines, cv=None):
+            return {"id": name, "name": name, "lines": lines, "cv": cv}
+        who = [row("主", 50), row("友", 30), row("師", 12), row("客", 5), row("犬", 3), row("影", 1)]
+        names = lambda people: [p["name"] for p in self.auto._batch(people)]
+        self.assertEqual(names(who), ["主", "友", "師"])                       # 92 of 101 lines
+        for p in who[:3]:
+            p["cv"] = {"id": "x"}
+        self.assertEqual(names(who), ["客", "犬"])                              # the rest; one line stays with the narrator
+        self.assertEqual(len(names([row(str(i), 10) for i in range(300)])), auto.MAX_PEOPLE)
+
+    def test_nameless_extras_get_a_voice_without_asking_for_a_character(self):
+        from backend.speakers.roster import EXTRAS
+        wid = self.book(TALK)
+        cid = self.person(wid, EXTRAS[0], [0, 1, 2, 3])
+        self.sv.ai = FakeAI(lambda *_: self.fail("an extra is many people: nothing to profile"))
+        self.ok(self.c.post(f"/api/works/{wid}/autocast"))
+        self.auto.wait(wid)
+        self.assertEqual([m["character_id"] for m in self.ok(self.c.get(f"/api/works/{wid}/autocast"))["made"]], [cid])
+        caption = [c["body"] for c in self.fake.calls if c["contribution"] == "sonic.voice.cast"][-1]["character"]["caption"]
+        self.assertTrue(caption.startswith("男性の声。"))
+
     def test_a_chosen_voice_is_kept(self):
         mine = self.designed(name="選んだ声")["id"]
         self.ok(self.c.put(f"/api/works/{self.wid}/speakers/characters/{self.a}/voice", json={"cv_id": mine}))
