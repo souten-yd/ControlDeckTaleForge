@@ -10,6 +10,7 @@ from . import jobs as jobs_mod
 from . import ui
 from .config import Settings
 from .cv import routes as cv_routes
+from .cv.auto import AutoCast, make_narrator
 from .cv.service import CvError, CvService
 from .delegation import Delegation, FakeSonicForge, HostDelegation
 from .novel_import import MAX_BYTES
@@ -19,7 +20,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 GRACE_SEC = 0.8     # a start request may wait this long for a quick finish; the work never depends on the request
 
 
@@ -132,6 +133,12 @@ def create_app(settings: Settings, store: Store | None = None,
     cv = CvService(settings, store, delegation, speakers, rate_fn=ws._rate, effective_cast=ws.effective_cast, cast_narrator=cast_narrator)
     app.state.cv = cv
     speakers.valid_ensemble = cv.valid_ensemble
+    ws.make_narrator_fn = lambda job: make_narrator(cv, cv.session_of(job))
+    auto = AutoCast(cv, store, narrator=lambda w: ws.work_prefs(w)["voice_id"] or ws.default_voice(),
+                    set_narrator=lambda v: ws.set_ui_prefs({"narrator_voice_id": v}),
+                    llm=lambda: ws.ui_prefs()["llm_model"], busy=ws.busy)
+    app.state.autocast = auto
+    ws.casting_fn = auto.running
 
     def nearby_cvs(work_id, utts, chars, labels, order, quote):
         edits = ws.work_prefs(work_id)["edits"]
@@ -143,6 +150,7 @@ def create_app(settings: Settings, store: Store | None = None,
     ws.speaker_names_fn = speakers.chapter_names
     ws.voice_map_fn, ws.cv_voices_fn = cv.voice_map, cv.shelves
     cv_routes.add(app, cv)
+    cv_routes.add_auto(app, auto)
     ws.resume_after_restart()               # imports that were being read are read again from the kept file
     page = ui.build_page()
 
@@ -251,6 +259,9 @@ def create_app(settings: Settings, store: Store | None = None,
             st = speakers.brief(w["id"])
             if st:
                 items.append({"kind": "analysis", "id": f"analysis-{w['id']}", "work_id": w["id"], "title": w["title"], **st})
+            st = auto.activity(w["id"])
+            if st:
+                items.append({"kind": "autocast", "id": f"autocast-{w['id']}", "work_id": w["id"], "title": w["title"], **st})
         items += cv.activity_items()
         return {"items": items, "running": sum(1 for i in items if i["state"] == "running"),
                 "attention": sum(1 for i in items if i["state"] in ("failed", "waiting_choice"))}

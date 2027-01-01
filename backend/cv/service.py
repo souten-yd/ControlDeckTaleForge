@@ -202,6 +202,10 @@ class CvService:
             raise CvError(e.code, status=502) from e
         except HostError as e:
             raise CvError("host_job_refused", e.code, status=502 if (e.status or 0) >= 500 else 403) from e
+        return self.session_of(job, timeout=timeout)
+
+    def session_of(self, job, *, timeout: float | None = None) -> _Session:
+        """Work that belongs to a Host Job already open (the narration that first needs a narrator)."""
         delegation = HostDelegation(self.settings.host_url, job.authorization, transport=self._host_transport,
                                     **({"timeout": timeout} if timeout else {}))
         return _Session(delegation, job.fetch_audio, job.id, job)

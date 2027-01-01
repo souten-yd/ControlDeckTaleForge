@@ -27,6 +27,7 @@ API = "/api/v1/addon-runtime"
 REFRESH_BEFORE_SEC = 300      # Host tokens live ~10 min; refresh when less than this is left
 ASSET_MAX_BYTES = 64 * 1024 * 1024   # the Host refuses more than this per asset as well
 RESULT_MAX_BYTES = 12 * 1024         # the Host keeps a terminal result to 16 KiB
+KEEP_ALIVE_SEC = 60.0                # how often a running job looks whether its credential needs rolling
 CONTROL_POLL_SEC = 5.0               # how often a Host-side cancel is looked for
 MIN_PROGRESS_GAP_SEC = 0.6           # the Host accepts job updates at 2 Hz at most
 
@@ -77,7 +78,7 @@ class HostRuntime:
             raise HostError("malformed Host answer", code="invalid_host_response") from e
         if body.get("created") is not True:
             raise HostError("Host did not create a new job", code="invalid_host_response")
-        return HostJob(self, job, f"Bearer {token}", exp)
+        return HostJob(self, job, f"Bearer {token}", exp).keep_alive()
 
 
     def staging_available(self, authorization: str) -> bool | None:
@@ -107,6 +108,7 @@ class HostJob:
         self._last_control = 0.0
         self._cancel = False
         self.finished = False
+        self._keeper_stopped = threading.Event()
 
     # -- credential
 
@@ -116,6 +118,21 @@ class HostJob:
             if self._exp - time.time() < REFRESH_BEFORE_SEC:
                 self._refresh_locked()
             return self._auth
+
+    def keep_alive(self) -> "HostJob":
+        """Roll the credential in the background until `finish`. One delegated call may last as long as the credential
+        itself, and the Host never rolls one that has already expired: refreshing only between calls loses the run."""
+        if self.finished or self._keeper_stopped.is_set():
+            return self
+        threading.Thread(target=self._keep, daemon=True, name=f"taleforge-hostjob-{self.id[:8]}").start()
+        return self
+
+    def _keep(self):
+        while not self._keeper_stopped.wait(KEEP_ALIVE_SEC):
+            try:
+                self.authorization()
+            except DelegationError:
+                pass              # a Host that is restarting: asked again, and the next real call reports it
 
     def _refresh_locked(self):
         h = self.host
@@ -177,6 +194,7 @@ class HostJob:
 
     def finish(self, status: str, *, result: dict | None = None, error: str | None = None):
         """Terminal update (succeeded / failed / canceled). Never raises; the TaleForge job tree is the record."""
+        self._keeper_stopped.set()
         if self.finished:
             return
         self.finished = True

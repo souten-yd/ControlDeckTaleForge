@@ -147,6 +147,7 @@ class Workspace:
         self.delegation = delegation
         self.fetch_audio = fetch_audio or (FakeSonicForge.fetch_audio if self.fake else _no_receiver)
         self._lock = threading.Lock()
+        self._narrator_lock = threading.Lock()
         self._runs: dict[str, dict] = {}
         self._plans: dict[str, dict] = {}
         self._imports: dict[str, threading.Thread] = {}
@@ -187,7 +188,7 @@ class Workspace:
     def work_prefs(self, work_id: str) -> dict:
         saved = self.store.get_prefs(self.owner, f"work:{work_id}")
         return {"edits": saved.get("edits", {}), "chapter": saved.get("chapter"),
-                "use_cast": saved.get("use_cast"), "voice_id": str(saved.get("voice_id") or ""), "batch_size": int(saved.get("batch_size") or 50),
+                "use_cast": saved.get("use_cast"), "voice_id": str(saved.get("voice_id") or ""), "batch_size": int(saved.get("batch_size") or generate.BATCH_DEFAULT),
                 "pause_ms": int(saved.get("pause_ms") if saved.get("pause_ms") is not None else 350),
                 "scope": saved.get("scope") if saved.get("scope") in ("first", "all", "chapter") else "first"}
 
@@ -490,9 +491,14 @@ class Workspace:
 
     def _require_idle(self, work_id: str) -> None:
         """Called under _lock before changing the audio or removing an export's inputs."""
-        export = self._exports.get(work_id)
-        if self.running(work_id) or (export and export.is_alive()):
+        if self.busy(work_id) or self.casting_fn(work_id):
             raise WorkspaceError("busy", status=409)
+
+    casting_fn = staticmethod(lambda work_id: False)   # CV studio: voices are being made and cast for this book
+
+    def busy(self, work_id: str) -> bool:
+        export = self._exports.get(work_id)
+        return self.running(work_id) or bool(export and export.is_alive())
 
     def _delete_work(self, work_id: str) -> None:
         self._require_idle(work_id)
@@ -601,12 +607,15 @@ class Workspace:
             error = {"code": m.group(1) if m else "chapter_failed", "message": ""}
         else:
             state = "idle"
+        if not alive and run and run.get("error") and pending and state in ("idle", "paused"):
+            state, error = "failed", {"code": run["error"], "message": ""}
         rate = self._rate(work_id)
         total_u = sum(len(per[i]) for i in real)
         target_u = sum(len(per[i]) for i in target)
         target_done = sum(done[i] if states[i] != "done" else len(per[i]) for i in target)
         all_left = sum(len(per[i]) - done[i] for i in real if states[i] != "done")
-        waiting = next((j for j in jobs.for_work(self.store, self.owner, work_id) if j["state"] == "waiting" and j["kind"] not in ("analysis", "export")), None)
+        waiting = next((j for j in jobs.for_work(self.store, self.owner, work_id) if j["state"] == "waiting" and j["kind"] in jobs.NARRATION), None)
+        preparing = alive and run.get("preparing")
         items = attention_items(book)
         chapters_done = sum(states[i] == "done" for i in real)
         summary_state = ("generating" if alive else "done" if all_done else "paused" if state == "paused"
@@ -634,7 +643,7 @@ class Workspace:
                 "utterances_done": target_done, "utterances_target": target_u,
                 "eta_sec": round(rate * (target_u - target_done)) if rate and alive else None,
                 "rest_sec": round(rate * all_left) if rate else None,
-                "wait": {"reason": waiting.get("wait_reason")} if waiting else None,
+                "wait": {"reason": "preparing_voice"} if preparing else {"reason": waiting.get("wait_reason")} if waiting else None,
                 "error": error,
             },
             "m4b_ready": chapters_done > 0 and not alive,
@@ -691,17 +700,16 @@ class Workspace:
                 wp["pause_ms"] = max(0, min(int(pause_ms), 3000))
             if not wp["voice_id"]:
                 wp["voice_id"] = self.default_voice()
-            if not wp["voice_id"]:
+            make_voice = not wp["voice_id"]       # nobody has chosen a narrator yet: the run makes one first
+            if make_voice and (self.make_narrator_fn is None or self.fake or not host_auth or not self.settings.host_url):
                 raise WorkspaceError("voice_required")
             host_job = None if self.fake else self._open_host_job(work_id, host_auth)
             self.store.set_prefs(self.owner, f"work:{work_id}", wp)
             gs = self.gen_settings(work_id)
-            if gs is None:
-                raise WorkspaceError("voice_required")
             stop = threading.Event()
             thread = threading.Thread(target=self._run, args=(work_id, scope, gs, stop, host_job), daemon=True,
                                       name=f"taleforge-narrate-{work_id[:8]}")
-            self._runs[work_id] = {"thread": thread, "stop": stop, "scope": scope}
+            self._runs[work_id] = {"thread": thread, "stop": stop, "scope": scope, "preparing": make_voice, "error": None}
             thread.start()
         return self.detail(work_id)
 
@@ -751,6 +759,23 @@ class Workspace:
         if run:
             run["thread"].join(timeout)
 
+    make_narrator_fn = None                            # CV studio: (host_job) -> voice id of a narrator made by the server
+
+    def _prepare_narrator(self, work_id: str, host_job):
+        """The first book of a new user: no voice exists, so one is made and becomes the default narrator."""
+        with self._narrator_lock:                      # two books started together share one narrator
+            voice = self.default_voice()
+            if not voice:
+                host_job.progress(0, 1, "designing", force=True)
+                voice = self.make_narrator_fn(host_job)
+                self.set_ui_prefs({"narrator_voice_id": voice})
+        with self._lock:
+            wp = self.work_prefs(work_id)
+            wp["voice_id"] = wp["voice_id"] or voice
+            self.store.set_prefs(self.owner, f"work:{work_id}", wp)
+            self._runs[work_id]["preparing"] = False
+        return self.gen_settings(work_id)
+
     def _run(self, work_id: str, scope: str, gs, stop: threading.Event, host_job=None) -> None:
         delegation, fetch_audio, job_id = self.delegation, self.fetch_audio, "fake-host-job"
         should_stop, progress = stop.is_set, None
@@ -765,6 +790,11 @@ class Workspace:
             job_id = ""
         status, error, result = "failed", "narration failed", None
         try:
+            if gs is None:
+                gs = self._prepare_narrator(work_id, host_job)
+            if should_stop():
+                status = "canceled"
+                return
             chapters = first_target(self._plan(work_id)["per"], gs) if scope == "first" else "all"
             if scope == "chapter":
                 chapters = [self.work_prefs(work_id)["chapter"]]
@@ -778,8 +808,11 @@ class Workspace:
         except Exception as e:  # keep the tree resumable whatever happened; never log book text
             log.error("narration run failed: %s", type(e).__name__)
             error = type(e).__name__
+            run = self._runs.get(work_id)
+            if run and run["preparing"]:      # no narration job exists yet to carry the reason: the screen reads it here
+                run["error"] = error = e.code if isinstance(e, DelegationError) else "voice_failed"
             for j in jobs.for_work(self.store, self.owner, work_id):
-                if j["state"] in ("running", "waiting") and j["kind"] not in ("analysis", "export"):
+                if j["state"] in ("running", "waiting") and j["kind"] in jobs.NARRATION:
                     try:
                         jobs.transition(self.store, self.owner, j["id"], "interrupted")
                     except jobs.JobError:
