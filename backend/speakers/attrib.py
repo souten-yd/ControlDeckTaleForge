@@ -47,7 +47,7 @@ def ql2(call, chunks: list, cast: list | None, par: int, *, system: str, stage: 
     def run(ch, splittable):
         n = len(ch["ids"])
         here = R.present(ch, cast) if cast else cast
-        txt = call(stage, system, D.chunk_task(ch, here) + f"\n\n上の対象の台詞 {n} 件について、1 行ずつ答えよ。",
+        txt = call(stage, system, D.chunk_task(ch, here) + D.inside_note(ch) + f"\n\n上の対象の台詞 {n} 件について、1 行ずつ答えよ。",
                    max_tokens=40 * n + 100, label=f"chunk {ch['n']}", splittable=splittable)
         got = parse_lines(txt)
         return {q: {"speaker": group_answer(got.get(q, ("UNKNOWN", 0.0))[0], cast), "conf": got.get(q, ("UNKNOWN", 0.0))[1],

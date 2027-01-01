@@ -134,13 +134,28 @@ def chunks(doc: Doc) -> list[dict]:
         ids = MARK.findall(body)
         if ids:
             n += 1
-            out.append({"n": n, "ids": ids, "body": body, "ctx": ctx})
+            out.append({"n": n, "ids": ids, "body": body, "ctx": ctx,
+                        "inside": [q for q in ids if inside_sentence(doc, doc.by_qid[q])]})
         pos = end
     return out
 
 
 def cast_listing(cast: list) -> str:
     return "\n".join(f"- {c['name']}（別名: {'、'.join(c.get('aliases', [])) or 'なし'}）{c.get('note', '')}" for c in cast)
+
+
+def inside_sentence(doc: Doc, q: Quote) -> bool:
+    """Narration touches the bracket on both sides (… は「…」として …): measured on hand-labelled lines, 5 of 7 such
+    brackets were a term, a title or an emphasis that nobody says."""
+    return not q.thought and doc.text[q.open - 1:q.open].strip(" \n\u3000。！？!?」』）)—―─…") != "" and \
+        doc.text[q.close:q.close + 1].strip(" \n\u3000") != ""
+
+
+def inside_note(ch: dict) -> str:
+    """Tells the judge which brackets of this chunk stand inside a sentence ("" when none)."""
+    here = [q for q in ch["ids"] if q in ch.get("inside", ())]
+    return ("\n\n文の途中に置かれた括弧: " + ", ".join(here) + "。題名・語句の引用・強調・様子のたとえなら、誰の台詞でもないので NONE。"
+            "実際に声に出した言葉なら、その話者。") if here else ""
 
 
 def chunk_task(ch: dict, cast: list | None, label: str = "塊") -> str:
@@ -230,7 +245,8 @@ def halve(ch: dict) -> list[dict]:
     for b, c in parts:
         ids = MARK.findall(b)
         if ids:
-            out.append({"n": ch["n"], "ids": ids, "body": b, "ctx": c})
+            out.append({"n": ch["n"], "ids": ids, "body": b, "ctx": c,
+                        "inside": ch.get("inside", [])})
     return out
 
 
