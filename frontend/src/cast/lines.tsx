@@ -291,7 +291,7 @@ export function FixSheet({ work }: { work: WorkDetail | null }) {
     if (!origin || busy) return;
     closeFix();
     const ok = ready || await generate("chapter", { rebuild_line: origin.id });
-    if (ok && app.get().workId === work.id) app.set({ playing: line.chapter, seekLine: origin.id });
+    if (ok && app.get().workId === work.id) app.set({ playing: line.chapter, playerOpen: true, seekLine: origin.id });
   };
   return (
     <Sheet open onClose={closeFix} title={t(fix.fromQueue ? "cast.fix.titleQueue" : "cast.fix.title", { i: fix.at + 1, n: fix.items.length })}

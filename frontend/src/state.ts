@@ -1,6 +1,6 @@
 import { confirmDialog, createStore, describeError, t, toast } from "@forge/kit";
-import { castRunning, loadCast, refreshFixContext } from "./cast/state";
-import { setActivityChanged, setCastChanged } from "./cv/state";
+import { cast, castRunning, closeCast, loadCast, refreshFixContext } from "./cast/state";
+import { closeStudio, cv, setActivityChanged, setCastChanged } from "./cv/state";
 import { backend, type Activity, type GenerateBody, type ImportStatus, type LlmChoice, type Scope, type VoiceList, type WorkDetail, type WorkSummary } from "./api";
 
 export type View = "create" | "library" | "activity" | "settings";
@@ -28,6 +28,8 @@ interface AppState {
   rename: RenameTarget | null;
   /** いま聞いている章。 */
   playing: number | null;
+  /** 再生画面（舞台）を開いているか。閉じていても、聞いている章は下の小さな帯で鳴り続ける。 */
+  playerOpen: boolean;
   /** この画面で選び直した声（空なら本に保存されている声）。 */
   voiceChoice: string;
   seekLine?: string;
@@ -39,7 +41,7 @@ interface AppState {
 
 export const app = createStore<AppState>({
   view: "create", workId: "", work: null, works: [], loaded: false, voices: null, llm: null, activity: null, importId: "",
-  importing: "", importError: null, actionError: null, attentionOpen: false, rename: null, playing: null, voiceChoice: "",
+  importing: "", importError: null, actionError: null, attentionOpen: false, rename: null, playing: null, playerOpen: false, voiceChoice: "",
 });
 
 // 配役が変わると、できた章が作り直しになる。開いている本の状態を読み直す。
@@ -47,7 +49,8 @@ export async function reloadVoices(): Promise<void> {
   try { app.set({ voices: await backend().voices() }); }
   catch (error) { app.set({ actionError: error }); }
 }
-setCastChanged(() => {
+/** 配役が変わった（声の登録・割り当て・おまかせ配役）。開いている本と棚を読み直す。 */
+export function castChanged(): void {
   refreshFixContext();
   void reloadVoices();
   const id = app.get().workId;
@@ -55,7 +58,8 @@ setCastChanged(() => {
     if (id === app.get().workId) setWork(work);
   }).catch(error => app.set({ actionError: error }));
   void reloadWorks();
-});
+}
+setCastChanged(castChanged);
 
 export const isRunning = (work: Pick<WorkSummary, "progress"> | null): boolean =>
   work?.progress.state === "running" || work?.progress.state === "stopping";
@@ -164,8 +168,11 @@ export async function openWork(id: string, show = true): Promise<void> {
   try {
     const work = await backend().detail(id);
     if (request !== opening) return;
+    // 聞いている本を開き直しただけなら、音は止めない（舞台を畳んで、本の画面を見せる）。
+    const same = app.get().workId === id && app.get().playing !== null;
     setWork(work);
-    app.set({ actionError: null, importError: null, playing: null, immersive: false, sleepUntil: 0, seekPoint: undefined, seekLine: undefined });
+    app.set({ actionError: null, importError: null, playerOpen: false, immersive: false,
+      ...(same ? {} : { playing: null, sleepUntil: 0, seekPoint: undefined, seekLine: undefined }) });
     if (show) navigate("create");
   } catch (error) {
     if (request !== opening) return;
@@ -337,5 +344,22 @@ export async function deleteWork(work: Pick<WorkSummary, "id" | "title">): Promi
 
 export function play(index: number | null, point?: import("./api").ListeningPoint): void {
   backend().speaker?.stop();
-  app.set({ playing: index, seekLine: undefined, seekPoint: point, ...(index === null ? { immersive: false, sleepUntil: 0 } : {}) });
+  app.set({ playing: index, playerOpen: index !== null, seekLine: undefined, seekPoint: point, ...(index === null ? { immersive: false, sleepUntil: 0 } : {}) });
+}
+
+/** 台本つきで聴ける章（本番の音がある章）なら、その番号。 */
+export function listeningChapter(work: WorkDetail | null, playing: number | null): number | null {
+  return work && playing !== null && backend().script && work.chapters[playing]?.state === "done" ? playing : null;
+}
+
+/** 再生画面を畳む（音は続く）／開く。 */
+export function minimizePlayer(): void {
+  app.set({ playerOpen: false, immersive: false });
+  if (typeof document !== "undefined" && document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+}
+export function expandPlayer(): void {
+  if (cast.get().open) closeCast();
+  if (cv.get().studio.open) closeStudio();
+  app.set({ playerOpen: true });
+  if (app.get().view !== "create") navigate("create");
 }

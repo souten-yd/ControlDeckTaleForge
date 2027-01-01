@@ -59,6 +59,10 @@ try {
 }
 
 async function assignedShelf(page, errors) {
+  // The primary actions and the chapters come first; voices and casting are one step in.
+  assert.ok(await page.locator('[data-tf-play="0"]').evaluate(el => el.getBoundingClientRect().top < innerHeight), "chapters are on the first screen");
+  assert.equal(await page.locator("[data-tf-compare]").count(), 0);
+  await page.locator("[data-tf-voice-open]").click();
   await page.locator("[data-tf-compare]").click();
   await page.locator('[data-tf-narrator="月乃"]').waitFor();
   assert.equal(await page.locator("[data-tf-narrator]").count(), 3);
@@ -99,6 +103,19 @@ async function assignedShelf(page, errors) {
   await audio.evaluate(a => a.pause());
   await page.locator('[data-tf-line="4"][aria-current=true]').waitFor();
   await full.click();
+  await page.getByRole("button", { name: /章一覧/ }).click();
+  await page.locator("[data-tf-resume]").waitFor();
+  // Leaving the player keeps the chapter in a mini player, on other views too; it opens the same place again.
+  await page.locator("[data-tf-mini-toggle]").click();
+  assert.equal(await audio.evaluate(a => a.paused), false);
+  await page.getByText("ライブラリ", { exact: true }).first().click();
+  await page.locator('[data-tf-view="library"]').waitFor();
+  assert.equal(await audio.evaluate(a => a.paused), false);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await page.locator("[data-tf-mini-toggle]").click();
+  assert.equal(await audio.evaluate(a => a.paused), true);
+  await page.locator("[data-tf-mini-open]").click();
+  await page.locator('[data-tf-script][data-mini=false] [data-tf-line="4"][aria-current=true]').waitFor();
   await page.getByRole("button", { name: /章一覧/ }).click();
   await page.locator("[data-tf-resume]").waitFor();
   await page.reload();
@@ -170,6 +187,7 @@ async function assignedShelf(page, errors) {
   await page.goto("http://127.0.0.1:" + Number(process.argv[2]) + "/");
   await page.getByText("ライブラリ", { exact: true }).first().click();
   await page.getByText("月白の航路", { exact: true }).first().click();
+  await page.locator("[data-tf-voice-open]").click();
   await page.locator('[data-tf-role="澪"] button').click();
   await page.locator('[data-tf-cv-make-for]').click();
   assert.equal(await page.locator('[data-tf-cv-age]').inputValue(), "");
@@ -179,6 +197,7 @@ async function assignedShelf(page, errors) {
   await page.reload();
   await page.getByText("ライブラリ", { exact: true }).first().click();
   await page.getByText("月白の航路", { exact: true }).first().click();
+  await page.locator("[data-tf-voice-open]").click();
   await page.locator('[data-tf-role="澪"] button').click();
   await page.locator("[data-tf-cv-make-for]").click();
   assert.equal(await page.locator("[data-tf-cv-age]").inputValue(), "");
