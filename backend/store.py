@@ -129,7 +129,7 @@ class Store:
             c.execute(sa.delete(books).where(books.c.owner == owner, books.c.work_id == work_id))
             # children before parents (batch -> chapter -> book)
             c.execute(sa.delete(imports).where(imports.c.owner == owner, imports.c.work_id == work_id))
-            for kind in ("export", "analysis", "batch", "chapter", "book"):
+            for kind in ("autocast", "export", "analysis", "batch", "chapter", "book"):
                 c.execute(sa.delete(jobs).where(jobs.c.owner == owner, jobs.c.work_id == work_id,
                                                 jobs.c.kind == kind))
             c.execute(sa.delete(works).where(works.c.owner == owner, works.c.id == work_id))
