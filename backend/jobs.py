@@ -10,7 +10,8 @@ import sqlalchemy as sa
 
 from .store import Store, jobs
 
-KINDS = ("book", "chapter", "batch", "analysis", "export")   # export: the M4B of the finished chapters
+KINDS = ("book", "chapter", "batch", "analysis", "export", "autocast")   # export: the M4B of the finished chapters
+NARRATION = frozenset({"book", "chapter", "batch"})   # the tree of one narration run
 TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 ALLOWED = {
     "queued": {"running", "cancelled"},

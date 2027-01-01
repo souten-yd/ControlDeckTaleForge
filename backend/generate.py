@@ -26,12 +26,15 @@ from .store import Store
 
 ADDON, KIND, CONTRIBUTION = "sonic-forge", "agent_tools", "sonic.generate.batch"
 BATCH_MAX = 50  # SonicForge schema maxItems
+# One line takes 5-10 s on the real machine and one Host call may last 600 s: a full 50 would run into that limit, and
+# progress and "stop" only move between batches. 12 lines are about a minute or two.
+BATCH_DEFAULT = 12
 
 
 @dataclass(frozen=True)
 class GenerateSettings:
     narrator_voice_id: str
-    batch_size: int = 50   # <= 50; the real time per batch is measured at integration (Host limit 600 s)
+    batch_size: int = BATCH_DEFAULT
     max_chars: int = utterances.MAX_CHARS
     pause_ms: int = 350
     quality: str = "balanced"
