@@ -27,6 +27,7 @@ from backend.config import Settings
 from backend.speakers import models as speaker_models
 from backend.speakers.ai import AIError, HostAI
 from backend.store import Store
+from tests import flow_help
 
 BOOK = "みなとの灯台\n架空 作者\n\n第一章　朝［＃「第一章　朝」は中見出し］\n\n　灯台守の朝は早い。\n「おはよう」と少女は言った。\n　海は静かだった。\n「いい天気」\n"
 BASE = "/api/v1/addon-runtime/tale-forge"
@@ -90,13 +91,13 @@ class Base(unittest.TestCase):
         return self.c.put("/api/ui/preferences", json={"llm_model": alias}).json()["llm_model"]
 
     def start(self):
-        r = self.c.post(f"/api/works/{self.wid}/speakers/analysis", json={}, headers=HEAD)
-        self.assertEqual(r.status_code, 200, r.text)
+        r = flow_help.analyse(self.c, self.wid, headers=HEAD)
+        self.assertEqual(r.status_code, 202, r.text)
         return r.json()
 
     def run_all(self):
         self.start()
-        self.sv.wait(self.wid)
+        flow_help.wait(self.app, self.wid)
         return self.c.get(f"/api/works/{self.wid}/speakers/analysis").json()
 
 
@@ -134,8 +135,8 @@ class Choosing(Base):
         # a model that can think is asked to where the pipeline wants it
         self.host.completes.clear()
         self.choose("qwen4-35b-a3b")
-        self.c.post(f"/api/works/{self.wid}/speakers/analysis", json={"fresh": True}, headers=HEAD)
-        self.sv.wait(self.wid)
+        flow_help.analyse(self.c, self.wid, fresh=True, headers=HEAD)
+        flow_help.wait(self.app, self.wid)
         self.assertEqual({b.get("model") for b in self.host.completes}, {"qwen4-35b-a3b"})
         self.assertTrue(any(b["thinking"] for b in self.host.completes))
 
@@ -149,8 +150,8 @@ class Choosing(Base):
             self.assertEqual({b.get("model") for b in self.host.completes}, {"small-4b", "qwen4-35b-a3b"})   # the other reads once more
             self.host.completes.clear()
             self.choose("qwen4-35b-a3b")
-            self.c.post(f"/api/works/{self.wid}/speakers/analysis", json={"fresh": True}, headers=HEAD)
-            self.sv.wait(self.wid)
+            flow_help.analyse(self.c, self.wid, fresh=True, headers=HEAD)
+            flow_help.wait(self.app, self.wid)
             self.assertEqual(self.host.completes[0]["model"], "qwen4-35b-a3b")
 
     def test_a_model_nobody_measured_is_not_recommended(self):
@@ -207,7 +208,7 @@ class Waking(Base):
         self.assertEqual((st["state"], st["llm"]["waking"], st.get("error")), ("running", True, None))
         self.assertEqual(self.host.completes[0]["timeout_seconds"], 300)     # the first call has room for the wake
         self.host.gate.set()
-        self.sv.wait(self.wid)
+        flow_help.wait(self.app, self.wid)
         st = self.c.get(f"/api/works/{self.wid}/speakers/analysis").json()
         self.assertFalse(st["llm"]["waking"])
         self.assertLess(min(b["timeout_seconds"] for b in self.host.completes[1:]), 300)   # later plain calls keep their own limit
@@ -215,14 +216,14 @@ class Waking(Base):
         self.choose("qwen4-35b-a3b")
         self.host.completes.clear()
         self.host.gate = threading.Event()
-        self.c.post(f"/api/works/{self.wid}/speakers/analysis", json={"fresh": True}, headers=HEAD)
+        flow_help.analyse(self.c, self.wid, fresh=True, headers=HEAD)
         for _ in range(100):
             if self.host.completes:
                 break
             time.sleep(0.05)
         self.assertFalse(self.c.get(f"/api/works/{self.wid}/speakers/analysis").json()["llm"]["waking"])
         self.host.gate.set()
-        self.sv.wait(self.wid)
+        flow_help.wait(self.app, self.wid)
 
     def test_a_timeout_or_refusal_is_a_failure_with_its_own_code(self):
         self.host.complete_status = 504

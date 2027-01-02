@@ -1,0 +1,203 @@
+{
+ "books": [
+  "body",
+  "owner",
+  "work_id"
+ ],
+ "cv_cast": [
+  "cv_id",
+  "name",
+  "owner",
+  "scope",
+  "updated"
+ ],
+ "cv_cast_history": [
+  "at",
+  "id",
+  "name",
+  "new_cv",
+  "old_cv",
+  "owner",
+  "scope"
+ ],
+ "cv_drafts": [
+  "candidates",
+  "created",
+  "done",
+  "error",
+  "id",
+  "input",
+  "method",
+  "owner",
+  "phase",
+  "state",
+  "total",
+  "updated",
+  "voice_id"
+ ],
+ "cv_voices": [
+  "base_voice_id",
+  "created",
+  "description",
+  "engine",
+  "fake",
+  "id",
+  "method",
+  "name",
+  "note",
+  "owner",
+  "rev",
+  "rights_basis",
+  "rights_confirmed",
+  "sample_text",
+  "seed",
+  "series_id",
+  "shelf",
+  "updated",
+  "voice_id"
+ ],
+ "imports": [
+  "created",
+  "error",
+  "id",
+  "name",
+  "owner",
+  "state",
+  "updated",
+  "work_id"
+ ],
+ "jobs": [
+  "created",
+  "done",
+  "error",
+  "external_job_id",
+  "id",
+  "input_rev",
+  "kind",
+  "operation_key",
+  "owner",
+  "parent_id",
+  "state",
+  "total",
+  "updated",
+  "wait_reason",
+  "work_id"
+ ],
+ "prefs": [
+  "body",
+  "owner",
+  "scope"
+ ],
+ "series": [
+  "author",
+  "created",
+  "id",
+  "owner",
+  "title"
+ ],
+ "series_characters": [
+  "aliases",
+  "corrections",
+  "fingerprint",
+  "history",
+  "name",
+  "note",
+  "owner",
+  "personas",
+  "series_id",
+  "updated",
+  "voice_policy"
+ ],
+ "series_works": [
+  "owner",
+  "series_id",
+  "work_id"
+ ],
+ "speaker_calls": [
+  "chars_in",
+  "chars_out",
+  "created",
+  "id",
+  "key",
+  "label",
+  "owner",
+  "provenance",
+  "response",
+  "run_id",
+  "sec",
+  "stage",
+  "thinking",
+  "work_id"
+ ],
+ "speaker_characters": [
+  "aliases",
+  "created",
+  "fingerprint",
+  "id",
+  "merged_into",
+  "name",
+  "note",
+  "origin",
+  "owner",
+  "voice_policy",
+  "work_id"
+ ],
+ "speaker_corrections": [
+  "at",
+  "id",
+  "new_persona",
+  "new_speaker",
+  "old_persona",
+  "old_speaker",
+  "owner",
+  "text",
+  "utt_id",
+  "work_id"
+ ],
+ "speaker_ensemble": [
+  "cv_id",
+  "owner",
+  "utt_id",
+  "work_id"
+ ],
+ "speaker_labels": [
+  "attention",
+  "auto_persona",
+  "auto_speaker",
+  "conf",
+  "evidence",
+  "human",
+  "idx",
+  "owner",
+  "persona",
+  "qid",
+  "reveal_utt",
+  "run_id",
+  "source",
+  "speaker",
+  "surface",
+  "suspect_from",
+  "updated",
+  "utt_id",
+  "work_id"
+ ],
+ "speaker_runs": [
+  "config",
+  "created",
+  "id",
+  "input_rev",
+  "job_id",
+  "owner",
+  "stage",
+  "summary",
+  "updated",
+  "work_id"
+ ],
+ "works": [
+  "classification",
+  "created",
+  "id",
+  "owner",
+  "title"
+ ]
+}

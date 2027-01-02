@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type CSSProperties, type RefObject } from "react";
 import { describeError, t, toast } from "@forge/kit";
-import { backend, type ChapterScript, type Listening, type ListeningPoint, type WorkDetail } from "./api";
+import { backend, canPlay, type ChapterScript, type Listening, type ListeningPoint, type WorkDetail } from "./api";
 import { app, play } from "./state";
 
 export function clock(value: number) {
@@ -24,13 +24,13 @@ const PlayGlyph = () => <svg viewBox="0 0 32 32" width="18" height="18" fill="cu
 export function Resume({ work }: { work: WorkDetail }) {
   if (!backend().script) return null;
   const p = work.listening?.position;
-  if (p && work.chapters[p.chapter]?.state === "done") {
+  if (p && canPlay(work.chapters[p.chapter])) {
     return <button type="button" className="tf-gold tf-resume" data-tf-resume onClick={() => play(p.chapter, p)}>
       <PlayGlyph /><b>{t(p.book_end ? "read.again" : "read.resume")}</b><span>{work.chapters[p.chapter].title} · {clock(p.seconds)}</span>
     </button>;
   }
   const first = work.chapters.find(c => c.state !== "empty");
-  if (p || first?.state !== "done") return null;
+  if (p || !first || !canPlay(first)) return null;
   return <button type="button" className="tf-gold tf-resume" data-tf-listen onClick={() => play(first.index)}>
     <PlayGlyph /><b>{t("read.listen")}</b><span>{first.title}</span>
   </button>;
@@ -92,7 +92,7 @@ export function Controls({ work, index, audio, script, next, autoStart }: {
   const [now, setNow] = useState(Date.now);
   const latest = useRef({ continuous, next, autoStart, until });
   latest.current = { continuous, next, autoStart, until };
-  const previous = work.chapters.slice(0, index).reverse().find(c => c.state === "done");
+  const previous = work.chapters.slice(0, index).reverse().find(c => canPlay(c));
   const first = work.chapters.find(c => c.state !== "empty");
   function point(el: HTMLAudioElement): ListeningPoint {
     const seconds = el.currentTime;
@@ -235,8 +235,8 @@ export function Controls({ work, index, audio, script, next, autoStart }: {
     {panel && <div className="tf-drawer" data-tf-panel={panel} role="group" aria-label={t(`read.${panel}`)} ref={drawer}>
       <div className="tf-drawer-head" {...drag}><i aria-hidden="true" /><b>{t(`read.${panel}`)}</b><button type="button" onClick={() => show(null)}>{t("fk.close")}</button></div>
       {panel === "chapters" ? <>
-        <button data-tf-start disabled={first?.state !== "done"} onClick={() => first && go(first.index)}>↤　{t("read.start")}</button>
-        {work.chapters.map(c => <button key={c.index} disabled={c.state !== "done"} aria-current={index === c.index}
+        <button data-tf-start disabled={!canPlay(first)} onClick={() => first && go(first.index)}>↤　{t("read.start")}</button>
+        {work.chapters.map(c => <button key={c.index} disabled={!canPlay(c)} aria-current={index === c.index}
           onClick={() => go(c.index)}><i aria-hidden="true">{String(c.index + 1).padStart(2, "0")}</i><span>{c.title}</span></button>)}
       </> : panel === "marks" ? <>
         <button data-tf-add-mark disabled={marks.length >= 200} onClick={() => {
@@ -245,7 +245,7 @@ export function Controls({ work, index, audio, script, next, autoStart }: {
             save({ marks: [...marks, mark].sort((a, b) => a.anchor - b.anchor || a.offset - b.offset) });
         }}>＋　{t("read.add")}</button>
         {marks.map((m, i) => <div className="tf-mark" key={i}>
-          <button disabled={work.chapters[m.chapter]?.state !== "done"} onClick={() => go(m.chapter, m)}>
+          <button disabled={!canPlay(work.chapters[m.chapter])} onClick={() => go(m.chapter, m)}>
             {work.chapters[m.chapter]?.title} · {clock(m.seconds)}</button>
           <button aria-label={t("read.remove")} onClick={() => save({ marks: marks.filter((_, j) => j !== i) })}>×</button>
         </div>)}

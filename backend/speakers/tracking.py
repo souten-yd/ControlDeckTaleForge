@@ -26,9 +26,11 @@ def _parse(txt, cast):
     return got
 
 
-def run(call, doc: D.Doc, cast: list, rows: dict, protected: set, par: int) -> tuple[dict, set, dict]:
-    """Returns ({qid: new speaker name}, conflicting qids, stats)."""
+def run(call, doc: D.Doc, cast: list, rows: dict, protected: set, par: int, scope: set | None = None) -> tuple[dict, set, dict]:
+    """Returns ({qid: new speaker name}, conflicting qids, stats). `scope`: only the exchanges that hold one of these quotes."""
     runs = D.find_runs(doc, MIN_RUN)
+    if scope is not None:
+        runs = [rn for rn in runs if any(q.qid in scope for q in rn)]
 
     def lst_of(text):
         """The people around these lines (the whole cast when it is small)."""

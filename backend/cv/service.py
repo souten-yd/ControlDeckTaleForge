@@ -857,6 +857,12 @@ class CvService:
         sid = self.speakers.repo.series_of(work_id)
         return ([f"series:{sid}"] if sid else []) + [f"work:{work_id}"]
 
+    def _auto_bound(self, scopes: list[str]) -> set:
+        """(scope, name, cv id) of the bindings the server chose by itself."""
+        a = t.cast_auto.c
+        with self.engine.connect() as c:
+            return {tuple(r) for r in c.execute(sa.select(a.scope, a.name, a.cv_id).where(a.owner == self.owner, a.scope.in_(scopes)))}
+
     def _bindings(self, scopes: list[str]) -> dict:
         with self.engine.connect() as c:
             rows = c.execute(sa.select(t.cast).where(t.cast.c.owner == self.owner, t.cast.c.scope.in_(scopes))).mappings().all()
@@ -977,7 +983,9 @@ class CvService:
                 out[lb["utt_id"]] = cv["voice_id"]
         return out
 
-    def cast_voices(self, work_id: str) -> dict:
+    def cast_voices(self, work_id: str, advice: bool = True) -> dict:
+        """`advice=False` leaves out `direction` (how each person talks, read from every line): the shelf asks for
+        every book every few seconds and only counts."""
         utts, _doc, chars, labels, order = self.speakers._state(work_id)
         conflicts, local_only = {}, set()
         resolved = self._resolve(work_id, chars, conflicts, local_only)
@@ -996,10 +1004,10 @@ class CvService:
                     person = voice.subject(lb, chars, order)
                     yield (person if person in chars else None, lb["qid"], u["text"],
                            lb["human"] or not lb["attention"], u["chapter"])
-        advice, _ = directions(examples())
+        advice = directions(examples())[0] if advice else {}
         sid = self.speakers.repo.series_of(work_id)
         series = self.speakers.repo.get_series(sid) if sid else None
-        rows = []
+        rows, auto = [], self._auto_bound(self._scopes(work_id))
         for cid, c in chars.items():
             if c.get("merged_into"):
                 continue
@@ -1009,16 +1017,30 @@ class CvService:
                          "direction": advice.get(cid), "book_only": cid in local_only or bool(hit and hit["scope"].startswith("work:")),
                          "cv": {"id": cv["id"], "name": cv["name"], "rev": cv["rev"], "shelf": cv["shelf"],
                                 "series_id": cv["series_id"]} if cv else None,
-                         "via": (hit["scope"].split(":")[0] if cv else None), "matched_by": hit["by"] if cv else None})
+                         "via": (hit["scope"].split(":")[0] if cv else None), "matched_by": hit["by"] if cv else None,
+                         "auto": bool(cv and (hit["scope"], hit["name"], hit["cv_id"]) in auto)})
         rows.sort(key=lambda r: -r["lines"])
         return {"work_id": work_id, "scope": {"kind": "series" if sid else "work", "series_id": sid,
                                               "title": series["title"] if series else None},
                 "characters": rows, "unassigned": sum(1 for r in rows if r["lines"] and not r["cv"]),
                 "narrator_lines": len(utts) - simultaneous - sum(n for s, n in lines.items() if s in chars and resolved.get(s))}
 
-    def assign(self, work_id: str, cid: str, cv_id: str | None, *, dry_run: bool = False, expected: str | None = "__any__") -> dict:
+    def lines_in(self, work_id: str, chapters) -> dict:
+        """Character id -> the lines that person speaks in these chapters (indexes), counted as `cast_voices` does."""
+        utts, _doc, chars, labels, order = self.speakers._state(work_id)
+        chapters, out = set(chapters), {}
+        for lb in labels:
+            if lb.get("cv_ids") or lb["utt_id"] not in order or utts[order[lb["utt_id"]]]["chapter"] not in chapters:
+                continue
+            s = voice.subject(lb, chars, order)
+            out[s] = out.get(s, 0) + 1
+        return out
+
+    def assign(self, work_id: str, cid: str, cv_id: str | None, *, dry_run: bool = False, expected: str | None = "__any__",
+               auto: bool = False) -> dict:
         """Give a character a CV (or take it away). Written to the series when the book is in one, so the next volume
-        gets it without asking. `dry_run` only counts the lines that would be read again in another voice."""
+        gets it without asking. `dry_run` only counts the lines that would be read again in another voice.
+        `auto`: the server chose it (auto cast); anything else is a person's choice and is remembered as one."""
         utts, _doc, chars, labels, order = self.speakers._state(work_id)
         if cid not in chars or chars[cid].get("merged_into"):
             raise CvError("unknown_character", status=404)
@@ -1049,6 +1071,10 @@ class CvService:
             scope, name = (cur["scope"], cur["name"]) if cur else (scopes[-1 if cid in local_only else 0], chars[cid]["name"])
             if cv_id is not None:
                 c.execute(sa.insert(t.cast).values(owner=self.owner, scope=scope, name=name, cv_id=cv_id, updated=now))
+            a = t.cast_auto.c
+            c.execute(sa.delete(t.cast_auto).where(a.owner == self.owner, a.scope == scope, a.name == name))
+            if auto and cv_id is not None:
+                c.execute(sa.insert(t.cast_auto).values(owner=self.owner, scope=scope, name=name, cv_id=cv_id, at=now))
             c.execute(sa.insert(t.cast_history).values(owner=self.owner, scope=scope, name=name,
                                                        old_cv=cur["cv_id"] if cur else None, new_cv=cv_id, at=now))
         return impact
@@ -1063,6 +1089,6 @@ class CvService:
 
     def forget_work(self, work_id: str):
         with self.engine.begin() as c:
-            for table in (t.cast, t.cast_history):
+            for table in (t.cast, t.cast_history, t.cast_auto):
                 c.execute(sa.delete(table).where(table.c.owner == self.owner, table.c.scope == f"work:{work_id}"))
 

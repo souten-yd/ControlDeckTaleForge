@@ -7,12 +7,14 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import jobs as jobs_mod
+from . import flow as flow_routes
 from . import ui
 from .host import LineKey
 from .config import Settings
 from .cv import routes as cv_routes
 from .cv.auto import AutoCast, make_narrator
 from .cv.service import CvError, CvService
+from .flow import Flow
 from .delegation import Delegation, FakeSonicForge, HostDelegation
 from .novel_import import MAX_BYTES
 from .speakers import routes as speaker_routes
@@ -22,7 +24,7 @@ from .speakers.service import SpeakerError, SpeakerService
 from .store import Store
 from .workspace import Workspace, WorkspaceError
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 GRACE_SEC = 0.8     # a start request may wait this long for a quick finish; the work never depends on the request
 
 
@@ -57,10 +59,6 @@ class LineEdit(BaseModel):
 class GenerateIn(BaseModel):
     edit: LineEdit | None = None
     rebuild_line: str | None = Field(default=None, min_length=1, max_length=120)
-    scope: str = "first"                       # "first" (default: one chapter) | "all"
-    voice_id: str | None = Field(default=None, max_length=200)
-    batch_size: int | None = Field(default=None, ge=1, le=50)
-    pause_ms: int | None = Field(default=None, ge=0, le=3000)
 
 
 class ListeningPoint(BaseModel):
@@ -99,57 +97,30 @@ def create_app(settings: Settings, store: Store | None = None,
     speakers = SpeakerService(store, owner, ai or HostAI(), rate_fn=ws._rate)
     app.state.speakers = speakers
 
-    line_key = LineKey(lambda auth: ws._open_host_job(None, auth, kind="人物と声の判定の順番待ち"))
+    line_key = LineKey(lambda auth: ws._open_host_job(None, auth, kind="順番待ち"))
+    hosted = bool(settings.host_url) and not ws.fake     # without a Host route (tests, fake mode) the parts use their own
 
-    def host_ai(work_id: str, auth: str | None):
-        """The speaker run calls the Host's ai.inference with the credential of its own Host Job (the same
-        machinery as narration). Without a Host route (tests, fake mode, a direct call) the service's own AI is used."""
-        if ai is not None or ws.fake or not auth or not settings.host_url:
-            return None
-
-        def factory():
-            # The Host Job is opened with the user's request, so a refusal is told at once.
-            job = ws._open_host_job(work_id, auth, kind="人物と声の判定")
-            return lambda: pick(job), lambda status, error: job.finish(status, error=error)
-
-        def later():
-            # Somebody is ahead: no Job of its own until its turn (LineKey).
-            authorization, release = line_key.hold(auth)
-            opened = []
-
-            def turn():
-                opened.append(ws._open_host_job(work_id, authorization(), kind="人物と声の判定", detached=True))
-                release()
-                return pick(opened[0])
-
-            def finish(status, error):
-                release()
-                for job in opened:
-                    job.finish(status, error=error)
-            return turn, finish
-
-        def pick(job):
-            # The model the user chose (settings). Read the list once with the job's credential: a model that is gone
-            # falls back to the default, one that cannot think is never asked to, a stopped one is woken by the Host.
-            choice = ws.llm_choice(job.authorization() if job else None)
-            wanted = choice["selected"] or choice["recommended"]
-            picked = next((m for m in choice["models"] if m["alias"] == wanted), None)
-            alias = wanted if picked or choice["source"] != "host" else ""
-            loaded = picked["loaded"] if picked else (any(m["loaded"] for m in choice["models"]) if choice["source"] == "host" else None)
-            host = HostAI(settings.host_url, job.authorization, transport=ws._host_transport, model=alias or None,
-                          thinking_supported=picked["thinking"] if picked else True,
-                          context_tokens=picked["context_tokens"] if picked else None)
-            other = speaker_models.second(choice["models"], alias)
-            if other:
-                host.second = HostAI(settings.host_url, job.authorization, transport=ws._host_transport, model=other["alias"],
-                                     thinking_supported=other["thinking"], context_tokens=other["context_tokens"])
-            speakers.set_llm(work_id, {"alias": alias, "display_name": picked["display_name"] if picked else "",
-                                       "removed": choice["removed"], "thinking": picked["thinking"] if picked else None,
-                                       "loaded_at_start": loaded}, host)
-            return host
-        factory.later = later
-        return factory
-    speaker_routes.add(app, speakers, host_ai)
+    def pick(work_id, job):
+        """What the speaker analysis calls: the Host's ai.inference with the credential of the step's own Host Job."""
+        # The model the user chose (settings). Read the list once with the job's credential: a model that is gone
+        # falls back to the default, one that cannot think is never asked to, a stopped one is woken by the Host.
+        choice = ws.llm_choice(job.authorization() if job else None)
+        wanted = choice["selected"] or choice["recommended"]
+        picked = next((m for m in choice["models"] if m["alias"] == wanted), None)
+        alias = wanted if picked or choice["source"] != "host" else ""
+        loaded = picked["loaded"] if picked else (any(m["loaded"] for m in choice["models"]) if choice["source"] == "host" else None)
+        host = HostAI(settings.host_url, job.authorization, transport=ws._host_transport, model=alias or None,
+                      thinking_supported=picked["thinking"] if picked else True,
+                      context_tokens=picked["context_tokens"] if picked else None)
+        other = speaker_models.second(choice["models"], alias)
+        if other:
+            host.second = HostAI(settings.host_url, job.authorization, transport=ws._host_transport, model=other["alias"],
+                                 thinking_supported=other["thinking"], context_tokens=other["context_tokens"])
+        speakers.set_llm(work_id, {"alias": alias, "display_name": picked["display_name"] if picked else "",
+                                   "removed": choice["removed"], "thinking": picked["thinking"] if picked else None,
+                                   "loaded_at_start": loaded}, host)
+        return host
+    speaker_routes.add(app, speakers)
     def cast_narrator(target, voice_id):
         try:
             if target == "default":
@@ -166,9 +137,14 @@ def create_app(settings: Settings, store: Store | None = None,
     ws.make_narrator_fn = lambda job: make_narrator(cv, cv.session_of(job))
     auto = AutoCast(cv, store, narrator=lambda w: ws.work_prefs(w)["voice_id"] or ws.default_voice(),
                     set_narrator=lambda v: ws.set_ui_prefs({"narrator_voice_id": v}),
-                    llm=lambda auth: (lambda c: c["selected"] or c["recommended"])(ws.llm_choice(auth)), busy=ws.busy)
+                    llm=lambda auth: (lambda c: c["selected"] or c["recommended"])(ws.llm_choice(auth)))
     app.state.autocast = auto
-    ws.casting_fn = auto.running
+    flow = Flow(store, owner, ws, speakers, cv, auto, hold=line_key.hold if hosted else None,
+                open_job=(lambda w, auth, title: ws._open_host_job(w, auth, kind=title, detached=True)) if hosted else None,
+                speaker_ai=pick if hosted and ai is None else None)
+    app.state.flow = flow
+    ws.flow_busy_fn = flow.active
+    ws.chapters_merged_fn = flow.chapters_merged
 
     def nearby_cvs(work_id, utts, chars, labels, order, quote):
         edits = ws.work_prefs(work_id)["edits"]
@@ -181,7 +157,9 @@ def create_app(settings: Settings, store: Store | None = None,
     ws.voice_map_fn, ws.cv_voices_fn = cv.voice_map, cv.shelves
     cv_routes.add(app, cv)
     cv_routes.add_auto(app, auto)
+    flow_routes.add(app, flow)
     ws.resume_after_restart()               # imports that were being read are read again from the kept file
+    ws.keep_finished_soon()                 # chapters made by an earlier version: their reading stays hearable after a change
     page = ui.build_page()
 
     @app.exception_handler(WorkspaceError)
@@ -234,7 +212,12 @@ def create_app(settings: Settings, store: Store | None = None,
 
     @app.get("/api/works")
     def list_works():
-        return [{**w, "speakers": speakers.overview(w["id"])} for w in ws.list()]
+        # one reading for the shelf: every book with where its flow stands (the book's detail is computed once for both)
+        out = []
+        for w, d in ws.list(with_detail=True):
+            ov = speakers.overview(w["id"])
+            out.append({**w, "speakers": ov, "flow": flow.summary(w["id"], d, ov)})
+        return out
 
     @app.post("/api/works", status_code=201)
     def create_work(body: WorkIn):
@@ -282,9 +265,13 @@ def create_app(settings: Settings, store: Store | None = None,
     def activity():
         """Everything that is going on or waiting for the user, wherever the screen is: imports, narration, speaker
         analysis, M4B, voices being made. Read-only and built from the server's own state."""
-        items = ws.activity_items()
+        items, flows = ws.activity_items(), []
         for w in store.list_works(owner):
             if store.get_book(owner, w["id"]) is None:
+                continue
+            item = flow.activity(w["id"], w["title"])
+            if item:                        # the flow of a book is one item: its steps are not listed beside it
+                flows.append(item)
                 continue
             st = speakers.brief(w["id"])
             if st:
@@ -292,7 +279,9 @@ def create_app(settings: Settings, store: Store | None = None,
             st = auto.activity(w["id"])
             if st:
                 items.append({"kind": "autocast", "id": f"autocast-{w['id']}", "work_id": w["id"], "title": w["title"], **st})
-        items.sort(key=lambda i: i.get("ahead") or 0)     # the books in the line, in the order they will be read
+        held = {i["work_id"] for i in flows}
+        items = [i for i in items if i.get("work_id") not in held]
+        items += sorted(flows, key=lambda i: i["ahead"] if i["ahead"] is not None else -1)   # the line, in its order
         items += cv.activity_items()
         return {"items": items, "running": sum(1 for i in items if i["state"] in ("running", "queued")),
                 "attention": sum(1 for i in items if i["state"] in ("failed", "waiting_choice"))}
@@ -307,8 +296,7 @@ def create_app(settings: Settings, store: Store | None = None,
 
     @app.delete("/api/works/{work_id}")
     def delete_work(work_id: str):
-        if speakers.position(work_id):      # waiting in the line for its speaker analysis: it leaves first
-            speakers.stop(work_id)
+        flow.leave(work_id)                 # waiting in the line: it leaves first (one being worked on refuses below)
         ws.delete_work(work_id)
         cv.forget_work(work_id)
         return {"deleted": work_id}
@@ -337,13 +325,12 @@ def create_app(settings: Settings, store: Store | None = None,
         if request.headers.get("x-control-deck-addon-id") != "tale-forge":
             auth = None
         if body.rebuild_line is not None:
-            if body.edit or body.scope != "chapter":
+            if body.edit:
                 raise WorkspaceError("invalid_request")
             return ws.start(work_id, "chapter", rebuild_line=body.rebuild_line, host_auth=auth)
         if body.edit:
             return ws.start(work_id, "chapter", edit=body.edit.model_dump(), host_auth=auth)
-        return ws.start(work_id, body.scope, voice_id=body.voice_id, batch_size=body.batch_size,
-                        pause_ms=body.pause_ms, host_auth=auth)
+        return ws.start(work_id, "chapter", host_auth=auth)      # go on with a one-line fix that was stopped
 
     @app.post("/api/works/{work_id}/stop")
     def stop_work(work_id: str):
@@ -365,13 +352,9 @@ def create_app(settings: Settings, store: Store | None = None,
         return FileResponse(path, media_type="audio/wav",
                             headers={"Cache-Control": "private, no-store"})
 
-    @app.post("/api/works/{work_id}/m4b")
-    def start_m4b(work_id: str):
-        return {**ws.start_m4b(work_id), "speakers": speakers.overview(work_id)}
-
     @app.get("/api/works/{work_id}/m4b")
-    def m4b(work_id: str):
-        path, title = ws.m4b(work_id)
+    def m4b(work_id: str, previous: bool = False):
+        path, title = ws.m4b(work_id, previous)
         return FileResponse(path, media_type="audio/mp4", headers={
             "Cache-Control": "private, no-store",
             "Content-Disposition": f"attachment; filename=\"audiobook.m4b\"; filename*=UTF-8''{quote(title)}.m4b"})

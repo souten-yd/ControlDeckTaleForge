@@ -16,6 +16,7 @@ from backend.app import create_app
 from backend.config import Settings
 from backend.store import Store
 from tests import speaker_replay as rp
+from tests import flow_help
 
 TEXT = (rp.DATA / "nijumenso-excerpt.txt").read_bytes()
 
@@ -49,9 +50,9 @@ class Replay(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_all(self, **cfg):
-        r = self.c.post(f"/api/works/{self.wid}/speakers/analysis", json={"tracking": True, **cfg})
-        self.assertEqual(r.status_code, 200, r.text)
-        self.sv.wait(self.wid)
+        r = flow_help.analyse(self.c, self.wid, **{"tracking": True, **cfg})
+        self.assertEqual(r.status_code, 202, r.text)
+        flow_help.wait(self.app, self.wid)
         st = self.c.get(f"/api/works/{self.wid}/speakers/analysis").json()
         self.assertEqual(st["state"], "succeeded", st)
         return st
@@ -92,8 +93,8 @@ class Replay(unittest.TestCase):
         on = self.run_all()
         n_on = on["calls"]
         self.assertIn("T_track", on["per_stage"])
-        self.c.post(f"/api/works/{self.wid}/speakers/analysis", json={"tracking": False, "fresh": True})
-        self.sv.wait(self.wid)
+        flow_help.analyse(self.c, self.wid, tracking=False, fresh=True)
+        flow_help.wait(self.app, self.wid)
         off = self.c.get(f"/api/works/{self.wid}/speakers/analysis").json()
         self.assertEqual(off["state"], "succeeded")
         self.assertNotIn("T_track", off["per_stage"])

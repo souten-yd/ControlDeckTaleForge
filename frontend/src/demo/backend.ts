@@ -1,22 +1,21 @@
 /** 試し版のサーバー役。backend/workspace.py と同じ答えを、ブラウザの中だけで作る。
  *  ファイルは読むだけで、通信は 1 つもしない。声はブラウザの読み上げ（Web Speech API）で、
- *  「作る」の進み具合は見本（束ごとに時間を置いて進める）。 */
+ *  「作る」の進み具合は見本（束ごとに時間を置いて進める）。工程をつなぐのは demo/flow.ts（サーバー役）。 */
 import { connectHost, createPrefs, ForgeError } from "@forge/kit";
 import type { CastRow } from "../cv/api";
-import type { ActivityItem, Autocast, Backend, ChapterState, GenerateBody, Progress, Scope, Speaker, UiPrefs, VoiceList, WorkDetail, WorkSummary } from "../api";
+import type { ActivityItem, Autocast, Backend, ChapterState, Progress, Speaker, UiPrefs, VoiceList, WorkDetail, WorkSummary } from "../api";
 import { attentionItems, cleanTitle, guessTitle, importBytes } from "../core/book";
 import { ImportFailure, type Book, type Utterance } from "../core/types";
 import { splitBook } from "../core/utterances";
 import { createDemoCv } from "./cv";
 import { createDemoCast } from "./cast";
+import { createDemoFlow, type DemoRun, type FlowWork } from "./flow";
 import { SAMPLE_NAME, SAMPLE_TEXT } from "./sample";
+import { SHELF } from "./shelf";
 
-interface DemoWork {
-  id: string; title: string; created: number; book: Book; per: Utterance[][];
-  made: number[];          // 章ごとの、できた発話の数
-  scope: Scope; batch: number; pause: number; voice: string;
-  timer: number; stopping: boolean; paused: boolean;
-  spent: number; counted: number;  // 実測（秒・発話）
+interface DemoWork extends FlowWork {
+  created: number; book: Book; per: Utterance[][];
+  voice: string;
   sample: boolean;                 // 見本の文章（話者の台本がある）
 }
 
@@ -24,7 +23,8 @@ const works = new Map<string, DemoWork>();
 let sequence = 0;
 const fail = (code: string, status = 422): never => { throw new ForgeError(code, "", status); };
 const get = (id: string): DemoWork => works.get(id) ?? fail("not_found", 404);
-const running = (work: DemoWork): boolean => work.timer !== 0;
+/** 動いている間は、本の中身（名前・区切り・読み）を変えない。 */
+const moving = (work: DemoWork): boolean => work.run?.state === "running" || work.run?.state === "stopping";
 
 function plan(work: DemoWork): void {
   const us = splitBook(work.book);
@@ -33,7 +33,7 @@ function plan(work: DemoWork): void {
   work.made = work.per.map((list, index) => Math.min(work.made[index] ?? 0, list.length));
 }
 
-/** 「まず 1 章」の範囲。短い章は累計5発話までまとめ、最終章は残す。 */
+/** 「冒頭の試し」の範囲。短い章は累計5発話までまとめ、最終章は残す。 */
 function firstTarget(work: DemoWork): number[] {
   const out: number[] = [];
   const real = work.per.flatMap((us, i) => us.length ? [i] : []);
@@ -49,22 +49,18 @@ function firstTarget(work: DemoWork): number[] {
 function detail(work: DemoWork): WorkDetail {
   const real = work.per.map((list, index) => (list.length ? index : -1)).filter((index) => index >= 0);
   const done = (index: number) => work.made[index] >= work.per[index].length;
-  const target = work.scope === "first" ? firstTarget(work) : real;
-  const pending = target.filter((index) => !done(index));
-  const alive = running(work);
-  const states: ChapterState[] = work.per.map((list, index) => (!list.length ? "empty" : done(index) ? "done" : "none"));
-  if (alive && pending.length) states[pending[0]] = "running";
+  const run: DemoRun | null = work.run;
+  const states: ChapterState[] = work.per.map((list, index) => (!list.length ? "empty" : work.now?.chapter === index ? "running" : work.failed.has(index) ? "failed" : done(index) ? "done" : "none"));
   const allDone = real.length > 0 && real.every(done);
-  const state: Progress["state"] = alive ? (work.stopping ? "stopping" : "running") : allDone ? "done" : work.paused && pending.length ? "paused" : "idle";
+  const alive = work.now !== null;
+  const state: Progress["state"] = alive ? (run?.state === "stopping" ? "stopping" : "running") : allDone ? "done" : "idle";
   const rate = work.counted && work.spent > 0 ? work.spent / work.counted : null;
-  const targetTotal = target.reduce((sum, index) => sum + work.per[index].length, 0);
-  const targetDone = target.reduce((sum, index) => sum + work.made[index], 0);
   const allLeft = real.reduce((sum, index) => sum + work.per[index].length - work.made[index], 0);
   const items = attentionItems(work.book);
   const chaptersDone = real.filter(done).length;
   return {
     id: work.id, title: work.title, created: work.created, format: work.book.format,
-    state: alive ? "generating" : allDone ? "done" : state === "paused" ? "paused" : chaptersDone ? "partial" : "imported",
+    state: run && run.state !== "paused" && run.state !== "failed" ? "generating" : run?.state === "failed" ? "failed" : run?.state === "paused" ? "paused" : allDone ? "done" : chaptersDone ? "partial" : "imported",
     chars: work.book.text.length, ruby_count: work.book.ruby.length,
     chapters_total: real.length, chapters_done: chaptersDone, preview_chapters: firstTarget(work).length,
     utterances_total: real.reduce((sum, index) => sum + work.per[index].length, 0),
@@ -74,11 +70,10 @@ function detail(work: DemoWork): WorkDetail {
     })),
     voice_id: work.voice, settings: { batch_size: work.batch, pause_ms: work.pause },
     progress: {
-      state, scope: work.scope, chapter_now: pending.length ? pending[0] : null,
-      chapters_done: target.filter(done).length, chapters_target: target.length,
-      utterances_done: targetDone, utterances_target: targetTotal,
-      eta_sec: rate && alive ? Math.round(rate * (targetTotal - targetDone)) : null,
-      rest_sec: rate ? Math.round(rate * allLeft) : null, wait: null, error: null,
+      state, scope: "all", chapter_now: work.now?.chapter ?? null,
+      chapters_done: chaptersDone, chapters_target: real.length,
+      utterances_done: work.now?.targetDone ?? 0, utterances_target: work.now?.target ?? 0,
+      eta_sec: run?.eta_sec ?? null, rest_sec: rate ? Math.round(rate * allLeft) : null, wait: null, error: null,
     },
     m4b_ready: false, fake_audio: false,
   };
@@ -89,42 +84,19 @@ const summary = (work: DemoWork): WorkSummary => {
   return { id: d.id, title: d.title, created: d.created, state: d.state, chars: d.chars, chapters_total: d.chapters_total, chapters_done: d.chapters_done, attention: d.attention, fake_audio: false, progress: d.progress };
 };
 
-function add(name: string, book: Book, sample = false): WorkDetail {
+function add(name: string, book: Book, sample = false): DemoWork {
   sequence += 1;
   const work: DemoWork = {
-    id: `demo-${sequence}`, title: guessTitle(name, book), created: Date.now() / 1000, book, per: [], made: [],
-    scope: "first", batch: 50, pause: 350, voice: "", timer: 0, stopping: false, paused: false, spent: 0, counted: 0, sample,
+    id: `demo-${sequence}`, title: guessTitle(name, book), created: Date.now() / 1000 + sequence / 1000, book, per: [], made: [],
+    batch: 12, pause: 350, voice: "", spent: 0, counted: 0, sample,
+    changed: new Set(), failed: new Set(), now: null, m4b: "none", voicesVisited: false, failOnce: null, run: null,
+    sizes: () => work.per.map((list) => list.length),
+    chapters: () => work.book.chapters.map((chapter) => ({ title: chapter.title, part: chapter.part })),
+    preview: () => firstTarget(work),
   };
   plan(work);
   works.set(work.id, work);
-  return detail(work);
-}
-
-/** 見本の進み具合。束（batch 個の発話）ごとに時間を置く。長い本でも全体が 40 秒ほどで終わる速さにする。 */
-function start(work: DemoWork, body: GenerateBody): void {
-  if (running(work)) fail("busy", 409);
-  work.scope = body.scope;
-  if (body.batch_size) work.batch = body.batch_size;
-  if (body.pause_ms !== undefined) work.pause = body.pause_ms;
-  if (body.voice_id !== undefined) work.voice = body.voice_id;
-  work.stopping = false;
-  work.paused = false;
-  const real = work.per.map((list, index) => (list.length ? index : -1)).filter((index) => index >= 0);
-  const target = work.scope === "first" ? firstTarget(work) : real;
-  const left = target.reduce((sum, index) => sum + Math.ceil((work.per[index].length - work.made[index]) / work.batch), 0);
-  const delay = Math.max(90, Math.min(1100, 40000 / Math.max(1, left)));
-  const tick = () => {
-    work.timer = 0;
-    if (work.stopping) { work.stopping = false; work.paused = true; return; }
-    const index = target.find((chapter) => work.made[chapter] < work.per[chapter].length);
-    if (index === undefined) return;
-    const step = Math.min(work.batch, work.per[index].length - work.made[index]);
-    work.made[index] += step;
-    work.spent += delay / 1000;
-    work.counted += step;
-    if (target.some((chapter) => work.made[chapter] < work.per[chapter].length)) work.timer = setTimeout(tick, delay) as unknown as number;
-  };
-  work.timer = setTimeout(tick, delay) as unknown as number;
+  return work;
 }
 
 /* ── 試しの声（ブラウザの読み上げ） ─────────────────────────────────────── */
@@ -197,61 +169,84 @@ export function createDemoBackend(): Backend {
   let saved: UiPrefs = { expert: false, locale: "", narrator_voice_id: "", llm_model: "" };
   const edit = (id: string, change: (work: DemoWork) => void): WorkDetail => {
     const work = get(id);
-    if (running(work)) fail("busy", 409);
+    if (moving(work)) fail("busy", 409);
     change(work);
     plan(work);
     return detail(work);
   };
+  // 話者が変わった行は別の声で読み直しになる: できている章は「作り直しが要る」になる（前の音は残る）。
+  const restale = (id: string, chapters: number[]): void => {
+    const work = works.get(id);
+    if (!work) return;
+    for (const index of chapters) if (work.made[index] >= work.per[index].length && work.per[index].length) { work.changed.add(index); if (work.m4b === "ready") work.m4b = "stale"; }
+  };
   const cast = createDemoCast((id) => {
     const work = get(id);
     return { book: work.book, utterances: work.per.flat(), sample: work.sample, rate: work.counted && work.spent > 0 ? work.spent / work.counted : null };
-  });
+  }, restale);
   const cv = createDemoCv(cast);
-  // おまかせ配役の見本。本番と同じ形の答えを返し、声は試し版の CV スタジオの口で 1 人ずつ作る（サーバー役が続けて進める）。
+  // おまかせ配役の見本。本番と同じ形の答えを返し、声は試し版の CV スタジオの口で 1 人ずつ作る（サーバー役の流れが続けて進める）。
   const casts = new Map<string, Autocast & { stop: boolean }>();
-  const castTargets = async (id: string) => castDone(id) ? (await cv.castVoices(id)).characters.filter((row) => row.lines > 0 && !row.cv) : [];
+  const castJob = (id: string) => {
+    let job = casts.get(id);
+    if (!job) { job = { state: "none", phase: "", done: 0, total: 0, now: "", made: [], skipped: [], targets: 0, next: 0, error: null, stop: false }; casts.set(id, job); }
+    return job;
+  };
   const castDone = (id: string) => cast.overview(id).state === "succeeded";
+  const castTargets = async (id: string) => castDone(id) ? (await cv.castVoices(id)).characters.filter((row) => row.lines > 0 && !row.cv) : [];
   const castStatus = async (id: string): Promise<Autocast> => {
     get(id);
-    const { stop: _stop, ...now } = casts.get(id) ?? { state: "none" as const, phase: "" as const, done: 0, total: 0, now: "", made: [], skipped: [], targets: 0, next: 0, error: null, stop: false };
-    const targets = now.state === "running" || now.state === "stopping" ? now.targets : (await castTargets(id)).length;
+    const { stop: _stop, ...now } = castJob(id);
+    const targets = now.state === "running" ? now.total - now.done : (await castTargets(id)).length;
     return { ...now, made: [...now.made], skipped: [...now.skipped], targets, next: Math.min(40, targets) };
   };
-  async function runCast(id: string, people: CastRow[]): Promise<void> {
-    const job = casts.get(id)!;
-    for (const person of people) {
-      if (job.stop) { job.skipped.push({ character_id: person.id, name: person.name, reason: "stopped" }); continue; }
-      Object.assign(job, { phase: "voicing", now: person.name });
-      try {
-        let draft = await cv.startDraft({ method: "description", description: `${person.name}に合う、聞き取りやすい声。`, name: `${person.name}の声` });
-        while (draft.state === "running") { await sleep(250); draft = await cv.draft(draft.id); }
-        draft = await cv.saveDraft(draft.id, { name: `${person.name}の声`, assign_to: { work_id: id, character_id: person.id } });
-        while (draft.state === "saving") { await sleep(150); draft = await cv.draft(draft.id); }
-        if (draft.state !== "saved" || !draft.cv_id) throw new Error("voice_failed");
-        job.made.push({ character_id: person.id, name: person.name, cv_id: draft.cv_id, cv_name: `${person.name}の声` });
-      } catch { job.skipped.push({ character_id: person.id, name: person.name, reason: "voice_failed" }); }
-      job.done += 1;
+  async function makeVoice(id: string, person: CastRow): Promise<string | null> {
+    try {
+      let draft = await cv.startDraft({ method: "description", description: `${person.name}に合う、聞き取りやすい声。`, name: `${person.name}の声` });
+      while (draft.state === "running") { await sleep(250); draft = await cv.draft(draft.id); }
+      draft = await cv.saveDraft(draft.id, { name: `${person.name}の声`, assign_to: { work_id: id, character_id: person.id } });
+      while (draft.state === "saving") { await sleep(150); draft = await cv.draft(draft.id); }
+      return draft.state === "saved" && draft.cv_id ? draft.cv_id : null;
+    } catch { return null; }
+  }
+  const flow = createDemoFlow({ get, all: () => [...works.values()], cast, cv, autocast: castJob, voice: makeVoice });
+  const listed = async (work: DemoWork): Promise<WorkSummary> => ({ ...summary(work), speakers: cast.overview(work.id), flow: await flow.brief(work) });
+
+  /** 見本の本棚: いろいろな進み具合の本を、待たずに並べる（画面の確認用）。 */
+  async function seedShelf(): Promise<void> {
+    for (const scene of SHELF) {
+      if ([...works.values()].some((work) => work.title === scene.title)) continue;
+      const work = add(`${scene.title}.txt`, await importBytes(`${scene.title}.txt`, new TextEncoder().encode(scene.text)));
+      work.title = scene.title;   // 本文は章から始まる（題は別に付ける）
+      const real = work.per.flatMap((list, index) => (list.length ? [index] : []));
+      const judged = scene.judged === "all" ? real : real.slice(0, scene.judged);
+      if (judged.length) cast.instant(work.id, judged.length < real.length ? judged : null);
+      // 読み上げまで進んだ本は、人物の声も決めてある（声を付けると章が「変わった」になるので、先に付ける）。
+      if (scene.made && scene.judged === "all") {
+        const people = (await cv.castVoices(work.id)).characters.filter((row) => row.lines > 0 && !row.cv);
+        await Promise.all(people.map((person) => makeVoice(work.id, person)));
+        work.changed.clear();
+      }
+      for (const index of real.slice(0, scene.made)) work.made[index] = work.per[index].length;
+      for (const index of scene.changed ?? []) work.changed.add(real[index]);
+      if (scene.made) { work.spent = 30; work.counted = 100; work.voicesVisited = true; }
+      work.m4b = scene.m4b ?? "none";
+      if (scene.halt) {
+        const at = real[scene.made];
+        if (scene.halt === "failed" && at !== undefined) work.failed.add(at);
+        work.run = {
+          id: `demo-seed-${work.id}`, state: scene.halt, range: { from: "speakers", to: "export", mode: "continue", part: null, chapters: "all", people: null },
+          step: "narration", part: null, ahead: 0, progress: scene.made / real.length, eta_sec: null, wait: null,
+          error: scene.halt === "failed" ? { code: "chapter_failed" } : null, started: Date.now() / 1000, stop: false, finished: ["speakers", "voices"], left: null, resumedFrom: null,
+        };
+      }
+      if (scene.failAt !== undefined) work.failOnce = real[scene.failAt] ?? null;
     }
-    Object.assign(job, { state: job.stop ? "interrupted" : "done", phase: "", now: "", stop: false });
   }
   return {
-    autocast: {
-      get: castStatus,
-      async start(id, body = {}) {
-        get(id);
-        if (casts.get(id)?.state === "running" || casts.get(id)?.state === "stopping") fail("busy", 409);
-        const people = (await castTargets(id)).slice(0, Math.max(1, Math.min(40, body.max_people ?? 40)));
-        if (!people.length) fail("nothing_to_cast", 409);
-        casts.set(id, { state: "running", phase: "profiling", done: 0, total: people.length, now: "", made: [], skipped: [], targets: people.length, next: 0, error: null, stop: false });
-        void runCast(id, people);
-        return castStatus(id);
-      },
-      async stop(id) {
-        const job = casts.get(id);
-        if (job && job.state === "running") Object.assign(job, { state: "stopping", stop: true });
-        return castStatus(id);
-      },
-    },
+    seedShelf,
+    flow,
+    autocast: { get: castStatus },
     demo: true,
     host,
     cast,
@@ -263,20 +258,11 @@ export function createDemoBackend(): Backend {
     async activity() {
       const items: ActivityItem[] = [];
       for (const work of works.values()) {
-        const d = detail(work);
-        if (d.state === "generating" || d.state === "paused" || d.state === "failed") {
-          items.push({ kind: "narration", id: work.id, work_id: work.id, title: work.title, state: d.state === "generating" ? "running" : d.state,
-            progress: d.progress.utterances_target ? d.progress.utterances_done / d.progress.utterances_target : null, error: d.progress.error });
-        }
-        const casting = casts.get(work.id);
-        if (casting && (casting.state === "running" || casting.state === "stopping")) {
-          items.push({ kind: "autocast", id: `autocast-${work.id}`, work_id: work.id, title: work.title, state: "running", phase: casting.phase,
-            progress: casting.total ? casting.done / casting.total : null });
-        }
-        const analysis = cast.overview(work.id).state;
-        if (analysis === "running" || analysis === "queued" || analysis === "interrupted" || analysis === "failed") {
-          items.push({ kind: "analysis", id: `analysis-${work.id}`, work_id: work.id, title: work.title, progress: null,
-            state: analysis === "interrupted" ? "paused" : analysis === "failed" ? "failed" : "running" });
+        const run = work.run;
+        if (run) {
+          items.push({ kind: "flow", id: run.id, work_id: work.id, title: work.title, state: run.state === "stopping" ? "running" : run.state,
+            progress: run.progress, step: run.step, from: run.range.from, to: run.range.to, stopping: run.state === "stopping",
+            error: run.state === "failed" && run.error && typeof run.error === "object" ? run.error : null });
         }
       }
       for (const draft of await cv.drafts()) {
@@ -297,15 +283,15 @@ export function createDemoBackend(): Backend {
       const list = japaneseVoices().map((voice) => ({ id: voice.voiceURI, name: voice.name }));
       return { source: "browser", voices: list, default: list[0]?.id ?? "" };
     },
-    list: async () => [...works.values()].map((work) => ({ ...summary(work), speakers: cast.overview(work.id) })).reverse(),
+    list: async () => Promise.all([...works.values()].reverse().map(listed)),
     async importFile(file) {
-      try { return add(file.name, await importBytes(file.name, new Uint8Array(await file.arrayBuffer()))); }
+      try { return detail(add(file.name, await importBytes(file.name, new Uint8Array(await file.arrayBuffer())))); }
       catch (error) { throw new ForgeError(error instanceof ImportFailure ? error.code : "import_failed", "", 422); }
     },
-    importSample: async () => add(SAMPLE_NAME, await importBytes(SAMPLE_NAME, new TextEncoder().encode(SAMPLE_TEXT)), true),
+    importSample: async () => detail(add(SAMPLE_NAME, await importBytes(SAMPLE_NAME, new TextEncoder().encode(SAMPLE_TEXT)), true)),
     detail: async (id) => ({ ...detail(get(id)), speakers: cast.overview(id) }),
     renameWork: async (id, title) => { const work = get(id); work.title = cleanTitle(title); return detail(work); },
-    deleteWork: async (id) => { const work = get(id); clearTimeout(work.timer); cast.forget(id); works.delete(id); },
+    deleteWork: async (id) => { const work = get(id); if (flow.active(work)) fail("busy", 409); work.run = null; flow.forgetWork(id); cast.forget(id); works.delete(id); },
     async resolve(id, itemId, options = {}) {
       const work = get(id);
       const items = attentionItems(work.book);
@@ -335,9 +321,11 @@ export function createDemoBackend(): Backend {
       // つなげた章は作り直し（本番と同じ）。
       work.made.splice(index, 1);
       work.made[index - 1] = 0;
+      work.changed.clear(); work.failed.clear();
     }),
-    generate: async (id, body) => { const work = get(id); start(work, body); return detail(work); },
-    stop: async (id) => { const work = get(id); if (running(work)) work.stopping = true; return detail(work); },
+    // 行ごとの取り直しは、台本つきの再生（本番の音）から頼む。試し版には台本が無いので、何もしない。
+    generate: async (id) => detail(get(id)),
+    stop: async (id) => detail(get(id)),
     speaker,
   };
 }

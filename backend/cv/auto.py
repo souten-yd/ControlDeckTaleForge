@@ -1,11 +1,13 @@
 """Voices the server makes by itself: a narrator for a book that has none, and "auto cast" for its main people.
 
-One server job per book. The LLM part (what kind of voice fits each person) runs for everybody first and the voice
-making after that, so the GPU changes hands once. Every finished voice is on the shelf and cast at once: a stopped,
-failed or interrupted run keeps what it made, and starting again goes on with the people who still have no voice.
-A person who already has a voice is never touched. No book text or caption is logged.
+The production flow (backend/flow.py) carries it out as its `voices` step. The LLM part (what kind of voice fits each
+person) runs for everybody first and the voice making after that, so the GPU changes hands once. Every finished voice
+is on the shelf and cast at once: a stopped, failed or interrupted run keeps what it made, and going on makes voices
+for the people who still have none. A voice a person chose is never replaced unless that person is named; a voice the
+server chose may be made again ("redo"), and the old one stays on the shelf and in use until the new one is cast.
+No book text or caption is logged.
 """
-import hashlib
+import collections
 import logging
 import threading
 import time
@@ -14,6 +16,7 @@ import uuid
 import sqlalchemy as sa
 
 from .. import generate, jobs
+from ..store import jobs as store_jobs
 from ..delegation import DelegationError, DelegationUnavailable
 from ..speakers.ai import AIError, AIUnavailable, HostAI
 from ..speakers.roster import EXTRAS
@@ -23,7 +26,7 @@ from .service import DEFAULT_SAMPLE, CvError, _design_seeds
 
 log = logging.getLogger("taleforge.cv.auto")
 KIND = "autocast"
-MAX_PEOPLE = 40          # of one press; "the rest" takes the next ones
+MAX_PEOPLE = 40          # of one bundle (one Host Job, one pass of the LLM): the flow makes bundle after bundle
 COVER = 0.9              # one press goes on until this share of the spoken lines has a voice
 MIN_LINES = 3            # fewer lines than this stay with the narrator: a passer-by does not need an own voice
 CANDIDATES = 2           # SonicForge keeps the better one by its own checks
@@ -72,19 +75,18 @@ def make_narrator(cv, session) -> str:
 
 class AutoCast:
     """`narrator(work_id)` -> the voice in use or ""; `set_narrator(voice_id)` keeps the one made here;
-    `llm(authorization)` -> the model alias the user chose, or the best measured one; `busy(work_id)` -> narration or an export is using the cast now."""
+    `llm(authorization)` -> the model alias the user chose, or the best measured one."""
 
-    def __init__(self, cv, store, *, narrator, set_narrator, llm, busy):
+    def __init__(self, cv, store, *, narrator, set_narrator, llm):
         self.cv, self.store, self.owner = cv, store, cv.owner
-        self.narrator, self.set_narrator, self.llm, self.busy = narrator, set_narrator, llm, busy
-        self._lock = threading.Lock()
+        self.narrator, self.set_narrator, self.llm = narrator, set_narrator, llm
         self._runs: dict[str, dict] = {}
 
     # ------------------------------------------------------------ reading
 
     def running(self, work_id: str) -> bool:
         run = self._runs.get(work_id)
-        return bool(run and run["thread"].is_alive())
+        return bool(run and run["active"])
 
     def targets(self, work_id: str) -> list[dict]:
         return self._targets(self.cv.cast_voices(work_id)["characters"])
@@ -93,17 +95,47 @@ class AutoCast:
     def _targets(everyone: list) -> list[dict]:
         return sorted((p for p in everyone if not p["cv"] and p["lines"] >= MIN_LINES), key=lambda p: -p["lines"])
 
-    def _batch(self, everyone: list) -> list[dict]:
-        """Who one press makes a voice for: the biggest parts first, until COVER of the lines are spoken by a voice."""
-        people = self._targets(everyone)
-        need = COVER * sum(p["lines"] for p in everyone) - sum(p["lines"] for p in everyone if p["cv"])
+    def _batch(self, everyone: list, within: dict | None = None, limit: int | None = MAX_PEOPLE) -> list[dict]:
+        """Who gets a voice without being named: the biggest parts first, until COVER of the lines are spoken by a
+        voice. Nobody once that share is reached (the small parts stay with the narrator unless they are named).
+        `within` (character id -> lines): only the people who speak there, and COVER of those lines."""
+        count = (lambda p: p["lines"]) if within is None else (lambda p: within.get(p["id"], 0))
+        need = COVER * sum(count(p) for p in everyone) - sum(count(p) for p in everyone if p["cv"])
         out = []
-        for p in people:
+        for p in sorted(self._targets(everyone), key=lambda p: -count(p)):
+            if p.get("shared_names") or not count(p):   # which of them is meant cannot be told: left to a person
+                continue
             if need <= 0:
                 break
             out.append(p)
-            need -= p["lines"]
-        return (out or people)[:MAX_PEOPLE]
+            need -= count(p)
+        return out[:limit]
+
+    def choose(self, work_id: str, *, people: list | None = None, redo: bool = False, max_people: int | None = None,
+               within: dict | None = None, limit: int | None = MAX_PEOPLE) -> list[dict]:
+        """Who a run makes a voice for. Named `people`: those of them without a voice, or with `redo` all of them (a
+        person who is named gets a new voice even over one somebody chose). Unnamed: the usual choice, and with `redo`
+        also everybody whose voice the server chose. `max_people`: the biggest parts without a voice, that many.
+        `within`: see `_batch` (a run over some chapters makes the voices heard there, not the whole book's).
+        `limit`: at most that many (None: all of them; the flow makes them in bundles of MAX_PEOPLE)."""
+        everyone = self.cv.cast_voices(work_id)["characters"]
+        if people is not None:
+            named = set(people)
+            return [p for p in everyone if p["id"] in named and (redo or not p["cv"])][:limit]
+        if max_people:
+            base = [p for p in self._targets(everyone) if within is None or within.get(p["id"])][:max_people]
+        else:
+            base = self._batch(everyone, within, None)
+        again = [p for p in everyone if p["auto"] and (within is None or within.get(p["id"]))] if redo else []
+        return (again + base)[:limit]
+
+    def rate(self) -> float | None:
+        """Measured seconds per person, from this installation's finished auto casts. None until one exists."""
+        with self.store.engine.connect() as c:
+            rows = c.execute(sa.select(store_jobs.c.created, store_jobs.c.updated, store_jobs.c.done).where(
+                store_jobs.c.owner == self.owner, store_jobs.c.kind == KIND, store_jobs.c.state == "succeeded", store_jobs.c.done > 0)).all()
+        spent, count = sum(u - c0 for c0, u, _ in rows), sum(d for _, _, d in rows)
+        return spent / count if count and spent > 0 else None
 
     def _job(self, work_id: str) -> dict | None:
         rows = jobs.for_work(self.store, self.owner, work_id, KIND)
@@ -139,34 +171,18 @@ class AutoCast:
 
     # ------------------------------------------------------------ running
 
-    def start(self, work_id: str, max_people: int | None = None, host_auth: str | None = None) -> dict:
-        cv = self.cv
-        cv.speakers._work(work_id)
-        with self._lock:
-            if self.running(work_id) or self.busy(work_id) or cv.speakers.status(work_id)["state"] in ("queued", "running"):
-                raise CvError("busy", status=409)
-            people = self.targets(work_id)[:max_people] if max_people else self._batch(cv.cast_voices(work_id)["characters"])
-            if not people:
-                raise CvError("nothing_to_cast", status=409)
-            session = cv._session(host_auth, "おまかせ配役")
-            job = jobs.create(self.store, self.owner, work_id, KIND, f"{KIND}:{work_id}:{uuid.uuid4().hex}", "", total=len(people))
-            jobs.transition(self.store, self.owner, job["id"], "running")
-            run = {"stop": threading.Event(), "phase": "profiling", "done": 0, "total": len(people), "now": "", "made": [], "skipped": []}
-            run["thread"] = threading.Thread(target=self._run, args=(work_id, job["id"], people, session, run), daemon=True,
-                                             name=f"taleforge-autocast-{work_id[:8]}")
-            self._runs[work_id] = run
-            run["thread"].start()
-        return self.status(work_id)
-
-    def stop(self, work_id: str) -> dict:
-        if self.running(work_id):
-            self._runs[work_id]["stop"].set()
-        return self.status(work_id)
-
-    def wait(self, work_id: str, timeout: float = 30.0):
-        run = self._runs.get(work_id)
-        if run:
-            run["thread"].join(timeout)
+    def execute(self, work_id: str, people: list, session, stop: threading.Event, on_made=None) -> tuple[str, str | None]:
+        """Make and cast a voice for each of `people` (rows of `choose`) in this thread, with the Host Job of `session`.
+        Returns ("succeeded" | "canceled" | "failed", error code). The session is closed here.
+        `on_made(character_id)` is called as soon as a person has the new voice."""
+        job = jobs.create(self.store, self.owner, work_id, KIND, f"{KIND}:{work_id}:{uuid.uuid4().hex}", "", total=len(people))
+        jobs.transition(self.store, self.owner, job["id"], "running")
+        run = {"stop": stop, "phase": "profiling", "done": 0, "total": len(people), "now": "", "made": [], "skipped": [], "active": True}
+        self._runs[work_id] = run
+        try:
+            return self._run(work_id, job["id"], people, session, run, on_made)
+        finally:
+            run["active"] = False
 
     def _profiles(self, work_id: str, people: list, session, run, stopped) -> dict:
         """A caption per person. Without an answer from the LLM the rhythm of the lines decides: casting goes on."""
@@ -193,7 +209,7 @@ class AutoCast:
                 ai.close()
         return out
 
-    def _run(self, work_id: str, job_id: str, people: list, session, run):
+    def _run(self, work_id: str, job_id: str, people: list, session, run, on_made=None):
         cv, status, error = self.cv, "failed", "voice_failed"
 
         def stopped():
@@ -206,6 +222,7 @@ class AutoCast:
                 self.set_narrator(make_narrator(cv, session))
             run["phase"] = "voicing"
             sid = cv.speakers.repo.series_of(work_id)
+            past = collections.Counter(h["name"] for h in cv.history(work_id))
             used: dict[str, int] = {}
             for i, p in enumerate(people):
                 if stopped():
@@ -214,15 +231,21 @@ class AutoCast:
                 base = captions[p["id"]]
                 nth = used[base] = used.get(base, -1) + 1      # people with the same caption get another colour of voice
                 caption = base + COLORS[nth % len(COLORS)]
-                seeds = _design_seeds({"for_person": {"work_id": work_id, "id": p["id"]}}, CANDIDATES, 0)
+                old = p["cv"]["id"] if p.get("cv") else None
+                # A voice made again must not come out the same: other seeds each time this person is cast anew.
+                seeds = _design_seeds({"for_person": {"work_id": work_id, "id": p["id"]}}, CANDIDATES, past[p["name"]] if old else 0)
                 reason = None
                 try:
                     if p["shared_names"] or sum(q["name"] == p["name"] for q in people) > 1:
                         raise CvError("cast_conflict", status=409)
                     shelf = {"shelf": "series", "series_id": sid} if sid and not p["book_only"] else {}
                     made = make_voice(cv, session, name=p["name"][:60], caption=caption, seeds=seeds, **shelf)
-                    cv.assign(work_id, p["id"], made["id"], expected=None)     # refused when somebody chose one meanwhile
+                    # Refused when somebody chose another one meanwhile. Until here the person keeps the voice they had:
+                    # a voice that could not be made changes nothing, and the old one stays on the shelf either way.
+                    cv.assign(work_id, p["id"], made["id"], expected=old, auto=True)
                     run["made"].append({"character_id": p["id"], "name": p["name"], "cv_id": made["id"], "cv_name": made["name"]})
+                    if on_made:
+                        on_made(p["id"])
                 except DelegationUnavailable:
                     raise
                 except CvError as e:
@@ -250,3 +273,4 @@ class AutoCast:
             except jobs.JobError:
                 pass
             session.finish(status, error=error)
+        return status, error

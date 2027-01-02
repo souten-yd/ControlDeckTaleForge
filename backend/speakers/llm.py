@@ -33,8 +33,12 @@ class Stopped(Exception):
 
 class Caller:
     def __init__(self, repo, ai: AI, owner: str, work_id: str, run_id: str, *, stop: threading.Event | None = None,
-                 backoff: float = 3.0, on_call=None, wait_limit: float = WAIT_LIMIT, use_hintbook: bool = True):
+                 backoff: float = 3.0, on_call=None, wait_limit: float = WAIT_LIMIT, use_hintbook: bool = True,
+                 reuse=None):
         self.repo, self.ai, self.owner, self.work_id, self.run_id = repo, ai, owner, work_id, run_id
+        # (earlier run ids, stage -> bool): an answer one of those runs got for the very same request is taken as it is
+        # when the stage is one this run does not make again ("redo from the attribution on" keeps the people).
+        self.reuse_runs, self.reuse_stage = reuse or ((), None)
         self.use_hintbook = use_hintbook
         self.stop, self.backoff, self.on_call = stop or threading.Event(), backoff, on_call
         self.wait_limit = wait_limit
@@ -132,6 +136,8 @@ class Caller:
         max_tokens = min(max_tokens, MAX_TOKENS)
         key = hashlib.sha256(json.dumps([system, user, max_tokens, thinking, *([ai.model] if ai else [])], ensure_ascii=False).encode()).hexdigest()
         hit = self.repo.get_call(self.run_id, key)
+        if hit is None and self.reuse_runs and self.reuse_stage(stage):
+            hit = self.repo.get_call_of(self.reuse_runs, key)
         if hit is not None and not (thinking and not hit.strip()):   # an empty thinking answer kept by an older run is asked again
             with self._lock:
                 self.cached_calls += 1

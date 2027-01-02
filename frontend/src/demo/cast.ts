@@ -26,8 +26,23 @@ interface Label {
 interface Run {
   state: AnalysisState; stage: number; ticks: number; calls: number[]; config: Required<AnalysisConfig>; timer: number;
   stopping: boolean; rev: string; summary: AnalysisStatus["summary"];
+  /** 章を絞った判定（無ければ本全体）。選んでいない章の答えは変えない。 */
+  chapters: number[] | null;
 }
-interface CastWork { chars: Map<string, Char>; labels: Map<string, Label>; run: Run | null; seriesId: string | null; fixes: Map<string, number> }
+interface CastWork { chars: Map<string, Char>; labels: Map<string, Label>; run: Run | null; seriesId: string | null; fixes: Map<string, number>; /** 判定の済んだ章。 */ judged: Set<number> }
+/** 試し版のサーバー役（制作の流れ: demo/flow.ts）だけが使う口。画面は呼ばない。 */
+export interface DemoCastEngine {
+  start(workId: string, body: AnalysisConfig & { fresh?: boolean; part?: string | null; chapters?: number[] | null }): Promise<AnalysisStatus>;
+  stop(workId: string): Promise<AnalysisStatus>;
+  estimate(workId: string, tracking: boolean): Promise<Estimate>;
+  /** 待たずに判定を済ませる（見本の本棚を並べるとき）。 */
+  instant(workId: string, chapters?: number[] | null): void;
+  judged(workId: string): ReadonlySet<number>;
+  /** 台詞（括弧）の数を章ごとに。 */
+  quotesIn(workId: string): Map<number, number>;
+  forget(workId: string): void;
+  overview(workId: string): SpeakersOverview;
+}
 
 const STAGES: Stage[] = ["cast", "attribution", "style", "disguise", "tracking", "finish"];
 const TICKS = [4, 6, 4, 4, 8, 1];
@@ -144,12 +159,12 @@ const ledgers = new Map<string, LedgerEntry[]>([["demo-series-1", [
 ]]]);
 let seriesSeq = 1;
 
-export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & { forget(workId: string): void; overview(workId: string): SpeakersOverview } {
+export function createDemoCast(lookup: (workId: string) => DemoBook, onVoiceChange: (workId: string, chapters: number[]) => void = () => {}): CastApi & DemoCastEngine {
   const store = new Map<string, CastWork>();
   const cast = (id: string): CastWork => {
     lookup(id);
     let work = store.get(id);
-    if (!work) { work = { chars: new Map(), labels: new Map(), run: null, seriesId: null, fixes: new Map() }; store.set(id, work); }
+    if (!work) { work = { chars: new Map(), labels: new Map(), run: null, seriesId: null, fixes: new Map(), judged: new Set() }; store.set(id, work); }
     return work;
   };
   const view = (id: string) => {
@@ -227,8 +242,12 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
     const names = byName();
     const reveal = scripted ? v.quotes[REVEAL_QUOTE - 1].utts[0].id : null;
     const revealAt = v.source.book.text.indexOf(REVEAL);
-    for (const [id0, label] of [...work.labels]) if (!label.human) work.labels.delete(id0);
+    const only = run.chapters ? new Set(run.chapters) : null;
+    const chapterOf = new Map(v.source.utterances.map((u) => [u.id, u.chapter]));
+    for (const [id0, label] of [...work.labels]) if (!label.human && (!only || only.has(chapterOf.get(id0) ?? -1))) work.labels.delete(id0);
+    for (const chapter of only ?? new Set(v.source.book.chapters.map((_, index) => index))) work.judged.add(chapter);
     v.quotes.forEach((q, index) => {
+      if (only && !only.has(q.chapter)) return;
       const [name, conf, stage] = answer.rows[index] ?? ["?", 0];
       const disguised = scripted && name === "老人";
       const own = name === "?" ? "_unknown" : name === "*" ? "_multi" : names.get(disguised ? "怪盗クロ" : name) ?? "_unknown";
@@ -336,20 +355,26 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
       const v = view(id), work = v.work, rev = revOf(v.quotes);
       if (work.run?.state === "running" || work.run?.state === "queued") return status(id);
       const same = work.run && !body.fresh && work.run.rev === rev;
-      if (same && work.run!.state === "succeeded") return status(id);
+      if (same && work.run!.state === "succeeded" && !body.chapters?.some((chapter) => !work.judged.has(chapter))) return status(id);
       if (same && work.run!.state === "interrupted") work.run!.state = "queued";   // 続きから（済んだ呼び出しは送り直さない）
-      else { before.set(id, work.run); work.run = { state: "queued", stage: 0, ticks: 0, calls: STAGES.map(() => 0), timer: 0, stopping: false, rev, summary: null,
+      else { before.set(id, work.run); work.run = { state: "queued", stage: Math.max(0, STAGES.indexOf((body.part ?? "cast") as Stage)), ticks: 0, calls: STAGES.map(() => 0), timer: 0, stopping: false, rev, summary: null,
+        chapters: body.chapters ?? null,
         config: { tracking: body.tracking ?? false, attention_threshold: body.attention_threshold ?? 0.9, parallel: body.parallel ?? 1 } }; }
       queue.push(id);
       next();
       return status(id);
     },
-    async startMany(ids) {
-      for (const id of new Set(ids)) {
-        const now = status(id);
-        await this.start(id, { fresh: now.state === "succeeded" || Boolean(now.stale) });
-      }
-      return { line: [], refused: [] };
+    instant(id, chapters = null) {
+      const v = view(id);
+      v.work.run = { state: "succeeded", stage: STAGES.length - 1, ticks: 0, calls: plan(v, false).stages.map((stage) => Math.round(stage.calls * 0.8)).concat(0), timer: 0, stopping: false,
+        rev: revOf(v.quotes), summary: null, chapters, config: { tracking: false, attention_threshold: 0.9, parallel: 1 } };
+      persist(id);
+    },
+    judged: (id) => cast(id).judged,
+    quotesIn(id) {
+      const out = new Map<number, number>();
+      for (const q of view(id).quotes) out.set(q.chapter, (out.get(q.chapter) ?? 0) + 1);
+      return out;
     },
     async stop(id) {
       const work = cast(id), run = work.run;
@@ -405,6 +430,7 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
       const suspects = changed ? markSuspects(after, q, [old?.speaker ?? null, speaker], uttId) : [];
       if (!SPECIAL.includes(speaker)) v.work.fixes.set(speaker, (v.work.fixes.get(speaker) ?? 0) + 1);
       const asked = new Set(suspects);
+      if (rebuild.lines > 0) onVoiceChange(id, [q.chapter]);   // 別の声で読む行ができた（その章は作り直しが要る）
       return { line: line(after, after.work.labels.get(uttId)!), rebuild, suspects, suspect_quotes: new Set(after.labels.filter((label) => asked.has(label.utt_id)).map((label) => label.qid)).size };
     },
     async revert(id, uttId) {
@@ -418,7 +444,9 @@ export function createDemoCast(lookup: (workId: string) => DemoBook): CastApi & 
           attention: speaker === "_unknown" ? "unknown" : "low_confidence" });
       }
       const all = subjects(v, v.labels, v.work.chars);
-      return { rebuild: impact(v, before, new Map(q!.utts.map((u) => [u.id, all.get(u.id)!])), true) };
+      const rebuild = impact(v, before, new Map(q!.utts.map((u) => [u.id, all.get(u.id)!])), true);
+      if (rebuild.lines > 0) onVoiceChange(id, [q!.chapter]);
+      return { rebuild };
     },
 
     async characters(id) {

@@ -1,20 +1,8 @@
 """HTTP API of speaker analysis (the screen is built separately). All under /api/works/{id}/speakers, owner-scoped."""
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from pydantic import BaseModel, Field
-from starlette.concurrency import run_in_threadpool
 
 from . import voice
-
-
-class AnalysisIn(BaseModel):
-    tracking: bool | None = None                    # exchange tracking (default off)
-    attention_threshold: float | None = Field(default=None, ge=0, le=1)
-    parallel: int | None = Field(default=None, ge=1, le=8)
-    fresh: bool = False                             # false: continue an unfinished run of the same text
-
-
-class LineIn(BaseModel):
-    work_ids: list[str] = Field(min_length=1, max_length=200)
 
 
 class CorrectIn(BaseModel):
@@ -51,8 +39,9 @@ class WorkSeriesIn(BaseModel):
     series_id: str | None = Field(default=None, max_length=64)
 
 
-def add(app: FastAPI, sv, host_ai=None):
-    """`host_ai(work_id, authorization)` returns an `ai_factory` for SpeakerService.start (None: the service's own AI)."""
+def add(app: FastAPI, sv):
+    """Reading and fixing. Starting and stopping an analysis is the `speakers` step of the production flow
+    (/api/works/{id}/flow)."""
     base = "/api/works/{work_id}/speakers"
 
     @app.get(base + "/analysis")
@@ -62,24 +51,6 @@ def add(app: FastAPI, sv, host_ai=None):
     @app.get(base + "/analysis/estimate")
     def estimate(work_id: str, tracking: bool = False):
         return sv.estimate(work_id, {"tracking": tracking})
-
-    @app.post(base + "/analysis")
-    async def start(work_id: str, body: AnalysisIn, request: Request):
-        cfg = body.model_dump(exclude_none=True, exclude={"fresh"})
-        # The Host proxy's short-lived token opens the Host Job of this run (as for narration); never stored or logged.
-        auth = request.headers.get("authorization") if request.headers.get("x-control-deck-addon-id") == "tale-forge" else None
-        factory = host_ai(work_id, auth) if host_ai else None
-        return await run_in_threadpool(lambda: sv.start(work_id, cfg, body.fresh, ai_factory=factory))
-
-    @app.post("/api/speakers/line")
-    async def start_many(body: LineIn, request: Request):
-        """Read several books one after another. Each gets its own Host Job from this one request."""
-        auth = request.headers.get("authorization") if request.headers.get("x-control-deck-addon-id") == "tale-forge" else None
-        return await run_in_threadpool(lambda: sv.start_many(body.work_ids, (lambda w: host_ai(w, auth)) if host_ai else None))
-
-    @app.post(base + "/analysis/stop")
-    def stop(work_id: str):
-        return sv.stop(work_id)
 
     @app.get(base + "/lines")
     def lines(work_id: str, quote_utt: str | None = None, chapter: int | None = None, attention: bool | None = None, speaker: str | None = None,

@@ -17,6 +17,7 @@ from backend.app import create_app
 from backend.config import Settings
 from backend.delegation import FakeSonicForge
 from backend.store import Store
+from tests import flow_help
 
 BOOK = """みなとの灯台
 架空 作者
@@ -66,9 +67,9 @@ class Api(unittest.TestCase):
                           content=text.encode())
 
     def run_to_end(self, wid, scope="first", **body):
-        r = self.c.post(f"/api/works/{wid}/generate", json={"scope": scope, **body})
-        self.assertEqual(r.status_code, 200, r.text)
-        self.ws.wait(wid)
+        r = flow_help.narrate(self.c, wid, {"first": "preview"}.get(scope, scope), **body)
+        self.assertEqual(r.status_code, 202, r.text)
+        flow_help.wait(self.app, wid)
         return self.c.get(f"/api/works/{wid}").json()
 
     def test_page_is_one_self_contained_document(self):
@@ -153,8 +154,8 @@ class Api(unittest.TestCase):
         # the M4B is built by a job; the download only serves the finished file
         self.assertEqual(self.c.get(f"/api/works/{wid}/m4b").json()["detail"]["code"], "m4b_not_ready")
         self.assertEqual(d["m4b"]["state"], "none")
-        self.assertEqual(self.c.post(f"/api/works/{wid}/m4b").status_code, 200)
-        self.ws.wait_m4b(wid)
+        self.assertEqual(flow_help.export(self.c, wid).status_code, 202)
+        flow_help.wait(self.app, wid)
         self.assertEqual(self.c.get(f"/api/works/{wid}").json()["m4b"]["state"], "ready")
         m4b = self.c.get(f"/api/works/{wid}/m4b")
         self.assertEqual(m4b.status_code, 200)
@@ -172,7 +173,7 @@ class Api(unittest.TestCase):
             self.ws.start_m4b(wid)
             try:
                 self.assertEqual(self.c.put(path + "/chapters/1", json={"title": "変更"}).status_code, 409)
-                self.assertEqual(self.c.post(path + "/generate", json={"scope": "all"}).status_code, 409)
+                self.assertEqual(flow_help.narrate(self.c, wid).status_code, 409)
                 self.assertEqual(self.c.delete(path).status_code, 409)
             finally:
                 gate.set()
@@ -200,19 +201,21 @@ class Api(unittest.TestCase):
         ws, c = app.state.workspace, TestClient(app)
         wid = c.put("/api/works/import", params={"name": "p.txt", "rights_confirmed": "true"},
                     content=PLAIN.encode()).json()["id"]
-        d = c.post(f"/api/works/{wid}/generate", json={"scope": "first", "batch_size": 10}).json()
-        self.assertEqual(d["progress"]["state"], "running")
+        d = flow_help.narrate(c, wid, "preview", batch_size=10).json()
+        self.assertEqual(d["run"]["state"], "running")
         self.assertTrue(gate.entered.wait(5))
-        self.assertEqual(c.post(f"/api/works/{wid}/generate", json={"scope": "first"}).status_code, 409)
-        self.assertEqual(c.post(f"/api/works/{wid}/stop").json()["progress"]["state"], "stopping")
+        self.assertEqual(c.get(f"/api/works/{wid}").json()["progress"]["state"], "running")
+        self.assertEqual(flow_help.narrate(c, wid, "preview").status_code, 409)
+        self.assertEqual(c.post(f"/api/works/{wid}/flow/stop").json()["run"]["state"], "stopping")
+        self.assertEqual(c.get(f"/api/works/{wid}").json()["progress"]["state"], "stopping")
         gate.release.set()
-        ws.wait(wid)
+        flow_help.wait(app, wid)
         d = c.get(f"/api/works/{wid}").json()
         self.assertEqual(d["progress"]["state"], "paused")
         self.assertEqual(d["progress"]["utterances_done"], 10)   # the batch in flight was kept
         self.assertEqual(len(gate.calls), 1)
-        c.post(f"/api/works/{wid}/generate", json={"scope": "first"})
-        ws.wait(wid)
+        flow_help.narrate(c, wid, "preview")
+        flow_help.wait(app, wid)
         d = c.get(f"/api/works/{wid}").json()
         self.assertEqual(d["chapters"][0]["state"], "done")
         self.assertEqual(sum(len(x["body"]["items"]) for x in gate.calls), d["chapters"][0]["utterances"])
@@ -237,10 +240,12 @@ class Api(unittest.TestCase):
         ws, c = app.state.workspace, TestClient(app)
         wid = c.put("/api/works/import", params={"name": "m.txt", "rights_confirmed": "true"},
                     content=BOOK.encode()).json()["id"]
-        c.post(f"/api/works/{wid}/generate", json={"scope": "first"})
-        ws.wait(wid)
+        flow_help.narrate(c, wid, "preview")
+        flow_help.wait(app, wid)
         d = c.get(f"/api/works/{wid}").json()
         self.assertEqual((d["progress"]["state"], d["progress"]["error"]["code"]), ("failed", "not_configured"))
+        run = flow_help.flow(c, wid)["run"]
+        self.assertEqual((run["state"], run["step"], run["error"]), ("failed", "narration", {"code": "not_configured"}))
         self.assertFalse(d["fake_audio"])
 
     def test_voice_is_required_when_none_is_configured(self):
@@ -249,8 +254,9 @@ class Api(unittest.TestCase):
         self.assertEqual(c.get("/api/voices").json()["voices"], [])
         wid = c.put("/api/works/import", params={"name": "m.txt", "rights_confirmed": "true"},
                     content=BOOK.encode()).json()["id"]
-        r = c.post(f"/api/works/{wid}/generate", json={"scope": "first"})
-        self.assertEqual(r.json()["detail"]["code"], "voice_required")
+        flow_help.narrate(c, wid, "preview")
+        flow_help.wait(app, wid)
+        self.assertEqual(flow_help.flow(c, wid)["run"]["error"], {"code": "voice_required"})
 
     def test_marks_are_fixed_one_at_a_time(self):
         d = self.put().json()

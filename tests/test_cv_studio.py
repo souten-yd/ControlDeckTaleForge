@@ -26,6 +26,7 @@ from backend.app import create_app
 from backend.config import Settings
 from backend.delegation import FakeSonicForge
 from backend.store import Store
+from tests import flow_help
 
 BOOK1 = """灯台の一巻
 架空 作者
@@ -662,8 +663,12 @@ class Casting(Base):
         for cid, cv in [(one, self.cv1), (two, self.cv2)]:
             self.ok(self.assign(wid, cid, cv["id"]))
         def render(**extra):
-            self.ok(self.c.post(path + "/generate", json={"scope": "all", **extra}))
-            self.ws.wait(wid)
+            if extra:
+                self.ok(self.c.post(path + "/generate", json=extra))
+                self.ws.wait(wid)
+            else:
+                self.ok(flow_help.narrate(self.c, wid), 202)
+                flow_help.wait(self.app, wid)
             return self.ok(self.c.get(path + "/chapters/1/script"))["lines"]
         lines = render()
         parts = [ln for ln in lines if ln["speaker"] == "汐里"][:-1]
@@ -674,8 +679,8 @@ class Casting(Base):
         self.ok(self.c.put(path + "/speakers/lines/" + last, json={"speaker": two}))
         self.assertNotEqual(self.ok(self.c.get(path))["chapters"][1]["state"], "done")
         before = len(self.batches())
-        self.code(self.c.post(path + "/generate", json={"scope": "chapter", "rebuild_line": "missing"}), 404, "not_found")
-        updated = render(scope="chapter", rebuild_line=last)
+        self.code(self.c.post(path + "/generate", json={"rebuild_line": "missing"}), 404, "not_found")
+        updated = render(rebuild_line=last)
         self.assertEqual(self.ok(self.c.get(path))["progress"]["chapters_target"], 1)
         self.assertEqual([ln["id"] for ln in updated if ln["speaker"] == "汐里"],
                          [ln["id"] for ln in lines if ln["speaker"] == "汐里"][-1:])
@@ -685,8 +690,8 @@ class Casting(Base):
     def test_script_sync_and_line_retakes(self):
         path = f"/api/works/{self.w1}"
         self.ok(self.assign(self.w1, self.shiori, self.cv1["id"]))
-        self.ok(self.c.post(path + "/generate", json={"scope": "all"}))
-        self.ws.wait(self.w1)
+        self.ok(flow_help.narrate(self.c, self.w1), 202)
+        flow_help.wait(self.app, self.w1)
         script = path + "/chapters/1/script"
         first = self.ok(self.c.get(script))
         lines = first["lines"]
@@ -737,8 +742,8 @@ class Casting(Base):
 
         def render():
             before = len(self.batches())
-            self.ok(self.c.post(path + "/generate", json={"scope": "all"}))
-            self.ws.wait(self.w1)
+            self.ok(flow_help.narrate(self.c, self.w1), 202)
+            flow_help.wait(self.app, self.w1)
             return [i["input"]["voice_id"] for b in self.batches()[before:] for i in b["body"]["items"]]
 
         self.assertEqual(choose(use_cast=False)["cast_lines"], 0)
@@ -752,8 +757,8 @@ class Casting(Base):
 
     def test_narration_reads_cast_lines_in_their_voice_and_a_change_remakes_only_those(self):
         self.ok(self.assign(self.w1, self.shiori, self.cv1["id"]))
-        self.ok(self.c.post(f"/api/works/{self.w1}/generate", json={"scope": "all"}))
-        self.ws.wait(self.w1)
+        self.ok(flow_help.narrate(self.c, self.w1), 202)
+        flow_help.wait(self.app, self.w1)
         items = [i["input"] for b in self.batches() for i in b["body"]["items"]]
         by_voice = {}
         for i in items:
@@ -765,8 +770,8 @@ class Casting(Base):
         # another voice for the same person: the book is no longer complete, and only her two lines are sent again
         self.assertEqual(self.ok(self.assign(self.w1, self.shiori, self.cv2["id"]))["lines"], 2)
         self.assertNotEqual(self.ok(self.c.get(f"/api/works/{self.w1}"))["state"], "done")
-        self.ok(self.c.post(f"/api/works/{self.w1}/generate", json={"scope": "all"}))
-        self.ws.wait(self.w1)
+        self.ok(flow_help.narrate(self.c, self.w1), 202)
+        flow_help.wait(self.app, self.w1)
         again = [i["input"] for b in self.batches() for i in b["body"]["items"]][sent:]
         self.assertEqual([(i["voice_id"], i["text"]) for i in again],
                          [(self.cv2["voice_id"], "おはよう、父さん"), (self.cv2["voice_id"], "うん、とても")])
@@ -796,8 +801,8 @@ class Casting(Base):
         self.person(w2, "汐里", [0])
         got = self.cast(w2)["汐里"]
         self.assertEqual((got["cv"]["id"], got["via"]), (self.cv1["id"], "series"))
-        self.ok(self.c.post(f"/api/works/{w2}/generate", json={"scope": "all"}))
-        self.ws.wait(w2)
+        self.ok(flow_help.narrate(self.c, w2), 202)
+        flow_help.wait(self.app, w2)
         voices = {i["input"]["text"]: i["input"]["voice_id"] for b in self.batches() for i in b["body"]["items"]}
         self.assertEqual(voices["窓を閉めて"], self.cv1["voice_id"])
         # the same person under another spelling: found through the aliases the series ledger carries

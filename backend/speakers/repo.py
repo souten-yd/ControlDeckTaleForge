@@ -20,6 +20,7 @@ def _load(v, default):
 class Repo:
     def __init__(self, store: Store, owner: str):
         self.engine, self.owner = store.engine, owner
+        self._labels: dict[str, tuple] = {}         # work id -> (mark, rows); see `labels`
 
     # ------------------------------------------------------------ runs and calls
     def create_run(self, work_id, job_id, config, input_rev) -> dict:
@@ -65,6 +66,13 @@ class Repo:
             r = c.execute(sa.select(t.calls.c.response).where(t.calls.c.run_id == run_id, t.calls.c.key == key)).first()
         return r[0] if r else None
 
+    def get_call_of(self, run_ids, key):
+        """The newest answer any of these runs (of this owner) kept for the request `key`."""
+        with self.engine.connect() as c:
+            r = c.execute(sa.select(t.calls.c.response).where(t.calls.c.owner == self.owner, t.calls.c.run_id.in_(list(run_ids)),
+                                                              t.calls.c.key == key).order_by(t.calls.c.id.desc()).limit(1)).first()
+        return r[0] if r else None
+
     def put_call(self, owner, work_id, run_id, key, stage, label, response, sec, chars_in, chars_out, thinking, prov):
         with self.engine.begin() as c:
             c.execute(sa.delete(t.calls).where(t.calls.c.run_id == run_id, t.calls.c.key == key))
@@ -85,6 +93,21 @@ class Repo:
                   for s, n, sec, ci, co, th in rows}
         return {"stages": stages, "calls": sum(v["calls"] for v in stages.values()),
                 "sec": round(sum(v["sec"] for v in stages.values()), 1)}
+
+    def finished_runs(self, limit: int = 40) -> list:
+        """The owner's runs whose job succeeded, of every book, newest first."""
+        from ..store import jobs
+        with self.engine.connect() as c:
+            rows = c.execute(sa.select(t.runs).join(jobs, jobs.c.id == t.runs.c.job_id)
+                             .where(t.runs.c.owner == self.owner, jobs.c.state == "succeeded", t.runs.c.summary.is_not(None))
+                             .order_by(t.runs.c.created.desc()).limit(limit)).mappings().all()
+        return [self._run(r) for r in rows]
+
+    def call_times(self, run_id) -> list:
+        """(stage, end, seconds) of every call of a run that went to the model."""
+        with self.engine.connect() as c:
+            return [tuple(r) for r in c.execute(sa.select(t.calls.c.stage, t.calls.c.created, t.calls.c.sec).where(
+                t.calls.c.owner == self.owner, t.calls.c.run_id == run_id))]
 
     def mean_call_seconds(self, stage_prefix: str):
         """Mean seconds of the calls this installation really made in stages starting with `stage_prefix`; None if none."""
@@ -158,12 +181,28 @@ class Repo:
             out.setdefault(uid, []).append(cid)
         return out
 
+    def labels_mark(self, work_id, conn=None) -> tuple:
+        """Changes whenever a label of this book does: every write stamps `updated` with the time, a removal changes
+        the count (as does an ensemble row, which is only written together with its label)."""
+        if conn is None:
+            with self.engine.connect() as c:
+                return self.labels_mark(work_id, c)
+        lb, e = t.labels.c, t.ensemble.c
+        return (*conn.execute(sa.select(sa.func.count(), sa.func.max(lb.updated)).where(lb.owner == self.owner, lb.work_id == work_id)).one(),
+                conn.execute(sa.select(sa.func.count()).where(e.owner == self.owner, e.work_id == work_id)).scalar())
+
     def labels(self, work_id) -> list[dict]:
+        """The rows are the caller's own (copies): the shelf reads them for every book every few seconds, so the
+        decoded rows are kept for as long as `labels_mark` says nothing was written."""
         with self.engine.connect() as c:
-            rows = c.execute(sa.select(t.labels).where(t.labels.c.owner == self.owner, t.labels.c.work_id == work_id)
-                             .order_by(t.labels.c.idx, t.labels.c.utt_id)).mappings().all()
-            groups = self.ensembles(work_id, c)
-        return [{**self._label(r), "cv_ids": groups.get(r["utt_id"], [])} for r in rows]
+            mark = self.labels_mark(work_id, c)
+            hit = self._labels.get(work_id)
+            if hit is None or hit[0] != mark:
+                rows = c.execute(sa.select(t.labels).where(t.labels.c.owner == self.owner, t.labels.c.work_id == work_id)
+                                 .order_by(t.labels.c.idx, t.labels.c.utt_id)).mappings().all()
+                groups = self.ensembles(work_id, c)
+                hit = self._labels[work_id] = (mark, [{**self._label(r), "cv_ids": groups.get(r["utt_id"], [])} for r in rows])
+        return [{**r, "evidence": list(r["evidence"]), "cv_ids": list(r["cv_ids"])} for r in hit[1]]
 
     def label(self, work_id, utt_id):
         with self.engine.connect() as c:
@@ -208,10 +247,14 @@ class Repo:
             c.execute(sa.update(t.labels).where(t.labels.c.owner == self.owner, t.labels.c.work_id == work_id,
                                                 t.labels.c.utt_id.in_(list(utt_ids))).values(updated=time.time(), **values))
 
-    def clear_auto_labels(self, work_id):
+    def clear_auto_labels(self, work_id, utt_ids=None):
+        """`utt_ids`: only these (a run over some chapters leaves every other row as it is)."""
+        q = sa.delete(t.labels).where(t.labels.c.owner == self.owner, t.labels.c.work_id == work_id, t.labels.c.human == 0)
         with self.engine.begin() as c:
-            c.execute(sa.delete(t.labels).where(t.labels.c.owner == self.owner, t.labels.c.work_id == work_id,
-                                                t.labels.c.human == 0))
+            if utt_ids is None:
+                c.execute(q)
+            for i in range(0, len(utt_ids or ()), 500):
+                c.execute(q.where(t.labels.c.utt_id.in_(list(utt_ids[i:i + 500]))))
 
     # ------------------------------------------------------------ corrections
     def add_correction(self, work_id, utt_id, old_speaker, new_speaker, old_persona, new_persona, text):
