@@ -15,6 +15,7 @@ from backend.config import Settings
 from backend.speakers.ai import AIError, AIUnavailable, HostAI
 from backend.store import Store
 from tests import speaker_story as S
+from tests import flow_help
 
 
 class Base(unittest.TestCase):
@@ -44,9 +45,9 @@ class Base(unittest.TestCase):
         return f"/api/works/{wid or self.wid}/speakers"
 
     def analyse(self, wid=None, **cfg):
-        r = self.c.post(self.base(wid) + "/analysis", json={"tracking": True, **cfg})
-        self.assertEqual(r.status_code, 200, r.text)
-        self.sv.wait(wid or self.wid)
+        r = flow_help.analyse(self.c, wid or self.wid, **{"tracking": True, **cfg})
+        self.assertEqual(r.status_code, 202, r.text)
+        flow_help.wait(self.app, wid or self.wid)
         return self.c.get(self.base(wid) + "/analysis").json()
 
     def lines(self, wid=None, **q):
@@ -272,7 +273,8 @@ class Resume(Base):
             if calls["n"] == 3:
                 seen["running"] = self.c.get(self.base() + "/analysis").json()
             if calls["n"] == 5:
-                seen["asked"] = self.c.post(self.base() + "/analysis/stop").json()
+                seen["flow"] = self.c.post(f"/api/works/{self.wid}/flow/stop").json()
+                seen["asked"] = self.c.get(self.base() + "/analysis").json()
             return inner(messages, thinking)
         self.ai.answer = watcher
         done = self.analyse()
@@ -283,6 +285,7 @@ class Resume(Base):
         self.assertEqual(set(run["progress"]), {"value", "rest_sec", "step", "steps"})
         self.assertTrue(0 <= run["progress"]["value"] < 1)
         self.assertTrue(seen["asked"]["stop_requested"])
+        self.assertEqual((seen["flow"]["run"]["state"], seen["flow"]["run"]["step"]), ("stopping", "speakers"))
 
     def test_stop_keeps_what_is_cached(self):
         calls = {"n": 0}
@@ -291,7 +294,7 @@ class Resume(Base):
         def stopper(messages, thinking):
             calls["n"] += 1
             if calls["n"] == 5:
-                self.sv.stop(self.wid)
+                self.app.state.flow.stop(self.wid)
             return inner(messages, thinking)
         self.ai.answer = stopper
         st = self.analyse()

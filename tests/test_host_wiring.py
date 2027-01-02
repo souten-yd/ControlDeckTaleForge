@@ -29,6 +29,7 @@ from backend.config import Settings
 from backend.delegation import DelegationError, HostDelegation
 from backend.host import HostRuntime
 from backend.store import Store
+from tests import flow_help
 
 BOOK = "みなとの灯台\n架空 作者\n\n第一章　朝［＃「第一章　朝」は中見出し］\n\n　灯台守の朝は早い。\n「おはよう」と少女は言った。\n　海は静かだった。\n「いい天気」\n　風が鳴っていた。\n"
 BASE = "/api/v1/addon-runtime/tale-forge"
@@ -148,34 +149,46 @@ class Narration(unittest.TestCase):
         ws._host_transport = httpx.MockTransport(self.host)
         c = TestClient(app)
         wid = c.put("/api/works/import", params={"name": "m.txt", "rights_confirmed": "true"}, content=BOOK.encode()).json()["id"]
+        ws.wait = lambda w: app.state.flow.wait(w)      # these tests wait for the book's flow
         return c, ws, wid
+
+    def statuses(self):
+        """The final status of each Host Job, in the order they were closed: the step's own Job, then the one the
+        line holds (always `succeeded`: it only carries the key)."""
+        return [u["status"] for u in self.host.job_updates if "status" in u]
 
     HEAD = {"Authorization": "Bearer from-the-host-proxy", "X-Control-Deck-Addon-ID": "tale-forge"}
 
     def test_one_chapter_end_to_end_through_the_host(self):
         c, ws, wid = self.app()
-        r = c.post(f"/api/works/{wid}/generate", json={"scope": "all", "batch_size": 3}, headers=self.HEAD)
-        self.assertEqual(r.status_code, 200, r.text)
+        r = flow_help.narrate(c, wid, batch_size=3, headers=self.HEAD)
+        self.assertEqual(r.status_code, 202, r.text)
         ws.wait(wid)
         d = c.get(f"/api/works/{wid}").json()
         self.assertEqual(d["state"], "done")
-        c.post(f"/api/works/{wid}/m4b")
-        ws.wait_m4b(wid)
+        flow_help.export(c, wid, headers=self.HEAD)
+        c.app.state.flow.wait(wid, 60)
         self.assertEqual(c.get(f"/api/works/{wid}/m4b").content[4:8], b"ftyp")
         # the run uses only the job's own credential; the user's request token opens the job and no more
-        used = [r.headers["authorization"] for r in self.host.requests]
-        self.assertEqual(used[0], "Bearer from-the-host-proxy")
-        self.assertNotIn("Bearer from-the-host-proxy", used[1:])
-        self.assertTrue(all(u == "Bearer tok-1" for u in used[1:]))
+        mine = {(r.method, r.url.path.rsplit("/", 1)[-1]) for r in self.host.requests
+                if r.headers["authorization"] == "Bearer from-the-host-proxy"}
+        self.assertEqual(mine, {("POST", "jobs")})
+        # the key the line holds (tok-1) opens the step's own Job and does nothing else; the work uses that Job's key
+        jobs = [r for r in self.host.requests if r.url.path == f"{BASE}/jobs"]
+        self.assertEqual([(r.headers["authorization"], json.loads(r.content).get("detached")) for r in jobs[:2]],
+                         [("Bearer from-the-host-proxy", None), ("Bearer tok-1", True)])
+        work = [r.headers["authorization"] for r in self.host.requests if "/delegate/" in r.url.path]
+        self.assertTrue(work and all(u == "Bearer tok-2" for u in work))
         # every request stayed on the Host origin
         self.assertEqual({r.url.host for r in self.host.requests}, {"host.test"})
-        last = self.host.job_updates[-1]
+        last = next(u for u in self.host.job_updates if u.get("result"))
         self.assertEqual((last["status"], last["result"]["ok"]), ("succeeded", 2))
+        self.assertEqual(self.statuses()[:2], ["succeeded", "succeeded"])     # both Jobs are closed
         self.assertTrue(any("progress" in u for u in self.host.job_updates) or len(self.host.job_updates) == 1)
 
     def test_no_host_token_means_a_named_failure_not_a_silent_fake(self):
         c, ws, wid = self.app()
-        c.post(f"/api/works/{wid}/generate", json={"scope": "first"})  # no Authorization from a Host proxy
+        flow_help.narrate(c, wid, "preview")  # no Authorization from a Host proxy
         ws.wait(wid)
         d = c.get(f"/api/works/{wid}").json()
         self.assertNotEqual(d["state"], "done")
@@ -183,7 +196,7 @@ class Narration(unittest.TestCase):
 
     def test_a_foreign_authorization_without_the_addon_header_is_not_used(self):
         c, ws, wid = self.app()
-        c.post(f"/api/works/{wid}/generate", json={"scope": "first"}, headers={"Authorization": "Bearer user"})
+        flow_help.narrate(c, wid, "preview", headers={"Authorization": "Bearer user"})
         ws.wait(wid)
         self.assertEqual(self.host.requests, [])
 
@@ -193,17 +206,18 @@ class Narration(unittest.TestCase):
         patcher = mock.patch("backend.host.CONTROL_POLL_SEC", 0)
         patcher.start()
         self.addCleanup(patcher.stop)
-        c.post(f"/api/works/{wid}/generate", json={"scope": "all", "batch_size": 2}, headers=self.HEAD)
+        flow_help.narrate(c, wid, batch_size=2, headers=self.HEAD)
         ws.wait(wid)
-        self.assertEqual(self.host.job_updates[-1]["status"], "canceled")
+        self.assertEqual(self.statuses()[0], "canceled")
+        self.assertEqual(flow_help.flow(c, wid)["run"]["state"], "paused")     # a cancel in the Host's list stops the flow too
         self.assertEqual(c.get(f"/api/works/{wid}").json()["progress"]["state"], "paused")
 
     def test_asset_refused_by_the_host_fails_the_batch_with_a_reason(self):
         self.host.asset_status = 404
         c, ws, wid = self.app()
-        c.post(f"/api/works/{wid}/generate", json={"scope": "first"}, headers=self.HEAD)
+        flow_help.narrate(c, wid, "preview", headers=self.HEAD)
         ws.wait(wid)
-        self.assertEqual(self.host.job_updates[-1]["status"], "failed")
+        self.assertEqual(self.statuses()[0], "failed")
         self.assertNotEqual(c.get(f"/api/works/{wid}").json()["state"], "done")
 
     def test_delegation_uses_the_job_credential_callable(self):
@@ -310,12 +324,11 @@ class SpeakerAnalysisThroughTheHost(unittest.TestCase):
         app.state.workspace._host_transport = httpx.MockTransport(self.handler)
         c = TestClient(app)
         wid = c.put("/api/works/import", params={"name": "m.txt", "rights_confirmed": "true"}, content=BOOK.encode()).json()["id"]
-        r = c.post(f"/api/works/{wid}/speakers/analysis", json={},
-                   headers={"Authorization": "Bearer from-the-host-proxy", "X-Control-Deck-Addon-ID": "tale-forge"})
-        self.assertEqual(r.status_code, 200, r.text)
-        app.state.speakers.wait(wid)
+        r = flow_help.analyse(c, wid, headers={"Authorization": "Bearer from-the-host-proxy", "X-Control-Deck-Addon-ID": "tale-forge"})
+        self.assertEqual(r.status_code, 202, r.text)
+        flow_help.wait(app, wid)
         self.assertTrue(self.ai_calls, "the run never reached the Host's ai.inference")
-        self.assertTrue(all(a.headers["authorization"] == "Bearer tok-1" for a in self.ai_calls))
+        self.assertTrue(all(a.headers["authorization"] == "Bearer tok-2" for a in self.ai_calls))   # the step's own Job
         self.assertEqual(self.host.requests[0].headers["authorization"], "Bearer from-the-host-proxy")
         self.assertEqual({q.url.host for q in self.host.requests}, {"host.test"})
         self.assertIn(self.host.job_updates[-1]["status"], ("succeeded", "failed"))   # the Host Job is closed either way
@@ -327,6 +340,6 @@ class SpeakerAnalysisThroughTheHost(unittest.TestCase):
         app.state.workspace._host_transport = httpx.MockTransport(self.handler)
         c = TestClient(app)
         wid = c.put("/api/works/import", params={"name": "m.txt", "rights_confirmed": "true"}, content=BOOK.encode()).json()["id"]
-        c.post(f"/api/works/{wid}/speakers/analysis", json={})
-        app.state.speakers.wait(wid)
+        flow_help.analyse(c, wid)
+        flow_help.wait(app, wid)
         self.assertEqual(self.host.requests, [])

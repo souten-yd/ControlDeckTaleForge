@@ -41,6 +41,8 @@ class GenerateSettings:
     # utterance id -> voice id for the lines a cast character reads (CV studio). Everything else: the narrator.
     voices: dict = field(default_factory=dict)
     takes: dict = field(default_factory=dict)
+    # utterance id -> the mark of the run that read its chapter again (the flow's "redo"). Empty unless somebody asked.
+    redo: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if not self.narrator_voice_id:
@@ -62,12 +64,13 @@ def _cast_key(us, s: GenerateSettings) -> str:
     """What the cast adds to a key over these utterances. Empty without a cast, so keys made before stay valid."""
     pairs = [f"{u['id']}={_voice_key(s.voices[u['id']])}" for u in us if s.voices.get(u["id"])]
     pairs.extend(f"take:{u['id']}={s.takes[u['id']]}" for u in us if u["id"] in s.takes)
+    pairs.extend(f"redo:{u['id']}={s.redo[u['id']]}" for u in us if u["id"] in s.redo)
     return hashlib.sha256("\0".join(pairs).encode()).hexdigest()[:12] if pairs else ""
 
 
 def _tag(u, s: GenerateSettings):
     # the audio key holds the voice that reads this utterance: a changed cast remakes only the lines it touches
-    take = s.takes.get(u["id"], "")
+    take = s.takes.get(u["id"], "") + (f"/{s.redo[u['id']]}" if u["id"] in s.redo else "")
     return hashlib.sha256(f"{u['speak']}\0{_voice_key(voice_of(u, s))}\0{s.quality}{take}".encode()).hexdigest()[:8]
 
 
@@ -312,13 +315,15 @@ def select_chapters(book, chapters) -> list[int]:
 
 def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callable, settings: GenerateSettings,
         root: Path, host_job_id: str, chapters="first", should_stop: Callable[[], bool] | None = None,
-        progress: Callable[[int, int], None] | None = None) -> dict:
+        progress: Callable[[int, int], None] | None = None,
+        on_chapter: Callable[[int], None] | None = None) -> dict:
     """Generate narration for the selected chapters (default: the first one only). Safe to call again.
 
     `should_stop` is asked before every batch. When it answers true the run pauses: the batch in
     flight has already finished and is kept, the chapter and the book become `interrupted`, and
     calling `run` again with the same selection continues from the next batch.
-    `progress(done, total)` (utterances of the selected chapters) is called after every batch."""
+    `progress(done, total)` (utterances of the selected chapters) is called after every batch.
+    `on_chapter(index)` is called when a chapter's audio is complete (before the next chapter begins)."""
     book = store.get_book(owner, work_id)
     if book is None:
         raise jobs.JobError("book not imported")
@@ -377,6 +382,8 @@ def run(store: Store, owner: str, work_id: str, delegation, fetch_audio: Callabl
                     assemble_chapter([audio_path(root, work_id, u, settings) for u in cus], out, settings.pause_ms)
             except (ValueError, OSError, wave.Error):
                 failed, out = 1, None
+        if out is not None and on_chapter:
+            on_chapter(ci)
         if c_started:
             _finish(store, owner, cjob["id"], not failed, error=None if not failed else f"{failed} batch(es) failed",
                     done=len(chunks) - failed)

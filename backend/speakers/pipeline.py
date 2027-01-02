@@ -44,9 +44,24 @@ class Config:
         return c
 
 
+PARTS = ("cast", "attribution", "style", "disguise", "tracking")      # the stages that call the model, in order
+
+
+def part_of(stage: str) -> str:
+    """The part a recorded call belongs to, from its stage name (K1, K3_merge, C5_r0, C8_C5_wide0, D_scan, T_track ...)."""
+    return ("cast" if stage.startswith("K") else "style" if stage.startswith("C8") else "attribution" if stage.startswith("C5")
+            else "disguise" if stage.startswith("D_") else "tracking")
+
+
 def analyze(call, doc: D.Doc, cfg: Config, seeds: list, fixed: dict, progress=lambda stage: None,
-            human_lines: dict | None = None) -> dict:
+            human_lines: dict | None = None, scope: set | None = None, trial: bool = False) -> dict:
     """seeds: known people (cast entries with `id`); fixed: qid -> seed name decided by a person.
+    `scope`: the quotes to judge (a run over some chapters). The people are still looked for in the whole book; from the
+    attribution on only the chunks that hold a quote of the scope are read, and only those quotes get a row. None (the
+    whole book) makes exactly the calls it made before `scope` existed.
+    `trial` (with a scope): the people are looked for only in the chunks that hold a quote of the scope too, so a first
+    listen to the opening of a long book does not wait for the whole book. Its requests for those chunks are the ones a
+    run over the whole book makes.
     Returns {cast, rows: qid -> row, evidence: qid -> list, records, stats}."""
     stats = {"quotes": len(doc.quotes)}
     chunks = D.chunks(doc)
@@ -54,6 +69,8 @@ def analyze(call, doc: D.Doc, cfg: Config, seeds: list, fixed: dict, progress=la
         return {"cast": [dict(s) for s in seeds], "rows": {}, "evidence": {}, "records": [], "stats": stats}
     par = cfg.parallel
     quote_text = {q.qid: q.text for q in doc.quotes}
+    if trial and scope is not None:
+        chunks = [ch for ch in chunks if scope.intersection(ch["ids"])]
 
     progress("cast")
     k1 = C.k1(call, doc, chunks, par)
@@ -71,6 +88,12 @@ def analyze(call, doc: D.Doc, cfg: Config, seeds: list, fixed: dict, progress=la
     stats["cast_k3"] = len(cast)
 
     progress("attribution")
+    spans = None
+    if scope is not None:
+        chunks = [{**ch, "ids": [q for q in ch["ids"] if q in scope]} for ch in chunks if scope.intersection(ch["ids"])]
+        fixed = {q: n for q, n in fixed.items() if q in scope}
+        spans = [(doc.by_qid[q].m_start, doc.by_qid[q].m_end) for q in sorted(scope) if q in doc.by_qid]
+        stats["scope"] = len(scope)
     # Two models err in different places: where they agree 99.5% of the lines were right, and 12 of the better one's 18
     # mistakes were among the 4% on which they differ. So a quick model reads first, and the chosen one reads after it.
     quick = call.second_reader() if cfg.second and hasattr(call, "second_reader") else None
@@ -92,18 +115,22 @@ def analyze(call, doc: D.Doc, cfg: Config, seeds: list, fixed: dict, progress=la
 
     progress("disguise")
     with_k3 = disguise.apply_records(rows, cast, k3_records, doc)
-    verdict, recs, dstats = disguise.run(call, doc, cast, rows, par)
+    verdict, recs, dstats = disguise.run(call, doc, cast, rows, par, spans)
     final = disguise.apply_verdicts(with_k3, rows, verdict, recs)
+    if scope is not None:          # a chunk cut in half names every quote it holds: only the ones asked for are kept
+        final = {q: r for q, r in final.items() if q in scope}
     stats["disguise"] = {"k3_records": len(k3_records), "separate_roles": len(separate), **dstats}
 
     if cfg.tracking:
         progress("tracking")
         protected = set(fixed) | {q for q, r in final.items() if r.get("persona")}
-        changes, conflicts, tstats = tracking.run(call, doc, cast, final, protected, par)
+        changes, conflicts, tstats = tracking.run(call, doc, cast, final, protected, par, scope)
         for q, name in changes.items():
-            final[q].update(speaker=name, persona=None, reason="T")
+            if q in final:
+                final[q].update(speaker=name, persona=None, reason="T")
         for q in conflicts.union(changes):
-            final[q]["conf"] = min(final[q]["conf"], T_CONF_CAP)
+            if q in final:
+                final[q]["conf"] = min(final[q]["conf"], T_CONF_CAP)
         stats["tracking"] = tstats
 
     progress("finish")

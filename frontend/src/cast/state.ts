@@ -1,10 +1,10 @@
 /** 「人物と声」（M1）の状態と操作。サーバーが正で、ここは写しを持つだけ（操作のたびに読み直す）。 */
 import { createStore, describeError, t, toast } from "@forge/kit";
 import { backend } from "../api";
-import { app, isRunning, refreshAfterCorrection } from "../state";
+import { refreshAfterCorrection } from "../state";
 import { computeProgress } from "./progress";
 import type {
-  AnalysisProgress, AnalysisStatus, AttentionKind, Character, ContextPiece, CorrectBody, Estimate, Evidence, Impact, LedgerEntry, RawLine, Ref, Series, Stage,
+  AnalysisProgress, AnalysisStatus, AttentionKind, Character, ContextPiece, CorrectBody, Evidence, Impact, LedgerEntry, RawLine, Ref, Series, Stage,
   VoicePlan, VoicePolicy,
 } from "./api";
 
@@ -52,9 +52,6 @@ interface CastState {
   workId: string;
   loaded: boolean;
   status: AnalysisStatus | null;
-  estimate: Estimate | null;
-  tracking: boolean;
-  stopAsked: boolean;
   characters: Character[];
   plan: VoicePlan | null;
   ensembles: number;
@@ -80,7 +77,7 @@ interface CastState {
 
 const blankSeries = (): SeriesState => ({ open: false, list: [], currentId: undefined, ledger: null, busy: false });
 const blank = (): CastState => ({
-  open: false, workId: "", loaded: false, status: null, estimate: null, tracking: false, stopAsked: false, characters: [], plan: null,
+  open: false, workId: "", loaded: false, status: null, characters: [], plan: null,
   queue: [], ensembles: 0, attention: 0, tab: "people", personId: "", filter: "attention", filterSpeaker: "", filterChapter: -1,
   lines: [], linesTotal: 0, linesLoaded: 0, linesBusy: false, fix: null, context: {}, pending: null, undo: null, series: blankSeries(), error: null,
 });
@@ -109,9 +106,8 @@ export async function loadCast(workId: string): Promise<void> {
   try {
     const status = await api().status(workId);
     if (mine !== token) return;
-    cast.set({ status, loaded: true, error: null, tracking: status.config?.tracking ?? cast.get().tracking });
+    cast.set({ status, loaded: true, error: null });
     if (status.state !== "none") await refreshResults();
-    void refreshEstimate();
     void api().seriesOf(workId).then(async (currentId) => {
       const list = currentId ? await api().listSeries() : [];
       if (mine === token) cast.set((s) => ({ series: { ...s.series, currentId, list } }));
@@ -120,12 +116,6 @@ export async function loadCast(workId: string): Promise<void> {
     if (mine === token) cast.set({ loaded: true, error });
   }
   schedule();
-}
-
-async function refreshEstimate(): Promise<void> {
-  const { workId, tracking } = cast.get();
-  try { const estimate = await api().estimate(workId, tracking); if (cast.get().workId === workId) cast.set({ estimate }); }
-  catch { /* 見積りが無くても始められる */ }
 }
 
 /** 人物・要対応・声の主を読み直す（台詞の一覧は開いているときだけ）。 */
@@ -145,15 +135,11 @@ export async function refreshResults(): Promise<void> {
   if (cast.get().open && cast.get().tab === "lines") void loadLines(true);
 }
 
-/* ── 解析: 始める・続ける・止める ───────────────────────────────────────── */
+/* ── 解析の進み（始める・止めるは制作の流れ。ここは、動いている間の状態を読むだけ） ── */
 let timer = 0;
 function schedule(): void {
   clearTimeout(timer);
   if (castRunning()) timer = setTimeout(() => { void poll(); }, 1200) as unknown as number;
-}
-
-function syncBusy(): void {
-  backend().host.setBusy(castRunning() || isRunning(app.get().work));
 }
 
 async function poll(): Promise<void> {
@@ -162,56 +148,8 @@ async function poll(): Promise<void> {
     const status = await api().status(workId);
     if (cast.get().workId !== workId) return;
     cast.set({ status });
-    if (castRunning(before) && !castRunning(status)) {
-      cast.set({ stopAsked: false });
-      syncBusy();
-      if (status.state === "succeeded") {
-        await refreshResults();
-        const n = cast.get().attention;
-        announce(n ? t("cast.done.attention", { n }) : t("cast.done.clean"), "success");
-      } else if (status.state === "failed") announce(t("cast.done.failed"), "error");
-      void refreshEstimate();
-    }
+    if (castRunning(before) && !castRunning(status) && status.state === "succeeded") await refreshResults();
   } catch { /* 次の回でもう一度読む */ }
-  schedule();
-}
-
-function announce(message: string, level: "success" | "error"): void {
-  toast(message, level === "error" ? "danger" : undefined);
-  backend().host.notify(message, level, `taleforge-cast-${cast.get().workId}-${level}`);
-}
-
-export function setTracking(tracking: boolean): void {
-  cast.set({ tracking });
-  void refreshEstimate();
-}
-
-export async function startAnalysis(options: { fresh?: boolean; threshold?: number; parallel?: number } = {}): Promise<void> {
-  const { workId, tracking, status } = cast.get();
-  // 続きは、始めたときの設定のまま（サーバーが保存している）。
-  const resume = !options.fresh && Boolean(status?.can_resume) && !status?.stale;
-  try {
-    const next = await api().start(workId, resume ? {} : {
-      tracking, fresh: Boolean(options.fresh) || Boolean(status?.stale),
-      ...(options.threshold !== undefined ? { attention_threshold: options.threshold } : {}),
-      ...(options.parallel !== undefined ? { parallel: options.parallel } : {}),
-    });
-    cast.set({ status: next, error: null, stopAsked: false, fix: null, pending: null, undo: null });
-    syncBusy();
-  } catch (error) { cast.set({ error }); }
-  schedule();
-}
-
-export async function stopAnalysis(): Promise<void> {
-  const { workId } = cast.get();
-  cast.set({ stopAsked: true });
-  try {
-    const status = await api().stop(workId);
-    // 順番待ちの本は、その場で列から外れる（前の結果に戻る）。
-    cast.set({ status, ...(castRunning(status) ? {} : { stopAsked: false }) });
-    syncBusy();
-  }
-  catch (error) { cast.set({ error, stopAsked: false }); }
   schedule();
 }
 

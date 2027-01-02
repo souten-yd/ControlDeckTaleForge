@@ -66,6 +66,23 @@ imports = sa.Table(
     sa.Column("updated", sa.Float, nullable=False),
 )
 
+# The production flow (backend/flow.py): the last run asked for a book. One row per book; what the run made is kept
+# elsewhere (labels, voices, audio), so forgetting a row loses nothing.
+flow_runs = sa.Table(
+    "flow_runs", meta,
+    sa.Column("owner", sa.String, primary_key=True),
+    sa.Column("work_id", sa.String, primary_key=True),
+    sa.Column("id", sa.String, nullable=False),
+    sa.Column("state", sa.String, nullable=False),          # queued | running | stopping | paused | failed | done
+    sa.Column("range", sa.Text, nullable=False),            # JSON: the FlowRange asked for (kept for "continue")
+    sa.Column("step", sa.String),                           # the step it is at, or stopped at
+    sa.Column("error", sa.String),
+    sa.Column("detail", sa.Text, nullable=False),           # JSON: what a redo has already done, so going on does not do it twice
+    sa.Column("created", sa.Float, nullable=False),
+    sa.Column("updated", sa.Float, nullable=False),
+    sa.Column("started", sa.Float),                         # when it first got its turn; null while it has only waited
+)
+
 BOOK_KEYS = ("text", "ruby", "chapters", "reading_entries")
 # Kept when present: what the workspace needs to show and resolve "needs attention" marks.
 BOOK_OPTIONAL = ("warnings", "chapters_need_review", "format", "source_sha256", "resolved", "reading_dict", "utterance_sections")
@@ -125,6 +142,7 @@ class Store:
         with self.engine.begin() as c:
             for table in (t.calls, t.characters, t.ensemble, t.labels, t.corrections, t.runs, t.series_works):
                 c.execute(sa.delete(table).where(table.c.owner == owner, table.c.work_id == work_id))
+            c.execute(sa.delete(flow_runs).where(flow_runs.c.owner == owner, flow_runs.c.work_id == work_id))
             c.execute(sa.delete(prefs).where(prefs.c.owner == owner, prefs.c.scope.in_([f"work:{work_id}", f"listen:{work_id}"])))
             c.execute(sa.delete(books).where(books.c.owner == owner, books.c.work_id == work_id))
             # children before parents (batch -> chapter -> book)

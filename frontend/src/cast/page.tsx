@@ -5,7 +5,7 @@ import { AnalysisCard } from "./analysis";
 import { AutoCast } from "../tale/autocastcard";
 import { LinesTab } from "./lines";
 import { PeopleTab } from "./people";
-import { cast, castDone, castRunning, chooseSeries, closeCast, closeSeries, createSeries, setTab, syncLedger } from "./state";
+import { cast, castDone, chooseSeries, closeCast, closeSeries, createSeries, setTab, syncLedger } from "./state";
 import { count } from "../format";
 
 /** 「作る」の中の「人物と声」。解析 → 結果（人物・台詞）。別の入口へは飛ばさず、戻るで本へ帰る。 */
@@ -32,7 +32,7 @@ export function CastPage({ work }: { work: WorkDetail }) {
           {tab === "people" ? <PeopleTab /> : <LinesTab work={work} />}
         </>
       )}
-      {!ready && status && !castRunning(status) && status.state === "none" && <p className="fk-hint tf-narrow">{t("cast.next")}</p>}
+      {!ready && status?.state === "none" && <p className="fk-hint tf-narrow">{t("cast.next")}</p>}
     </div>
   );
 }

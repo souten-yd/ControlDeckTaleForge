@@ -54,10 +54,6 @@ class AssignIn(BaseModel):
     expected_cv_id: str | None = Field(default="__any__", max_length=64)
 
 
-class AutoIn(BaseModel):
-    max_people: int | None = Field(default=None, ge=1, le=40)       # None: as many as the book needs
-
-
 def host_auth(request: Request) -> str | None:
     return request.headers.get("authorization") if request.headers.get("x-control-deck-addon-id") == "tale-forge" else None
 
@@ -176,18 +172,8 @@ def add(app: FastAPI, cv):
 
 
 def add_auto(app: FastAPI, auto):
-    """Auto cast: start (answers at once) -> the server's job -> state. The page only reads."""
-    path = "/api/works/{work_id}/autocast"
-
-    @app.get(path)
+    """Auto cast is the `voices` step of the production flow (start / stop: /api/works/{id}/flow). What it made, whom
+    it left out and why stay readable here."""
+    @app.get("/api/works/{work_id}/autocast")
     def state(work_id: str):
         return auto.status(work_id)
-
-    @app.post(path)
-    async def start(work_id: str, request: Request, body: AutoIn | None = None):
-        auth, people = host_auth(request), (body or AutoIn()).max_people
-        return await run_in_threadpool(lambda: auto.start(work_id, people, auth))
-
-    @app.post(path + "/stop")
-    def stop(work_id: str):
-        return auto.stop(work_id)

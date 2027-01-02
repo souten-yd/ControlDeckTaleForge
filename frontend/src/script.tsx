@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Badge, Button, describeError, Notice, toast, ErrorNotice, Field, LazyAudio, Row, Select, Stack, t } from "@forge/kit";
-import { backend, type ChapterScript, type WorkDetail } from "./api";
+import { backend, canPlay, type ChapterScript, type WorkDetail } from "./api";
 import { cast, castRunning, groupLines, openFix, refreshResults } from "./cast/state";
 import { cv, loadShelves } from "./cv/state";
 import { Controls, Immersive, resumeTime } from "./listening";
@@ -33,7 +33,7 @@ export function ScriptPlayer({ work, index, mini = false }: { work: WorkDetail; 
   const resume = app.use(s => s.seekPoint);
   const size = work.listening?.size ?? 20;
   const ahead = work.chapters.find(c => c.index > index && c.state !== "empty");
-  const next = ahead?.state === "done" ? ahead : undefined;
+  const next = canPlay(ahead) ? ahead : undefined;
   const [audioError, setAudioError] = useState(false);
   const busy = isRunning(work) || work.m4b?.state === "building" || pending;
   const analyzing = cast.use(s => castRunning(s.status));
@@ -177,11 +177,12 @@ export function ScriptPlayer({ work, index, mini = false }: { work: WorkDetail; 
           </article>
           <div className="tf-linetools">
             {audioError && <Notice tone="warn">{t("script.audioError")}</Notice>}
+            {script.outdated && (!full || tools) && <p className="fk-hint" data-tf-outdated>{t("script.outdated")}</p>}
             {line && (!full || tools) && !editing && <Row justify="between" wrap>
               <span className="fk-hint">{t("player.line", { i: active + 1, n: script.lines.length })}</span>
               {line.can_correct && <Button size="sm" data-tf-correct disabled={busy || analyzing}
                 onClick={() => void correct()}>{t("script.correct")}</Button>}
-              <Button size="sm" icon="edit" data-tf-retake disabled={busy}
+              <Button size="sm" icon="edit" data-tf-retake disabled={busy || script.outdated}
                 onClick={() => { audio.current?.pause(); setVoice(""); setEditing(true); }}>{t("script.edit")}</Button>
             </Row>}
             {line && editing && <Stack gap={2}>

@@ -62,9 +62,12 @@ def _windows(t, first=0):
     return out
 
 
-def scan(call, doc: D.Doc, par: int, stats: dict) -> list[dict]:
+def scan(call, doc: D.Doc, par: int, stats: dict, spans=None) -> list[dict]:
+    """`spans`: (start, end) in the marked text; only the windows that touch one are read (a run over some chapters)."""
     t = doc.marked
     ws = [(a, False) for a in _windows(t)] + [(a, False) for a in _windows(t, 2000)] + [(a, True) for a in _windows(t)]
+    if spans is not None:
+        ws = [w for w in ws if any(w[0][0] < e and s < w[0][1] for s, e in spans)]
 
     def one(aa):
         (s, e), th = aa
@@ -109,11 +112,11 @@ def consolidate(call, cands: list, cast: list) -> list[dict]:
     return out
 
 
-def run(call, doc: D.Doc, cast: list, base: dict, par: int) -> tuple[dict, list, dict]:
+def run(call, doc: D.Doc, cast: list, base: dict, par: int, spans=None) -> tuple[dict, list, dict]:
     """`base`: qid -> row (speakers before K3 records). Returns (verdicts qid -> [(A, T, 'FAKE'|'REAL')], records, stats).
     A record: {A, T, evidence: [{quote, pos}], reveal_qid}."""
     stats = collections.Counter()
-    cands = scan(call, doc, par, stats)
+    cands = scan(call, doc, par, stats, spans)
     # A model can reuse the same evidence indices for unrelated pairs. A quote
     # appearing in the text does not establish a disguise for every speaker.
     sources = [(C.resolve_loose(cast, d["apparent"]), C.resolve_loose(cast, d["true"])) for d in cands]

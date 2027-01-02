@@ -41,7 +41,6 @@
 .tf-radio { flex: none; width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--fk-muted); box-sizing: border-box; }
 .tf-radio[data-on="true"] { border: 5.5px solid var(--fk-accent); }
 
-.tf-soon { display: flex; flex-direction: column; gap: 6px; }
 
 /* 章・本棚の行 */
 .tf-link {
@@ -71,19 +70,181 @@
 .tf-choice[aria-pressed="true"] { border-color: var(--fk-accent); background: var(--fk-accent-soft); }
 .tf-choice:disabled { opacity: 0.6; cursor: default; }
 
-/* 試し版の「状況」 */
-.tf-steps { display: flex; flex-direction: column; gap: 0; margin: 0; padding: 0; list-style: none; }
-.tf-step { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: calc(var(--fk-unit) * 3); padding-bottom: calc(var(--fk-unit) * 4); position: relative; }
-.tf-step::before { content: ""; position: absolute; left: 10px; top: 22px; bottom: 0; width: 2px; background: var(--fk-border); }
-.tf-step:last-child { padding-bottom: 0; }
-.tf-step:last-child::before { display: none; }
-.tf-dot { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--fk-border); background: var(--fk-surface); box-sizing: border-box; display: grid; place-items: center; }
-.tf-dot .fk-icon { width: 14px; height: 14px; }
-.tf-step[data-state="done"] .tf-dot { background: var(--fk-ok); border-color: var(--fk-ok); color: var(--fk-surface); }
-.tf-step[data-state="now"] .tf-dot { border-color: var(--fk-accent); box-shadow: inset 0 0 0 4px var(--fk-surface), inset 0 0 0 12px var(--fk-accent); }
-.tf-step h3 { margin: 0; font-size: 15px; line-height: 22px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.tf-step p { margin: 4px 0 0; font-size: 13px; line-height: 1.7; color: var(--fk-muted); }
-[data-tf-run] .fk-job-title { white-space: normal; overflow-wrap: anywhere; }
+/* ── 制作の流れ（道）: 主の操作 1 つと、4 つの工程 ─────────────────────── */
+.tf-flow { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--fk-border); border-radius: 16px; background: var(--fk-surface); }
+.tf-flow[data-tf-flow="loading"] { padding: 18px 14px; }
+.tf-flow-main { display: flex; flex-direction: column; gap: 8px; padding: 14px; min-width: 0; }
+.tf-flow-main > .fk-hint { margin: 0; }
+.tf-flow-main .fk-btn-primary { min-height: 52px; font-size: 16px; }
+.tf-go { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.tf-go > .fk-btn { flex: 1 1 0; min-width: 0; }
+.tf-go-more { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.tf-run { min-width: 0; }
+.tf-run .fk-job-title { white-space: normal; overflow-wrap: anywhere; }
+.tf-run-eta::before { content: "・"; }
+.tf-run-eta:first-child::before { content: none; }
+
+.tf-steps { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--fk-border); }
+.tf-step { position: relative; min-width: 0; }
+.tf-step + .tf-step { border-top: 1px solid var(--fk-border); }
+/* 工程を結ぶ線（順番が 1 本の道に見えるように）。 */
+.tf-step::before { content: ""; position: absolute; left: 26px; top: 0; height: 15px; width: 2px; background: var(--fk-border); }
+.tf-step::after { content: ""; position: absolute; left: 26px; top: 41px; bottom: 0; width: 2px; background: var(--fk-border); }
+.tf-step:first-child::before, .tf-step:last-child::after { display: none; }
+.tf-step[data-open="true"]::after { display: none; }
+.tf-step-head {
+  appearance: none; position: relative; width: 100%; min-height: 56px; display: flex; align-items: center; gap: 12px; padding: 8px 12px 8px 14px; box-sizing: border-box;
+  border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.tf-step-head:hover { background: var(--fk-hover); }
+.tf-step:last-child > .tf-step-head, .tf-flow-fold { border-radius: 0 0 15px 15px; }
+.tf-step[data-open="true"] > .tf-step-head { border-radius: 0; }
+.tf-step-head:focus-visible, .tf-flow-fold:focus-visible, .tf-preset:focus-visible, .tf-seg button:focus-visible, .tf-chpick-list button:focus-visible, .tf-linebar:focus-visible { outline: 2px solid var(--tf-gold-text); outline-offset: -2px; }
+.tf-step-text { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tf-step-text b { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.tf-step-text small { font-size: 12px; color: var(--fk-muted); line-height: 1.5; overflow-wrap: anywhere; }
+.tf-step[data-state="todo"] .tf-step-text b { font-weight: 500; }
+.tf-step[data-open="true"] .tf-chevron { transform: rotate(180deg); }
+.tf-step-head > .fk-badge { flex: none; }
+
+/* 工程の印。色だけに頼らず、形（✓・数字・!・二本線・点）でも分かる。 */
+.tf-glyph {
+  flex: none; position: relative; z-index: 1; width: 26px; height: 26px; border-radius: 50%; box-sizing: border-box; display: grid; place-items: center;
+  border: 1.5px solid var(--fk-border); background: var(--fk-surface); color: var(--fk-muted); font-size: 12px; line-height: 1; font-variant-numeric: tabular-nums;
+}
+.tf-glyph b { font-weight: 700; }
+.tf-glyph .fk-icon { width: 15px; height: 15px; }
+.tf-glyph[data-glyph="done"] { background: var(--fk-ok); border-color: var(--fk-ok); color: var(--fk-surface); }
+.tf-glyph[data-glyph="part"] { border-color: var(--fk-accent); color: var(--fk-accent-text); background: linear-gradient(90deg, var(--fk-accent-soft) 50%, var(--fk-surface) 50%); }
+.tf-glyph[data-glyph="now"] { border-color: var(--fk-accent); background: var(--fk-accent-soft); }
+.tf-glyph[data-glyph="warn"] { border-color: var(--fk-warn); background: var(--fk-warn-soft); color: var(--fk-text); }
+.tf-glyph[data-glyph="fail"] { border-color: var(--fk-danger); background: var(--fk-danger); color: var(--fk-surface); }
+.tf-glyph[data-glyph="hold"] { border-color: var(--fk-warn); background: var(--fk-warn-soft); }
+.tf-glyph-now { display: block; flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--fk-accent); animation: tf-pulse 1.6s ease-in-out infinite; }
+.tf-glyph-hold { display: block; width: 8px; height: 10px; border: solid var(--fk-text); border-width: 0 3px; box-sizing: border-box; }
+@media (prefers-reduced-motion: reduce) { .tf-glyph-now { animation: none; } }
+
+.tf-stepbody { display: flex; flex-direction: column; gap: 10px; padding: 2px 14px 14px 52px; min-width: 0; }
+.tf-stepbody > p { margin: 0; }
+.tf-stepbody-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+@media (max-width: 359px) { .tf-stepbody { padding-left: 14px; } }
+
+/* 工程を 4 本の短い線で（本棚・畳んだとき）。 */
+.tf-strip { flex: none; display: inline-flex; gap: 3px; align-items: center; }
+.tf-strip i { display: block; width: 14px; height: 5px; border-radius: 3px; background: var(--fk-border); }
+.tf-strip i[data-glyph="done"] { background: var(--fk-ok); }
+.tf-strip i[data-glyph="part"] { background: linear-gradient(90deg, var(--fk-accent) 55%, var(--fk-border) 55%); }
+.tf-strip i[data-glyph="now"] { background: var(--fk-accent); animation: tf-pulse 1.6s ease-in-out infinite; }
+.tf-strip i[data-glyph="warn"], .tf-strip i[data-glyph="hold"] { background: var(--fk-warn); }
+.tf-strip i[data-glyph="fail"] { background: var(--fk-danger); }
+@media (prefers-reduced-motion: reduce) { .tf-strip i { animation: none !important; } }
+.tf-flow-fold {
+  appearance: none; display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; padding: 6px 12px 6px 14px; box-sizing: border-box;
+  border: 0; border-top: 1px solid var(--fk-border); background: none; font: inherit; font-size: 13px; color: var(--fk-muted); text-align: left; cursor: pointer;
+}
+.tf-flow-fold:hover { background: var(--fk-hover); color: var(--fk-text); }
+.tf-flow-fold > span:nth-child(2) { flex: 1 1 0; min-width: 0; }
+
+/* 大きいシートも、スマホでは画面の幅いっぱいに（下から出るシートの形をそろえる）。 */
+@media (max-width: 559px) { .fk-sheet[data-size="lg"] { width: 100vw; } }
+
+/* ── 範囲を選ぶシート ─────────────────────────────────────────────────── */
+.tf-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px; }
+.tf-preset {
+  appearance: none; display: flex; flex-direction: column; gap: 2px; min-height: 58px; padding: 9px 12px; box-sizing: border-box; min-width: 0;
+  border: 1px solid var(--fk-border); border-radius: 12px; background: var(--fk-surface); font: inherit; color: var(--fk-text); text-align: left; cursor: pointer;
+}
+.tf-preset:hover { background: var(--fk-hover); }
+.tf-preset b { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.tf-preset small { font-size: 12px; line-height: 1.5; color: var(--fk-muted); overflow-wrap: anywhere; }
+.tf-preset[aria-pressed="true"] { border-color: var(--fk-accent); background: var(--fk-accent-soft); box-shadow: inset 0 0 0 1px var(--fk-accent); }
+.tf-finer > .tf-fold-head { min-height: 52px; }
+.tf-finer .tf-fold-body { padding-top: 12px; }
+.tf-seg { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--fk-border); border-radius: 12px; overflow: hidden; background: var(--fk-surface); }
+.tf-seg button {
+  appearance: none; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 3px; min-height: 58px; padding: 7px 3px; box-sizing: border-box; min-width: 0;
+  border: 0; border-left: 1px solid var(--fk-border); background: none; font: inherit; font-size: 11.5px; line-height: 1.3; color: var(--fk-text); text-align: center; cursor: pointer;
+}
+.tf-seg button:first-child { border-left: 0; }
+.tf-seg button i { font-style: normal; font-size: 11px; font-weight: 700; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; border: 1px solid var(--fk-border); color: var(--fk-muted); }
+.tf-seg button span { overflow-wrap: anywhere; word-break: keep-all; line-break: strict; }
+.tf-seg button:hover:not(:disabled) { background: var(--fk-hover); }
+.tf-seg button[aria-pressed="true"] { background: var(--fk-accent-soft); font-weight: 700; color: var(--fk-accent-text); }
+.tf-seg button[aria-pressed="true"] i { background: var(--fk-accent); border-color: var(--fk-accent); color: var(--fk-surface); }
+.tf-seg button:disabled { color: var(--fk-muted); opacity: .45; cursor: default; }
+
+.tf-chpick { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.tf-chpick-tools { display: flex; flex-wrap: wrap; gap: 6px; }
+.tf-chpick > .fk-hint { margin: 0; min-height: 2.9em; }
+.tf-chpick-list { list-style: none; margin: 0; padding: 0; max-height: min(44vh, 360px); overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--fk-border); border-radius: 12px; background: var(--fk-surface); }
+.tf-chpick-list li + li { border-top: 1px solid var(--fk-border); }
+.tf-chpick-list li > .fk-hint { display: block; padding: 12px; }
+.tf-chpick-part { display: block; padding: 6px 12px; font-size: 11px; font-weight: 700; letter-spacing: .08em; color: var(--fk-muted); background: var(--fk-sunk); border-bottom: 1px solid var(--fk-border); position: sticky; top: 0; z-index: 1; }
+.tf-chpick-list button {
+  appearance: none; display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 6px 12px; box-sizing: border-box; min-width: 0;
+  border: 0; background: none; font: inherit; font-size: 14px; color: var(--fk-text); text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.tf-chpick-list button:hover { background: var(--fk-hover); }
+.tf-chpick-list button[aria-pressed="true"] { background: var(--fk-accent-soft); }
+.tf-chpick-list button[data-anchor="true"] { box-shadow: inset 3px 0 0 var(--fk-accent); }
+.tf-chpick-title { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.tf-chpick-list small { flex: none; font-size: 11px; color: var(--fk-muted); }
+.tf-chpick-list small[data-state="changed"], .tf-chpick-list small[data-state="failed"] { color: var(--fk-text); background: var(--fk-warn-soft); border-radius: 999px; padding: 1px 7px; }
+.tf-chpick-list .tf-chap-no { width: 2.6em; }
+.tf-check { flex: none; width: 18px; height: 18px; border-radius: 5px; border: 1.5px solid var(--fk-muted); box-sizing: border-box; display: grid; place-items: center; }
+.tf-check[data-on="true"] { background: var(--fk-accent); border-color: var(--fk-accent); }
+.tf-check[data-on="true"]::after { content: ""; width: 9px; height: 5px; border: solid var(--fk-surface); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
+.tf-chpick-sum { margin: 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.tf-people-pick { max-height: 240px; overflow-y: auto; }
+
+/* シートの下の帯: いつも見える 1〜2 行の見込みと、その下のボタン。 */
+.tf-sheetfoot { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.tf-plansum {
+  appearance: none; display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 6px 10px; box-sizing: border-box; min-height: 44px;
+  border: 0; border-radius: 10px; background: var(--fk-sunk); font: inherit; color: var(--fk-text); text-align: left; cursor: pointer; transition: opacity var(--fk-motion);
+}
+.tf-plansum > span { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tf-plansum b { font-size: 13px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+.tf-plansum small { font-size: 12px; line-height: 1.45; color: var(--fk-muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.tf-plansum > svg { flex: none; color: var(--fk-muted); }
+.tf-plansum[data-tf-plansum="warn"] { background: var(--fk-warn-soft); }
+.tf-plansum[data-tf-plansum="loading"] b, .tf-plansum[data-tf-plansum="none"] b { font-weight: 400; color: var(--fk-muted); }
+.tf-plansum[data-busy="true"] { opacity: .6; }
+.tf-plansum:focus-visible { outline: 2px solid var(--tf-gold-text); outline-offset: 2px; }
+
+/* 押す前に分かること */
+.tf-plan { padding: 12px 14px; border-radius: 12px; background: var(--fk-sunk); display: flex; flex-direction: column; gap: 8px; min-width: 0; transition: opacity var(--fk-motion); }
+.tf-plan[data-busy="true"] { opacity: .6; }
+.tf-plan dl { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; font-size: 13px; line-height: 1.6; }
+.tf-plan dt { color: var(--fk-muted); white-space: nowrap; }
+.tf-plan dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.tf-plan > .fk-hint { margin: 0; }
+.tf-plan-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.tf-plan-steps li { display: flex; flex-wrap: wrap; gap: 0 8px; }
+.tf-plan-steps b { font-weight: 600; }
+.tf-plan-steps span { color: var(--fk-muted); }
+.tf-plan-steps li[data-action="skip"] b { font-weight: 400; color: var(--fk-muted); }
+
+/* ── 本棚: 本ごとの進み・制作の列 ─────────────────────────────────────── */
+.tf-book-flow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12px; line-height: 1.5; color: var(--fk-text); min-width: 0; }
+.tf-book-flow > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.tf-linebar {
+  appearance: none; display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 6px 12px; box-sizing: border-box; min-width: 0;
+  border: 1px solid var(--fk-border); border-radius: 12px; background: var(--fk-surface); font: inherit; font-size: 13px; color: var(--fk-text); text-align: left; cursor: pointer;
+}
+.tf-linebar:hover { background: var(--fk-hover); }
+.tf-linebar > span { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.tf-linebar > svg { flex: none; color: var(--fk-muted); }
+.tf-lineup { list-style: none; margin: 0; padding: 0; border: 1px solid var(--fk-border); border-radius: 16px; background: var(--fk-surface); overflow: hidden; }
+.tf-lineup-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 12px; min-width: 0; }
+.tf-lineup-row + .tf-lineup-row { border-top: 1px solid var(--fk-border); }
+.tf-lineup-no { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; border: 1.5px solid var(--fk-border); font-size: 12px; font-weight: 700; color: var(--fk-muted); font-variant-numeric: tabular-nums; }
+.tf-lineup-row:not([data-state="queued"]) .tf-lineup-no { border-color: var(--fk-accent); background: var(--fk-accent-soft); }
+.tf-lineup-text { flex: 1 1 140px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.tf-lineup-text .tf-link { font-size: 15px; font-weight: 600; }
+.tf-lineup-text small { font-size: 12px; color: var(--fk-muted); line-height: 1.5; overflow-wrap: anywhere; }
+.tf-lineup-side { flex: none; display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+
 
 /* ── 人物と声（M1） ───────────────────────────────────────────────────── */
 .tf-crumb { display: flex; align-items: center; flex-wrap: wrap; gap: calc(var(--fk-unit) * 2) calc(var(--fk-unit) * 3); min-width: 0; }
@@ -100,16 +261,6 @@
 .tf-entry > span { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 14px; overflow-wrap: anywhere; }
 .tf-entry small { font-size: 12px; color: var(--fk-muted); line-height: 1.5; }
 .tf-entry > .fk-btn { flex: none; }
-
-/* 解析の段（済み・いま・これから） */
-.tf-stages { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 0; padding: 0; list-style: none; }
-.tf-stages li {
-  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 12px; line-height: 1.6;
-  border: 1px solid var(--fk-border); color: var(--fk-muted); white-space: nowrap;
-}
-.tf-stages li .fk-icon { width: 12px; height: 12px; }
-.tf-stages li[data-state="done"] { color: var(--fk-text); border-color: transparent; background: var(--fk-ok-soft); }
-.tf-stages li[data-state="now"] { color: var(--fk-accent-text); border-color: var(--fk-accent); background: var(--fk-accent-soft); font-weight: 700; }
 
 /* 人物・台詞の行（押せる行） */
 .tf-people { display: grid; grid-template-columns: minmax(0, 1fr); gap: calc(var(--fk-unit) * 4); align-items: start; }
@@ -258,6 +409,8 @@ button.tf-rowbtn:hover { background: var(--fk-hover); }
 .tf-gold:hover { filter: brightness(1.05); }
 .tf-gold:active { transform: scale(.985); }
 .tf-gold:focus-visible, .tf-listen:focus-visible, .tf-backlink:focus-visible, .tf-fold-head:focus-visible, .tf-chap-main:focus-visible { outline: 2px solid var(--tf-gold-text); outline-offset: 2px; }
+/* 章の行は枠の中で切れるので、輪を内側に引く。 */
+.tf-chap-main:focus-visible { outline-offset: -2px; }
 .tf-gold svg { flex: none; }
 .tf-resume { width: 100%; grid-column: 1 / -1; justify-content: flex-start; }
 .tf-resume b { white-space: nowrap; }

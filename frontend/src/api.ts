@@ -2,17 +2,22 @@ import { connectHost, createPrefs, createRestTransport, type HostBridge, type Pr
 import { createRestCast, type CastApi, type SpeakersOverview } from "./cast/api";
 import type { AttentionItem } from "./core/book";
 import { createRestCv, type CvApi } from "./cv/api";
+import { createRestFlow, type FlowApi, type FlowBrief } from "./flow/api";
 
 export type { AttentionItem };
 
 export type ChapterState = "none" | "running" | "done" | "failed" | "empty";
-export interface ChapterInfo { anchor?: number | null; index: number; title: string; part: string | null; chars: number; utterances: number; state: ChapterState }
+/** `playable`: 聞ける音声がある。`outdated`: それは話し手や声を変える前の読み上げ（新しい読み上げが出来るまで残る）。 */
+export interface ChapterInfo { anchor?: number | null; index: number; title: string; part: string | null; chars: number; utterances: number; state: ChapterState; playable?: boolean; outdated?: boolean }
+/** 聞ける章（いまの読み上げか、その前の読み上げがある）。 */
+export const canPlay = (chapter: Pick<ChapterInfo, "state" | "playable"> | null | undefined): boolean => Boolean(chapter && (chapter.state === "done" || chapter.playable));
 export type RunState = "idle" | "running" | "stopping" | "paused" | "failed" | "done";
+/** 前に頼んだ範囲（進み具合に付く。頼むのは制作の流れ: flow/api.ts）。 */
 export type Scope = "first" | "all" | "chapter";
 export interface ListeningPoint { book_end?: boolean; chapter: number; anchor: number; seconds: number; offset: number }
 export interface Listening { volume?: number; position?: ListeningPoint; marks?: ListeningPoint[]; size?: number; speed?: number; continuous?: boolean }
 export interface ScriptLine { ensemble?: boolean; anchor: number; can_correct: boolean; id: string; start: number; kind: string; speaker: string | null; text: string; voice: string; edited: boolean }
-export interface ChapterScript { revision: string; lines: ScriptLine[] }
+export interface ChapterScript { revision: string; lines: ScriptLine[]; /** 話し手や声を変える前の読み上げ（聞けるが、行ごとの録り直しはできない）。 */ outdated?: boolean }
 export interface Narration { voice_id?: string; use_cast?: boolean }
 export interface Progress {
   state: RunState;
@@ -38,6 +43,8 @@ export interface WorkSummary {
   chapters_total: number; chapters_done: number; attention: number; fake_audio: boolean; progress: Progress;
   /** 話者の解析の状態と要対応の数（本の一覧・詳細だけに付く）。 */
   speakers?: SpeakersOverview;
+  /** 制作の流れの要約（本棚で、本ごとの進みを工程で見せる）。 */
+  flow?: FlowBrief;
 }
 export interface WorkDetail extends WorkSummary {
   listening?: Listening;
@@ -60,8 +67,11 @@ export interface WorkDetail extends WorkSummary {
 export interface ImportStatus { id: string; name: string; state: "running" | "done" | "failed"; work_id: string | null; error: { code: string } | null }
 /** いま動いている・利用者を待っている作業（どの画面からでも見える）。 */
 export interface ActivityItem {
-  kind: "import" | "narration" | "analysis" | "m4b" | "voice" | "autocast"; id: string; title: string;
-  state: "running" | "queued" | "paused" | "failed" | "waiting_choice"; progress: number | null;
+  /** `flow` は制作の流れ（本 1 冊の実行）。知らない種類が来ても、1 行として出す。 */
+  kind: "import" | "flow" | "narration" | "analysis" | "m4b" | "voice" | "autocast" | string; id: string; title: string;
+  state: "running" | "queued" | "paused" | "failed" | "waiting_choice" | string; progress: number | null;
+  /** `flow` のとき: いまの工程と、頼んだ範囲。 */
+  step?: string; from?: string; to?: string;
   work_id?: string; draft_id?: string; phase?: string; stopping?: boolean; /** 順番待ち（queued）のとき、前にいる本の数。 */ ahead?: number | null; error?: { code: string; message?: string } | null;
 }
 export interface Activity { items: ActivityItem[]; running: number; attention: number }
@@ -76,12 +86,12 @@ export interface Autocast {
   skipped: { character_id: string; name: string; reason: "shared_name" | "voice_failed" | "stopped" | string }[];
   /** まだ声が無く、対象になる主な人物の数。 */
   targets: number;
-  /** 次の 1 回で声を作る人数（台詞の 9 割に声が付くまで。残りは、もう一度押すと続く）。 */
+  /** 次の 1 回で声を作る人数（台詞の 9 割に声が付くまで）。 */
   next: number;
   error: { code: string } | null;
 }
 export interface VoiceList { source: "fake" | "default" | "browser"; voices: { id: string; name: string; cv_id?: string }[]; default: string }
-export interface GenerateBody { scope: Scope; rebuild_line?: string; edit?: { chapter: number; revision: string; line: string; voice_id?: string; reset?: boolean }; voice_id?: string; batch_size?: number; pause_ms?: number }
+export interface GenerateBody { scope: "chapter"; rebuild_line?: string; edit?: { chapter: number; revision: string; line: string; voice_id?: string; reset?: boolean }; voice_id?: string }
 export interface UiPrefs { expert: boolean; locale: string; narrator_voice_id: string; /** 話者の判定に使う LLM の alias。空なら ControlDeck の既定。 */ llm_model: string }
 /** ControlDeck に登録された手元の LLM。 */
 export interface LlmModel { alias: string; display_name: string; runtime: string; loaded: boolean; thinking: boolean; vision: boolean; context_tokens: number | null; /** 話者の判定を測った正解率（0〜1）。測っていなければ null。 */ accuracy?: number | null }
@@ -113,8 +123,8 @@ export interface Backend {
   importStatus(id: string): Promise<ImportStatus>;
   dismissImport(id: string): Promise<unknown>;
   activity(): Promise<Activity>;
-  /** M4B を作り始める（作るのはサーバー。できたら `m4b.state` が ready）。 */
-  startM4b?(id: string): Promise<WorkDetail>;
+  /** 試し版だけ: いろいろな進み具合の本を並べる（画面の確認用）。 */
+  seedShelf?(): Promise<void>;
   importSample?(): Promise<WorkDetail>;
   detail(id: string): Promise<WorkDetail>;
   renameWork(id: string, title: string): Promise<WorkDetail>;
@@ -125,9 +135,13 @@ export interface Backend {
   listen?(id: string, patch: Listening): Promise<Listening>;
   script?(id: string, index: number): Promise<ChapterScript>;
   narration?(id: string, body: Narration): Promise<WorkDetail>;
+  /** 行ごとの取り直し（台本の 1 行）。本を通して作るのは `flow`。 */
   generate(id: string, body: GenerateBody): Promise<WorkDetail>;
   stop(id: string): Promise<WorkDetail>;
-  autocast?: { get(id: string): Promise<Autocast>; start(id: string, body?: { max_people?: number }): Promise<Autocast>; stop(id: string): Promise<Autocast> };
+  /** おまかせ配役の結果（作った声・見送った人物）。始めるのは `flow`。 */
+  autocast?: { get(id: string): Promise<Autocast> };
+  /** 制作の流れ: 範囲を選んで頼む・止める・続きから・順番待ち。 */
+  flow: FlowApi;
   audioUrl?(id: string, index: number): string;
   m4bUrl?(id: string): string;
   speaker?: Speaker;
@@ -158,7 +172,6 @@ export function createRestBackend(): Backend {
     importStatus: (id) => api.get(`/imports/${encodeURIComponent(id)}`),
     dismissImport: (id) => api.del(`/imports/${encodeURIComponent(id)}`),
     activity: () => api.get("/activity"),
-    startM4b: (id) => api.post(`${work(id)}/m4b`),
     detail: (id) => api.get(work(id)),
     renameWork: (id, title) => api.put(`${work(id)}/title`, { title }),
     deleteWork: async (id) => { await api.del(work(id)); },
@@ -170,11 +183,8 @@ export function createRestBackend(): Backend {
     narration: (id, body) => api.put(`${work(id)}/narration`, body),
     generate: (id, body) => api.post(`${work(id)}/generate`, body),
     stop: (id) => api.post(`${work(id)}/stop`),
-    autocast: {
-      get: (id) => api.get(`${work(id)}/autocast`),
-      start: (id, body = {}) => api.post(`${work(id)}/autocast`, body),
-      stop: (id) => api.post(`${work(id)}/autocast/stop`),
-    },
+    autocast: { get: (id) => api.get(`${work(id)}/autocast`) },
+    flow: createRestFlow(api),
     audioUrl: (id, index) => api.url(`${work(id)}/chapters/${index}/audio`),
     m4bUrl: (id) => api.url(`${work(id)}/m4b`),
     cast: createRestCast(api),

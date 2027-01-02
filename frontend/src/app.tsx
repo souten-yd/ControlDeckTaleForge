@@ -1,67 +1,63 @@
-import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { useEffect } from "react";
 import { expertStore, MiniProgress, setExpert, setLocale, t, useLocale, type NavItem } from "@forge/kit";
 import { backend } from "./api";
 import "./cast/messages";
 import { FixSheet } from "./cast/lines";
 import { SeriesSheet } from "./cast/page";
-import { analysisProgress, cast, castRunning, openCast, stopAnalysis } from "./cast/state";
+import { cast, closeCast } from "./cast/state";
 import { CreateView } from "./create";
 import "./cv/messages";
 import { CvPicker, CvSheet } from "./cv/shelf";
-import { cv } from "./cv/state";
+import { closeStudio, cv } from "./cv/state";
 import { CvStudio } from "./cv/studio";
 import { ActivityView, LibraryView, PageError, SettingsView } from "./library";
 import "./messages";
-import { AttentionSheet, LineSheet, RenameSheet } from "./sheets";
-import { app, isRunning, listeningChapter, navigate, reloadAll, stop, type View } from "./state";
-import { autocast, loadAutocast } from "./tale/autocast";
+import { runActive } from "./flow/api";
+import "./flow/messages";
+import { RangeSheet } from "./flow/sheet";
+import { flow, stopFlow } from "./flow/state";
+import { runPosition, stepLabel } from "./flow/words";
+import { AttentionSheet, RenameSheet } from "./sheets";
+import { app, inFlight, isRunning, listeningChapter, navigate, reloadAll, stop, type View } from "./state";
 import { connectHostShell } from "./hostshell";
 import { ScriptPlayer } from "./script";
 import "./tale/messages";
 import { TaleShell } from "./tale/shell";
-
-/** 試し版では「状況」に開発の状況を出す。 */
-let statusView: (() => ReactNode) | null = null;
 
 function App() {
   useLocale();
   const view = app.use((state) => state.view);
   const work = app.use((state) => state.work);
   const works = app.use((state) => state.works);
-  const analysis = cast.use((state) => state.status);
   const castOpen = cast.use((state) => state.open);
-  const stopAsked = cast.use((state) => state.stopAsked);
   // CV スタジオは、どこから開いても同じ 1 枚（戻るで元の画面へ）。
   const studioOpen = cv.use((state) => state.studio.open);
   const activity = app.use((state) => state.activity);
+  const run = flow.use((state) => (state.workId === work?.id ? state.flow?.run : null));
   // ナビの数は、サーバーで動いている作業と、利用者を待っている作業（どの画面にいても分かる）。
-  const active = activity ? activity.running + activity.attention : works.filter(isRunning).length || (isRunning(work) ? 1 : 0);
+  const active = activity ? activity.running + activity.attention : works.filter(inFlight).length || (runActive(run) ? 1 : 0);
   const nav: NavItem<Exclude<View, "settings">>[] = [
     { id: "create", label: t("fk.create"), icon: "create" },
     { id: "library", label: t("fk.library"), icon: "library" },
-    { id: "activity", label: t("fk.activity"), icon: "activity", count: statusView ? undefined : active || undefined },
+    { id: "activity", label: t("fk.activity"), icon: "activity", count: active || undefined },
   ];
-  // 「作る」には進み具合が出ている。ほかの画面にいる間だけ、下の帯で見せる。
-  const mini = work && isRunning(work) && view !== "create" ? (
+  // 本の画面には進みが出ている。ほかの画面にいる間だけ、下の帯で見せる（押すと本へ戻る）。
+  const away = view !== "create" || castOpen || studioOpen;
+  const mini = work && run && (run.state === "running" || run.state === "stopping") && away ? (
+    <MiniProgress count={1} onOpen={() => { closeCast(); closeStudio(); navigate("create"); }} onCancel={() => void stopFlow()}
+      job={{ id: `flow-${work.id}`, title: `${work.title}${t("list.dot")}${t("flow.run.title", { ...runPosition(run), step: stepLabel(run.step) })}`,
+        state: "running", cancelRequested: run.state === "stopping", progress: run.wait ? null : run.progress }} />
+  ) : work && isRunning(work) && !run && view !== "create" ? (
+    // 行ごとの取り直し（短い作業）。
     <MiniProgress count={1} onOpen={() => navigate("create")} onCancel={() => void stop()}
       job={{ id: work.id, title: work.title, state: "running", cancelRequested: work.progress.state === "stopping",
         progress: work.progress.utterances_target ? work.progress.utterances_done / work.progress.utterances_target : null }} />
-  ) : work && analysis && castRunning(analysis) && !(view === "create" && castOpen) ? (
-    // 話者の解析は長い。ほかの画面にいる間も、下の帯で見せる（押すと「人物と声」へ）。
-    <MiniProgress count={1} onOpen={() => { navigate("create"); openCast(); }} onCancel={() => void stopAnalysis()}
-      job={{ id: `cast-${work.id}`, title: t("cast.run.title", { i: analysisProgress(analysis).step, n: analysisProgress(analysis).steps, stage: t(`cast.stage.${analysis.stage || "cast"}`) }),
-        state: "running", cancelRequested: stopAsked || Boolean(analysis.stop_requested), progress: analysisProgress(analysis).value }} />
   ) : undefined;
   // 聴いている章は、ほかの画面へ移っても鳴り続ける（同じ部品を、舞台か下の小さな帯として出す）。
   const playing = app.use((state) => state.playing);
   const playerOpen = app.use((state) => state.playerOpen);
   const listening = listeningChapter(work, playing);
   const stage = listening !== null && playerOpen && view === "create" && !studioOpen && !castOpen;
-  // おまかせ配役もサーバーの仕事。開き直した画面は、状況の一覧から続きを拾う。
-  const casting = activity?.items.some((item) => item.kind === "autocast" && item.work_id === work?.id && item.state === "running");
-  useEffect(() => { if (casting && work && autocast.get().workId !== work.id) void loadAutocast(work.id); }, [casting, work?.id]);
   return (
     <TaleShell nav={nav} current={view === "settings" ? null : view} onNavigate={navigate} stage={stage}
       settingsActive={view === "settings"} onSettings={() => navigate(view === "settings" ? "create" : "settings")}
@@ -74,11 +70,11 @@ function App() {
       {studioOpen && <CvStudio />}
       {!stage && !studioOpen && view === "create" && <CreateView />}
       {!studioOpen && view === "library" && <LibraryView />}
-      {!studioOpen && view === "activity" && (statusView ? statusView() : <ActivityView />)}
+      {!studioOpen && view === "activity" && <ActivityView />}
       {!studioOpen && view === "settings" && <SettingsView />}
       <AttentionSheet />
       <RenameSheet />
-      <LineSheet />
+      <RangeSheet />
       {!studioOpen && <FixSheet work={work} />}
       <SeriesSheet />
       <CvSheet />
@@ -87,11 +83,10 @@ function App() {
   );
 }
 
-export function boot(options: { status?: () => ReactNode } = {}): void {
+export function boot(): void {
   if (typeof document === "undefined") return;
   const container = document.getElementById("app");
   if (!container) return;
-  statusView = options.status ?? null;
   const { host, prefs } = backend();
   connectHostShell(host);
   if (container.dataset.startView === "settings") app.set({ view: "settings" });
@@ -118,7 +113,7 @@ export function boot(options: { status?: () => ReactNode } = {}): void {
     // 本があれば、開いた最初の画面は本棚（聴く・続きを作るの入口）。作っている最中の本があるときは「作る」のまま。
     void reloadAll().then(() => {
       const state = app.get();
-      if (state.view === "create" && state.works.length > 0 && !isRunning(state.work) && !state.importing) navigate("library");
+      if (state.view === "create" && state.works.length > 0 && !isRunning(state.work) && !runActive(flow.get().flow?.run) && !state.importing) navigate("library");
     });
   });
 }

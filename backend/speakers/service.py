@@ -40,12 +40,12 @@ class SpeakerService:
         self.repo = R.Repo(store, owner)
         self.rate_fn = rate_fn or (lambda work_id: None)   # seconds per utterance when narration has been measured
         self.backoff, self.wait_limit = backoff, wait_limit   # waiting for a machine that cannot answer (llm.py)
-        self._runs: dict[str, dict] = {}
+        self._runs: dict[str, dict] = {}      # work id -> {stop, call, active}: the run being carried out (memory only)
         self._lock = threading.Lock()
         self.ensemble_lock = threading.Lock()
-        self._turn = threading.Condition()
-        self._waiting: list[str] = []         # work ids; the first one is being read. Memory only: after a restart each is resumable
         self._docs: dict[str, tuple] = {}
+        self._paces: dict[str, dict] = {}
+        self._revs: dict[int, tuple] = {}
         self._llm: dict[str, tuple] = {}   # work id -> (what the run uses, the Host client): memory only
 
     def set_llm(self, work_id: str, info: dict, client=None):
@@ -68,150 +68,175 @@ class SpeakerService:
             return hit[1], hit[2]
         utts = utt.split_book(book)
         doc = D.build(book, utts)
-        self._docs[work_id] = (key, utts, doc)
+        self._docs[work_id] = (key, utts, doc, book["chapters"])
         return utts, doc
 
-    @staticmethod
-    def _rev(utts, doc) -> str:
-        return utt.digest([u for u in utts if u["id"] in doc.by_utt])
+    def _rev(self, utts, doc) -> str:
+        hit = self._revs.get(id(doc))                # a Doc is built once per text and never changed
+        if hit is None or hit[0] is not doc:
+            if len(self._revs) > 50:
+                self._revs.clear()
+            hit = self._revs[id(doc)] = (doc, utt.digest([u for u in utts if u["id"] in doc.by_utt]))
+        return hit[1]
 
     # ------------------------------------------------------------ running
+    # The production flow (backend/flow.py) owns the line of books and the thread: `prepare` decides which run a request
+    # means (a new one, the unfinished one, none), `execute` carries it out in the caller's thread.
     def alive(self, work_id) -> bool:
         r = self._runs.get(work_id)
-        return bool(r and r["thread"].is_alive())
+        return bool(r and r["active"])
 
-    def start(self, work_id: str, config: dict | None = None, fresh: bool = False, *, ai_factory=None) -> dict:
-        """Put this book in the line. One book is read at a time (they would share one model anyway): with nobody ahead it
-        begins at once, otherwise it is `queued` and begins by itself. `ai_factory()` opens what this run calls (the Host
-        Job and its job-scoped credential) and returns `(ai, finish)`, where `ai` may be a function called when the turn
-        comes; `finish(status, error)` closes the Host Job. `ai_factory.later()`, if it has one, is used for a book that waits. None uses the service's own `ai`."""
+    @staticmethod
+    def _inside(ranges, pos) -> bool:
+        return any(s <= pos < e for s, e in ranges)
+
+    def coverage(self, work_id) -> dict | None:
+        """What the last finished analysis judged. None: nothing yet. `ranges`: None for the whole book, else the text
+        ranges of the chapters it read (positions, so renumbered chapters keep their state). `stale`: the text has
+        changed since."""
         utts, doc = self._doc(work_id)
-        with self._lock:
-            if self.alive(work_id):
-                return self.status(work_id)
-            # open the Host Job first: when the Host refuses, nothing of this run has been written yet
-            waits = self.line()["line"] and getattr(ai_factory, "later", None)
-            ai, finish = (waits or ai_factory)() if ai_factory else (self.ai, None)
-            rev = self._rev(utts, doc)
-            runs = self.repo.runs_of(work_id)
-            run, new = None, False
-            if runs and not fresh and runs[0]["input_rev"] == rev:
-                job = jobs.get(self.store, self.owner, runs[0]["job_id"])
-                if job and job["state"] == "succeeded":
-                    if finish is not None:
-                        finish("succeeded", None)        # nothing to run: close the Host Job just opened
-                    return self.status(work_id)          # already analysed: only `fresh` runs it again
-                if job and job["state"] in ("queued", "interrupted", "failed"):   # queued: the server restarted before its turn
-                    run = runs[0]
-                    if run["config"].get("hintbook") and run["config"]["hintbook"] != hintbook.VERSION:
-                        run = {**run, "config": {**run["config"], "hintbook": hintbook.VERSION}}
-                        self.repo.update_run(run["id"], config=run["config"])
-                    if config and config.get("parallel") is not None:
-                        # How many calls run at once is a speed knob, not part of the answer: a resume may change it
-                        # (the model or the machine may have changed since the run began).
-                        par = pipeline.Config.from_dict({"parallel": config["parallel"]}).parallel
-                        if run["config"].get("parallel") != par:
-                            run = {**run, "config": {**run["config"], "parallel": par}}
-                            self.repo.update_run(run["id"], config=run["config"])
-                    if job["state"] != "queued":
-                        jobs.transition(self.store, self.owner, job["id"], "queued")
-            if run is None:
-                cfg = pipeline.Config.from_dict(config)
-                job = jobs.create(self.store, self.owner, work_id, "analysis", f"analysis:{work_id}:{uuid.uuid4().hex}",
-                                  rev, total=len(pipeline.STAGES))
-                run = self.repo.create_run(work_id, job["id"], {**cfg.__dict__, "hintbook": hintbook.VERSION}, rev)
-                new = True
-            self._llm.pop(work_id, None)                 # told again when the turn comes
-            stop = threading.Event()
-            t = threading.Thread(target=self._take_turn, args=(work_id, run, stop, ai, finish, new), daemon=True,
-                                 name=f"speakers-{work_id[:6]}")
-            self._runs[work_id] = {"thread": t, "stop": stop}
-            with self._turn:
-                self._waiting.append(work_id)
-                if self._waiting[0] == work_id:             # nobody ahead: running from the first answer on
-                    jobs.transition(self.store, self.owner, run["job_id"], "running")
-            t.start()
-        return self.status(work_id)
+        for run in self.repo.runs_of(work_id):
+            if run["summary"] is not None and not run["config"].get("trial") \
+                    and jobs.get(self.store, self.owner, run["job_id"])["state"] == "succeeded":
+                return {"stale": run["input_rev"] != self._rev(utts, doc), "ranges": run["summary"].get("covered")}
+        return None
 
-    def start_many(self, work_ids: list[str], factory_of=None) -> dict:
-        """One request for several books, in the order given: a stopped run goes on, a finished one is read again, a book
-        already in the line stays where it is. A book that cannot start is named and does not hold up the others."""
-        refused = []
-        for work_id in dict.fromkeys(work_ids):
-            try:
-                st = self.status(work_id)
-                again = st["state"] == "succeeded" or bool(st.get("stale"))
-                self.start(work_id, fresh=again, ai_factory=factory_of(work_id) if factory_of else None)
-            except Exception as e:   # a Host that refuses, a book deleted meanwhile
-                log.warning("a book could not join the line: %s", type(e).__name__)
-                refused.append({"work_id": work_id, "code": getattr(e, "code", None) or "analysis_failed"})
-        return {**self.line(), "refused": refused}
+    def trial(self, work_id) -> list | None:
+        """The text ranges a trial judged (the opening, with the people looked for only there), for the text as it is
+        now. A trial is not a judgement of the book: the first run over the whole book replaces it."""
+        utts, doc = self._doc(work_id)
+        for run in self.repo.runs_of(work_id):
+            if run["summary"] is not None and jobs.get(self.store, self.owner, run["job_id"])["state"] == "succeeded":
+                return run["config"]["scope"] if run["config"].get("trial") and run["input_rev"] == self._rev(utts, doc) else None
+        return None
 
-    def line(self) -> dict:
-        with self._turn:
-            return {"line": [{"work_id": w, "position": i} for i, w in enumerate(self._waiting)]}
+    def chapter_states(self, work_id) -> list[dict]:
+        """Per chapter: its quotes and whether they are judged (none | trial | done | stale | empty)."""
+        _utts, doc = self._doc(work_id)
+        cov, trial = self.coverage(work_id), self.trial(work_id)
+        n = len(self._docs[work_id][3])
+        lines, judged, tried = [0] * n, [0] * n, [0] * n
+        for q in doc.quotes:
+            lines[q.chapter] += 1
+            judged[q.chapter] += bool(cov and (cov["ranges"] is None or self._inside(cov["ranges"], q.open)))
+            tried[q.chapter] += bool(trial and self._inside(trial, q.open))
+        return [{"lines": lines[i], "speakers": "empty" if not lines[i] else "stale" if judged[i] == lines[i] and cov["stale"]
+                 else "done" if judged[i] == lines[i] else "trial" if tried[i] == lines[i] else "none"} for i in range(n)]
 
-    def position(self, work_id: str) -> int | None:
-        """How many books are ahead (0: its turn), None when it is not in the line."""
-        with self._turn:
-            return self._waiting.index(work_id) if work_id in self._waiting else None
-
-    def stop(self, work_id: str) -> dict:
-        self._work(work_id)
-        r = self._runs.get(work_id)
-        if r:
-            r["stop"].set()
-            with self._turn:
-                self._turn.notify_all()
-            if self.position(work_id):                   # only waiting: it leaves at once, nothing is in hand
-                r["thread"].join(5)
-        return self.status(work_id)
-
-    def wait(self, work_id: str, timeout: float = 60.0):
-        r = self._runs.get(work_id)
-        if r:
-            r["thread"].join(timeout)
-
-    def _take_turn(self, work_id, run, stop, ai, finish, new):
-        try:
-            with self._turn:
-                self._turn.wait_for(lambda: self._waiting[0] == work_id or stop.is_set())
-            if jobs.get(self.store, self.owner, run["job_id"])["state"] == "queued":
-                if stop.is_set():
-                    self._leave(work_id, run, finish, new)
-                    return
-                jobs.transition(self.store, self.owner, run["job_id"], "running")
-            self._run(work_id, run, stop, ai, finish)
-        finally:
-            with self._turn:
-                self._waiting.remove(work_id)
-                self._turn.notify_all()
-
-    def _leave(self, work_id, run, finish, new):
-        """Taken out of the line before its turn: as if it had not been asked. A run that had begun earlier stays resumable."""
-        if new:
-            jobs.transition(self.store, self.owner, run["job_id"], "cancelled")
-            self.repo.delete_run(run["id"])
+    def prepare(self, work_id: str, *, chapters: list | None = None, redo: bool = False, part: str | None = None,
+                config: dict | None = None, own: str | None = None, trial: bool = False) -> dict | None:
+        """The run this request means, or None when there is nothing to judge.
+        `chapters` (indexes; None: the whole book) limits what is judged. Without `redo` only what is not judged yet is
+        read, and an unfinished run of the same text and range goes on. `redo` reads the range again in a new run; with
+        `part` the answers of the parts before it are taken from the earlier runs (the same request gets the same
+        answer, whichever model gave it; a request that has changed, e.g. by a new guide, is asked again).
+        A run over some chapters always takes the people from the earlier runs when they are there.
+        `own`: the run this caller made before (a stopped flow goes on with it).
+        `trial`: a first listen to these chapters of a book nobody has judged yet (see `pipeline.analyze`). Ignored once
+        the book has a judgement. The run over the whole book that follows takes the answers of the trial where its
+        requests are the same ones."""
+        utts, doc = self._doc(work_id)
+        rev, runs = self._rev(utts, doc), self.repo.runs_of(work_id)
+        if own:
+            run = next((r for r in runs if r["id"] == own), None)
+            job = jobs.get(self.store, self.owner, run["job_id"]) if run else None
+            if job and job["state"] == "succeeded":
+                return None
+            if job and job["state"] in ("queued", "interrupted", "failed") and run["input_rev"] == rev:
+                return self._again(run, config)
+            redo = False                                 # its run is gone or the text changed: what is left is read
+        book = self._docs[work_id][3]
+        wanted = None if chapters is None else sorted(set(chapters))
+        cov = self.coverage(work_id)
+        trial = bool(trial and wanted is not None and (cov is None or cov["stale"]))
+        tried = self.trial(work_id)
+        if trial and not redo and tried and all(self._inside(tried, q.open) for q in doc.quotes if q.chapter in wanted):
+            return None
+        if not redo:
+            job = jobs.get(self.store, self.owner, runs[0]["job_id"]) if runs else None
+            if cov and not cov["stale"]:
+                states = self.chapter_states(work_id)
+                left = [i for i, st in enumerate(states) if st["speakers"] == "none" and (wanted is None or i in wanted)]
+                if not left:
+                    return None
+                wanted = left
+            scope = None if wanted is None else [[book[i]["start"], book[i]["end"]] for i in wanted]
+            if job and job["state"] in ("queued", "interrupted", "failed") and runs[0]["input_rev"] == rev \
+                    and runs[0]["config"].get("scope") == scope and bool(runs[0]["config"].get("trial")) == trial:
+                return self._again(runs[0], config)
         else:
-            jobs.transition(self.store, self.owner, run["job_id"], "running")
-            jobs.transition(self.store, self.owner, run["job_id"], "interrupted")
-        if finish is not None:
-            finish("canceled", None)
+            scope = None if wanted is None else [[book[i]["start"], book[i]["end"]] for i in wanted]
+        if scope is not None and not any(self._inside(scope, q.open) for q in doc.quotes):
+            return None
+        before = part if redo and part else None if trial else "attribution" if scope is not None else None
+        cfg = {**pipeline.Config.from_dict(config).__dict__, "hintbook": hintbook.VERSION}
+        if scope is not None:
+            cfg["scope"] = scope
+        if trial:
+            cfg["trial"] = True
+        if before and before != pipeline.PARTS[0] and runs:
+            cfg["reuse"] = {"runs": [r["id"] for r in runs[:20]], "before": before}
+        elif scope is None and not redo and cov is None and any(r["config"].get("trial") for r in runs[:20]):
+            # the whole book after a trial: the same requests as ever, answered from the trial where it asked them too
+            cfg["reuse"] = {"runs": [r["id"] for r in runs[:20] if r["config"].get("trial")], "before": "all"}
+        job = jobs.create(self.store, self.owner, work_id, "analysis", f"analysis:{work_id}:{uuid.uuid4().hex}",
+                          rev, total=len(pipeline.STAGES))
+        return self.repo.create_run(work_id, job["id"], cfg, rev)
+
+    def _again(self, run, config):
+        """An unfinished run goes on with the switches it began with, except the two that do not change the answer."""
+        if run["config"].get("hintbook") and run["config"]["hintbook"] != hintbook.VERSION:
+            run = {**run, "config": {**run["config"], "hintbook": hintbook.VERSION}}
+            self.repo.update_run(run["id"], config=run["config"])
+        if config and config.get("parallel") is not None:
+            # How many calls run at once is a speed knob, not part of the answer: a resume may change it
+            # (the model or the machine may have changed since the run began).
+            par = pipeline.Config.from_dict({"parallel": config["parallel"]}).parallel
+            if run["config"].get("parallel") != par:
+                run = {**run, "config": {**run["config"], "parallel": par}}
+                self.repo.update_run(run["id"], config=run["config"])
+        return run
+
+    def execute(self, work_id: str, run: dict, stop: threading.Event, ai=None, finish=None) -> tuple[str, str | None]:
+        """Carry out `run` in this thread. `ai`: what it calls (or a function that opens it: the model is chosen now,
+        not when the book joined the line); None uses the service's own. `finish(status, error)` closes the Host Job.
+        Returns ("succeeded" | "canceled" | "failed", error code)."""
+        job_id = run["job_id"]
+        if jobs.get(self.store, self.owner, job_id)["state"] in ("interrupted", "failed"):
+            jobs.transition(self.store, self.owner, job_id, "queued")
+        jobs.transition(self.store, self.owner, job_id, "running")
+        self._llm.pop(work_id, None)
+        self._runs[work_id] = {"stop": stop, "active": True}
+        try:
+            return self._run(work_id, run, stop, ai, finish)
+        finally:
+            self._runs[work_id]["active"] = False
+
+    def analyse(self, work_id: str, config: dict | None = None, fresh: bool = False, *, stop=None, **scope) -> dict:
+        """`prepare` and `execute` in one call, for callers with no line to keep (tools, tests)."""
+        run = self.prepare(work_id, config=config, redo=fresh, **scope)
+        if run is not None:
+            self.execute(work_id, run, stop or threading.Event())
+        return self.status(work_id)
 
     def _run(self, work_id, run, stop, ai=None, finish=None):
         job_id = run["job_id"]
         if ai is not None and not hasattr(ai, "complete"):
             try:
-                ai = ai()                                # the model is chosen now, not when the book joined the line
+                ai = ai()
             except Exception as e:
                 code = getattr(e, "code", None) or "host_unreachable"
                 log.warning("the model could not be opened: %s", type(e).__name__)
                 jobs.transition(self.store, self.owner, job_id, "failed", error=f"{code}: {type(e).__name__}")
                 if finish is not None:
                     finish("failed", code)
-                return
+                return "failed", code
+        reuse = run["config"].get("reuse")
+        if reuse:
+            before = len(pipeline.PARTS) if reuse["before"] == "all" else pipeline.PARTS.index(reuse["before"])
+            reuse = (reuse["runs"], lambda stage: pipeline.PARTS.index(pipeline.part_of(stage)) < before)
         call = Caller(self.repo, ai or self.ai, self.owner, work_id, run["id"], stop=stop, backoff=self.backoff,
-                      wait_limit=self.wait_limit, use_hintbook=bool(run["config"].get("hintbook")))
+                      wait_limit=self.wait_limit, use_hintbook=bool(run["config"].get("hintbook")), reuse=reuse)
         self._runs[work_id]["call"] = call
         outcome = ["failed", "speaker analysis failed"]
 
@@ -221,13 +246,16 @@ class SpeakerService:
         try:
             utts, doc = self._doc(work_id)
             cfg = pipeline.Config.from_dict(run["config"])
+            ranges = run["config"].get("scope")
+            scope = None if ranges is None else {q.qid for q in doc.quotes if self._inside(ranges, q.open)}
             seeds, fixed, human_lines = self._seeds(work_id, doc)
-            result = pipeline.analyze(call, doc, cfg, seeds, fixed, progress, human_lines)
+            result = pipeline.analyze(call, doc, cfg, seeds, fixed, progress, human_lines,
+                                      **({} if scope is None else {"scope": scope, "trial": bool(run["config"].get("trial"))}))
             if call.use_hintbook:
                 result["stats"]["hintbook"] = hintbook.VERSION
             if call.any_degraded():
                 result["stats"]["degraded"] = call.degraded()      # what was done to keep the run going (counts and stage names only)
-            self._persist(work_id, run, doc, cfg, result)
+            self._persist(work_id, run, doc, cfg, result, scope)
             jobs.transition(self.store, self.owner, job_id, "succeeded", done=len(pipeline.STAGES))
             outcome[:] = ["succeeded", None]
             self._sync_ledger(work_id)
@@ -250,6 +278,7 @@ class SpeakerService:
                     finish(outcome[0], outcome[1])
                 except Exception as e:  # closing the Host Job must not hide the run's own result
                     log.warning("closing the Host job failed: %s", type(e).__name__)
+        return outcome[0], outcome[1]
 
     # ------------------------------------------------------------ seeds / persistence
     def _canon(self, chars: dict, cid):
@@ -287,29 +316,37 @@ class SpeakerService:
                     human_lines[nm].append(q.text)
         return seeds, fixed, human_lines
 
-    def _persist(self, work_id, run, doc, cfg, result):
+    def _persist(self, work_id, run, doc, cfg, result, scope=None):
+        """`scope` (quote ids): a run over some chapters. Nobody is removed or rewritten and only the rows of those
+        quotes are replaced, so every other line keeps its row and the person it points at."""
         old = self.repo.characters(work_id)
         labels_old = self.repo.labels(work_id)
         by_id = {c["id"]: c for c in old}
-        keep = set()
-        for lb in labels_old:
-            if lb["human"]:
-                for cid in (lb["speaker"], lb.get("persona")):
-                    while cid in by_id and cid not in keep:
-                        keep.add(cid)
-                        cid = by_id[cid].get("merged_into")
-        keep |= {c["id"] for c in old if c["origin"] != "auto"}
-        keep |= {c["id"] for c in old if c.get("merged_into") in keep}
-        self.repo.delete_characters(work_id, [c["id"] for c in old if c["id"] not in keep])
+        keep = set(by_id) if scope is not None else set()
+        if scope is None:
+            for lb in labels_old:
+                if lb["human"]:
+                    for cid in (lb["speaker"], lb.get("persona")):
+                        while cid in by_id and cid not in keep:
+                            keep.add(cid)
+                            cid = by_id[cid].get("merged_into")
+            keep |= {c["id"] for c in old if c["origin"] != "auto"}
+            keep |= {c["id"] for c in old if c.get("merged_into") in keep}
+            self.repo.delete_characters(work_id, [c["id"] for c in old if c["id"] not in keep])
+        known = {c["name"]: voice.resolve_id(by_id, c["id"]) for c in old} if scope is not None else {}
         n = max([int(c["id"][1:]) for c in old if c["id"][1:].isdigit()] + [0])
         rows, ids, taken = [], {}, {c["name"] for c in old if c["id"] in keep}
         for c in result["cast"]:
             if c.get("id"):
                 cid, origin = c["id"], by_id[c["id"]]["origin"]
+            elif c["name"] in known:
+                cid, origin = known[c["name"]], None
             else:
                 n += 1
                 cid, origin = f"c{n:03d}", "ledger" if c.get("ledger") else "auto"
             ids[c["name"]] = cid
+            if scope is not None and cid in by_id:
+                continue
             rows.append({"id": cid, "name": c["name"], "aliases": c.get("aliases", []), "note": c.get("note", ""),
                          "fingerprint": c.get("fingerprint"), "voice_policy": c.get("voice_policy", "identity"),
                          "origin": origin, "merged_into": None})
@@ -326,7 +363,7 @@ class SpeakerService:
         out = []
         for q in doc.quotes:
             r = result["rows"].get(q.qid)
-            if r is None:
+            if r is None or (scope is not None and q.qid not in scope):
                 continue
             sp = r["speaker"]
             speaker = pipeline.SPECIAL_IDS.get(sp) or ids.get(sp) or ids.get(C.resolve(result["cast"], sp) or "")
@@ -343,10 +380,21 @@ class SpeakerService:
                             "reveal_utt": rq.utt_ids[0] if rq and persona else None, "conf": r["conf"],
                             "source": r.get("reason", ""), "evidence": result["evidence"].get(q.qid, []),
                             "attention": attention, "run_id": run["id"]})
-        self.repo.clear_auto_labels(work_id)
+        extra = {}
+        if scope is None:
+            self.repo.clear_auto_labels(work_id)
+        else:
+            before = self.coverage(work_id)        # read before this run has a summary of its own
+            self.repo.clear_auto_labels(work_id, [uid for q in doc.quotes if q.qid in scope for uid in q.utt_ids])
+            if not run["config"].get("trial") and (before is None or before["stale"] or before["ranges"] is not None):
+                ranges = sorted([*(before["ranges"] if before and not before["stale"] else []), *run["config"]["scope"]])
+                if not all(self._inside(ranges, q.open) for q in doc.quotes):
+                    extra["covered"] = ranges
         self.repo.save_labels(work_id, out)
         stats = self.repo.call_stats(run["id"])
-        self.repo.update_run(run["id"], summary={**result["stats"], "attention": sum(1 for x in out if x["attention"]),
+        if scope is not None:                      # the counts the shelf shows are of the whole book
+            out = self.repo.labels(work_id)
+        self.repo.update_run(run["id"], summary={**result["stats"], **extra, "attention": sum(1 for x in out if x["attention"]),
                                                  "attention_quotes": len({x["qid"] for x in out if x["attention"]}),
                                                  "lines": len(out), "calls": stats["calls"], "sec": stats["sec"],
                                                  "provenance": self.repo.provenance_sample(run["id"])})
@@ -384,13 +432,15 @@ class SpeakerService:
                 out["degraded"] = live.degraded()
         elif isinstance(run["summary"], dict) and run["summary"].get("degraded"):
             out["degraded"] = run["summary"]["degraded"]
-        if state == "queued":
-            out["ahead"] = self.position(work_id) or 0
         if state == "running":
             # The other machine cannot answer now (a game is on, its slot is full): the run waits and asks again by itself.
             out["waiting"] = r["call"].waiting() if r and r.get("call") else None
+            made: dict = {}                         # the calls so far, by the part they belong to
+            for name, v in stats["stages"].items():
+                part = made.setdefault(pipeline.part_of(name), {"calls": 0, "sec": 0.0})
+                part["calls"], part["sec"] = part["calls"] + v["calls"], part["sec"] + v["sec"]
             out["progress"] = P.compute(list(pipeline.STAGES), run["stage"], run["config"].get("tracking", False) is True,
-                                        stats["stages"], self.estimate(work_id, run["config"]))
+                                        made, self.estimate(work_id, run["config"]))
         return out
 
     def brief(self, work_id: str) -> dict | None:
@@ -410,7 +460,6 @@ class SpeakerService:
         waking = bool(state == "running" and info.get("loaded_at_start") is False and client is not None and not client.answered)
         idx = pipeline.STAGES.index(runs[0]["stage"]) if runs[0]["stage"] in pipeline.STAGES else 0
         return {"state": {"running": "running", "queued": "queued", "interrupted": "paused", "failed": "failed"}[state],
-                "ahead": self.position(work_id) if state == "queued" else None,
                 "phase": "" if state == "queued" else "waiting_node" if waiting else "waking" if waking else runs[0]["stage"] or "", "progress": idx / len(pipeline.STAGES) if state == "running" else None,
                 "error": {"code": (job.get("error") or "analysis_failed").split(":")[0]} if state == "failed" else None}
 
@@ -433,12 +482,63 @@ class SpeakerService:
     def _attention_quotes(labels) -> int:
         return len({lb["qid"] for lb in labels if lb["attention"] and not lb["human"]})
 
-    def estimate(self, work_id: str, config: dict | None = None) -> dict:
-        """Calls and time per stage before starting. Seconds come from this installation's own measured calls; until
-        there are any, only the stages measured in the 2026-12-18 evaluation get a number (marked as such)."""
+    def _pace(self, run: dict) -> dict:
+        """What a finished run over a whole book took, per part: seconds and calls for one quote. The seconds are
+        the time the model was at work (calls that ran side by side are counted once, waits between calls not at
+        all). A finished run never changes, so this is read once."""
+        hit = self._paces.get(run["id"])
+        if hit is None:
+            spans, count = {}, {}
+            for stage, end, sec in self.repo.call_times(run["id"]):
+                part = pipeline.part_of(stage)
+                spans.setdefault(part, []).append((end - sec, end))
+                count[part] = count.get(part, 0) + 1
+            quotes, hit = max(1, run["summary"].get("quotes") or 0), {}
+            for part, ss in spans.items():
+                busy, upto = 0.0, float("-inf")
+                for a, b in sorted(ss):
+                    busy += max(0.0, b - max(a, upto))
+                    upto = max(upto, b)
+                hit[part] = {"sec": busy / quotes, "calls": count[part] / quotes}
+            self._paces[run["id"]] = hit
+        return hit
+
+    def _measured(self, work_id: str, tracking: bool) -> tuple:
+        """({part: {sec, calls} per quote}, "measured" | "estimate") from the newest finished run over a whole book:
+        one made with the guide in use now before an older one (other requests, usually another model), and this
+        installation's newest one because it says most about the model and machine in use today. From another book it
+        is an estimate. ({}, None) until there is one."""
+        runs = [r for r in self.repo.finished_runs() if (r["summary"].get("quotes") or 0) > 0
+                and not any(r["config"].get(k) for k in ("scope", "trial", "reuse"))]
+        runs.sort(key=lambda r: (r["config"].get("hintbook") == hintbook.VERSION, r["created"]), reverse=True)
+        if not runs:
+            return {}, None
+        pace = dict(self._pace(runs[0]))
+        if tracking and "tracking" not in pace:      # that run did not follow the scenes: the newest one that did
+            other = next((self._pace(r)["tracking"] for r in runs if "tracking" in self._pace(r)), None)
+            if other:
+                pace["tracking"] = other
+        return pace, "measured" if runs[0]["work_id"] == work_id else "estimate"
+
+    def estimate(self, work_id: str, config: dict | None = None, *, share: float | None = None, begin: str | None = None,
+                 trial: bool | None = None) -> dict:
+        """Calls and time per stage before starting (and, for a running analysis, of the run as it was asked).
+        Seconds come from this installation's newest finished analysis, stretched to the quotes of this one (`_measured`).
+        Until there is one: the mean of the calls made so far times an upper bound of the calls, and for the stages
+        measured in the 2026-12-18 evaluation that number (marked as such); otherwise no number.
+        `share` of the quotes is read (None: from `config["scope"]`, else the whole book), the parts before `begin`
+        are not asked again, a `trial` looks for the people in its share only."""
         _utts, doc = self._doc(work_id)
         cfg = pipeline.Config.from_dict(config)
+        config = config or {}
         n, k = len(doc.quotes), len(D.chunks(doc))
+        if share is None:
+            scope = config.get("scope")
+            share = 1.0 if scope is None or not n else sum(self._inside(scope, q.open) for q in doc.quotes) / n
+        if begin is None:
+            begin = (config.get("reuse") or {}).get("before")
+        first = pipeline.PARTS.index(begin) if begin in pipeline.PARTS else 0
+        trial = bool(config.get("trial")) if trial is None else trial
         w = len(doc.marked) // D.CHUNK_SIZE + 1
         runs = len(D.find_runs(doc, 3))
         att = k + int(0.12 * n) + 1
@@ -447,22 +547,32 @@ class SpeakerService:
             "style": ("C8_", att * cfg.rounds + int(0.05 * n)), "disguise": ("D_", 3 * w + 2 + n // 10 + 1),
             "tracking": ("T_", 2 * runs + int(0.3 * n)) if cfg.tracking else ("T_", 0),
         }
+        pace, source = self._measured(work_id, cfg.tracking)
         out, total, unknown = [], 0.0, False
-        for stage, (prefix, calls) in plan.items():
-            per = None
-            for pf in prefix.split(","):
-                per = per or self.repo.mean_call_seconds(pf)
-            basis = "measured" if per else None
-            sec = per * calls if per else None
-            if sec is None and stage in EVAL_SEC_PER_QUOTE and calls:
-                sec, basis = EVAL_SEC_PER_QUOTE[stage] * n, "evaluation_2026-12-18"
-            if sec is None and calls:
-                unknown = True
+        for i, (stage, (prefix, calls)) in enumerate(plan.items()):
+            part = share if stage != "cast" or trial else 1.0     # the people are looked for in the whole book
+            if i < first or not calls:
+                out.append({"stage": stage, "calls": 0, "seconds": 0 if calls else None, "basis": None})
+                continue
+            if stage in pace:
+                sec, basis = pace[stage]["sec"] * n * part, source
+                calls = max(1, round(pace[stage]["calls"] * n * part))
+            else:
+                per = None
+                for pf in prefix.split(","):
+                    per = per or self.repo.mean_call_seconds(pf)
+                calls = max(1, round(calls * part))
+                basis = "measured" if per else None
+                sec = per * calls if per else None
+                if sec is None and stage in EVAL_SEC_PER_QUOTE:
+                    sec, basis = EVAL_SEC_PER_QUOTE[stage] * n * part, "evaluation_2026-12-18"
+                if sec is None:
+                    unknown = True
             total += sec or 0
             out.append({"stage": stage, "calls": calls, "seconds": None if sec is None else round(sec), "basis": basis})
         return {"quotes": n, "chunks": k, "tracking": cfg.tracking, "stages": out,
                 "calls": sum(s["calls"] for s in out), "seconds": None if unknown else round(total),
-                "note": "calls are an upper bound; seconds are shown only where a measurement exists"}
+                "note": "seconds are shown only where a measurement exists"}
 
     # ------------------------------------------------------------ reading
     def _state(self, work_id):

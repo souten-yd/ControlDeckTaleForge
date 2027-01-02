@@ -5,8 +5,11 @@ Nothing here stops the user: import problems become marks that can be fixed one 
 book can be narrated before they are. Progress is read from the durable job tree and the files on
 disk, so a reloaded page (or a restarted server) shows the same state.
 """
+import bisect
 import hashlib
+import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -28,6 +31,7 @@ from .novel_import import MAX_BYTES, ImportError_, import_bytes
 from .store import Store, imports as imports_table
 
 log = logging.getLogger("taleforge.workspace")
+KEPT = ("id", "start", "speaker", "voice", "ensemble", "edited")     # what a kept reading says about each of its lines
 
 FAKE_VOICES = [{"id": "fake-narrator-1", "name": "偽の声 A（試験用）"},
                {"id": "fake-narrator-2", "name": "偽の声 B（試験用）"}]
@@ -151,6 +155,9 @@ class Workspace:
         self._plans: dict[str, dict] = {}
         self._imports: dict[str, threading.Thread] = {}
         self._exports: dict[str, threading.Thread] = {}
+        self._keep_lock = threading.Lock()
+        self._kepts: dict[Path, tuple] = {}          # description file -> (mtime, lines); see `_kept`
+        self._keeper: threading.Thread | None = None
 
     # ------------------------------------------------------------ voices / settings
 
@@ -189,7 +196,10 @@ class Workspace:
         return {"edits": saved.get("edits", {}), "chapter": saved.get("chapter"),
                 "use_cast": saved.get("use_cast"), "voice_id": str(saved.get("voice_id") or ""), "batch_size": int(saved.get("batch_size") or generate.BATCH_DEFAULT),
                 "pause_ms": int(saved.get("pause_ms") if saved.get("pause_ms") is not None else 350),
-                "scope": saved.get("scope") if saved.get("scope") in ("first", "all", "chapter") else "first"}
+                "scope": saved.get("scope") if saved.get("scope") in ("first", "all", "chapter", "chapters") else "first",
+                # what the production flow adds: the chapters of its last run, and the chapters read again (text ranges
+                # with the mark of the run that finished them; see `narrate`)
+                "targets": saved.get("targets") or [], "redo": saved.get("redo") or []}
 
     def set_narration(self, work_id: str, voice_id: str | None, use_cast: bool | None) -> dict:
         """Change the render plan without altering character bindings or deleting cached audio."""
@@ -212,7 +222,8 @@ class Workspace:
             return {} if self.work_prefs(work_id)["use_cast"] is False else voices
         return {i: v for i, v in gs.voices.items() if v != gs.narrator_voice_id}
 
-    def gen_settings(self, work_id: str, *, cast_voices=None) -> generate.GenerateSettings | None:
+    def gen_settings(self, work_id: str, *, cast_voices=None, pending=None) -> generate.GenerateSettings | None:
+        """`pending`: (mark, text ranges) of a redo that is being made; it counts only for the run that makes it."""
         wp = self.work_prefs(work_id)
         voice = wp["voice_id"] or self.default_voice()
         if not voice:
@@ -227,8 +238,33 @@ class Workspace:
                         takes[u["id"]] = edit["take"]
                         if edit["voice"] and not isinstance(voices.get(u["id"]), tuple):
                             voices[u["id"]] = edit["voice"]
+        marks = [*wp["redo"], *([[a, b, pending[0]] for a, b in pending[1]] if pending else [])]
         return generate.GenerateSettings(narrator_voice_id=voice, batch_size=wp["batch_size"], pause_ms=wp["pause_ms"],
-                                         voices=voices, takes=takes)
+                                         voices=voices, takes=takes, redo=self._redo_marks(work_id, marks) if marks else {})
+
+    def _redo_marks(self, work_id: str, marks: list) -> dict:
+        """utterance id -> mark, from text ranges (a later range wins). Kept with the plan until the book is edited."""
+        plan = self._plan(work_id)
+        key = tuple(map(tuple, marks))
+        hit = plan.get("redo")
+        if hit and hit[0] == key:
+            return hit[1]
+        flat = []
+        for a, b, mark in marks:
+            flat = [r for r in flat if r[1] <= a or r[0] >= b] + [(a, b, mark)]
+        flat.sort()
+        starts, out = [r[0] for r in flat], {}
+        for chapter in plan["per"]:
+            for u in chapter:
+                i = bisect.bisect_right(starts, u["start"]) - 1
+                if i >= 0 and u["start"] < flat[i][1]:
+                    out[u["id"]] = flat[i][2]
+        plan["redo"] = (key, out)
+        return out
+
+    @staticmethod
+    def _range_of(us) -> list:
+        return [min(u["start"] for u in us), max(u["end"] for u in us)]
 
     @staticmethod
     def _span(u):
@@ -261,30 +297,139 @@ class Workspace:
             self.store.set_prefs(self.owner, f"listen:{work_id}", saved)
             return saved
 
-    def script(self, work_id, index):
-        gs = self.gen_settings(work_id)
-        path = self._chapter_file(work_id, index, gs)
+    def _script_lines(self, work_id, index, gs) -> list:
+        """The lines of a chapter as its audio (of `gs`) reads them. Raises when a line's audio cannot be read."""
         us = self._plan(work_id)["per"][index]
         names = self.speaker_names_fn(work_id, index)
         voices = {v["id"]: v["name"] for v in self.voices()["voices"]}
         lines, cursor = [], 0
+        for u in us:
+            with wave.open(str(generate.audio_path(self.root, work_id, u, gs)), "rb") as clip:
+                rate = clip.getframerate()
+                frames = generate.pcm_frames(clip)
+            vid = generate.voice_of(u, gs)
+            lines.append({"id": u["id"], "anchor": u["start"], "text": u["text"], "kind": u["kind"], "start": cursor / rate,
+                          "can_correct": u["id"] in names, "speaker": names.get(u["id"]), "voice": " + ".join(voices.get(v) or "" for v in (vid if isinstance(vid, tuple) else [vid])),
+                          "ensemble": isinstance(vid, tuple), "edited": u["id"] in gs.takes})
+            cursor += frames + rate * gs.pause_ms // 1000
+        return lines
+
+    def script(self, work_id, index):
+        """`outdated`: the chapter has no audio for what it is now (who speaks, in which voice); this is its last
+        complete reading, kept until the new one is whole (`_keep`). It can be heard, not corrected line by line."""
+        gs = self.gen_settings(work_id)
         try:
-            for u in us:
-                with wave.open(str(generate.audio_path(self.root, work_id, u, gs)), "rb") as clip:
-                    rate = clip.getframerate()
-                    frames = generate.pcm_frames(clip)
-                vid = generate.voice_of(u, gs)
-                lines.append({"id": u["id"], "anchor": u["start"], "text": u["text"], "kind": u["kind"], "start": cursor / rate,
-                              "can_correct": u["id"] in names, "speaker": names.get(u["id"]), "voice": " + ".join(voices.get(v) or "" for v in (vid if isinstance(vid, tuple) else [vid])),
-                              "ensemble": isinstance(vid, tuple), "edited": u["id"] in gs.takes})
-                cursor += frames + rate * gs.pause_ms // 1000
+            path = self._chapter_file(work_id, index, gs)
+        except WorkspaceError:
+            kept = self._kept(work_id, index)
+            if kept is None:
+                raise
+            names, by = self.speaker_names_fn(work_id, index), {line["id"]: line for line in kept[1]}
+            return {"revision": kept[0].stem, "outdated": True, "lines": [
+                {"id": u["id"], "anchor": u["start"], "text": u["text"], "kind": u["kind"], "start": by[u["id"]]["start"],
+                 "can_correct": u["id"] in names, **{k: by[u["id"]][k] for k in ("speaker", "voice", "ensemble", "edited")}}
+                for u in self._plan(work_id)["per"][index]]}
+        try:
+            lines = self._script_lines(work_id, index, gs)
         except (OSError, EOFError, wave.Error):
             raise WorkspaceError("chapter_failed", status=409)
-        return {"revision": path.stem, "lines": lines}
+        return {"revision": path.stem, "outdated": False, "lines": lines}
+
+    # The last complete reading of a chapter stays until the next one is whole (docs/08, rule 3). A chapter file says
+    # nothing about its lines once the cast has moved on, so what the player needs is written beside it when the
+    # chapter is complete: `cNNN-<key>.json` next to `cNNN-<key>.wav`.
+
+    def _keep(self, work_id: str, index: int, gs=None):
+        """The chapter is complete for `gs` (None: for what it is now): describe that reading beside its file. The
+        newest description marks the last complete reading. Files of other casts stay (a cast put back finds its
+        chapter again, as ever); what a redo replaced is removed by `_drop_replaced`."""
+        with self._keep_lock:
+            us = self._plan(work_id)["per"][index]
+            gs = gs or self.gen_settings(work_id)
+            if not us or gs is None:
+                return
+            path = generate.chapter_path(self.root, work_id, index, us, gs)
+            if not path.exists():
+                return
+            side = path.with_suffix(".json")
+            try:
+                if side.exists():
+                    os.utime(side)
+                else:
+                    lines = self._script_lines(work_id, index, gs)
+                    generate._write_atomic(side, json.dumps([{k: line[k] for k in KEPT} for line in lines], ensure_ascii=False).encode())
+            except (OSError, EOFError, wave.Error, WorkspaceError):
+                pass                                    # not described: it can be heard while it is the chapter's audio
+
+    def keep_finished(self, work_id: str | None = None):
+        """Describe every complete chapter that is not described yet (chapters made by an earlier version), of one
+        book or of all: before the first change to who speaks, so that the reading can still be heard after it."""
+        for wid in [work_id] if work_id else [w["id"] for w in self.store.list_works(self.owner)]:
+            try:
+                plan, gs = self._plan(wid), self.gen_settings(wid)
+                if gs is None:
+                    continue
+                for index, us in enumerate(plan["per"]):
+                    path = generate.chapter_path(self.root, wid, index, us, gs)
+                    if us and not path.with_suffix(".json").exists() and path.exists():
+                        self._keep(wid, index)
+            except Exception as e:  # noqa: BLE001  (a book that cannot be read must not stop the others)
+                log.warning("kept readings not written: %s", type(e).__name__)
+
+    def keep_finished_soon(self):
+        self._keeper = threading.Thread(target=self.keep_finished, daemon=True, name="taleforge-keep")
+        self._keeper.start()
+
+    def _kept_lines(self, side: Path) -> list | None:
+        try:
+            stamp = side.stat().st_mtime_ns
+            hit = self._kepts.get(side)
+            if hit is None or hit[0] != stamp:
+                if len(self._kepts) > 4000:
+                    self._kepts.clear()
+                hit = self._kepts[side] = (stamp, json.loads(side.read_bytes()))
+            return hit[1]
+        except (OSError, ValueError):
+            return None
+
+    def _kept(self, work_id: str, index: int, names: list | None = None) -> tuple[Path, list] | None:
+        """(file, lines) of the last complete reading of this chapter, when its text is still cut into the same lines
+        (a chapter whose text was joined or cut anew has no earlier reading: its lines would not be the ones heard).
+        `names`: the file names of the folder when the caller has them."""
+        per = self._plan(work_id)["per"]
+        if not 0 <= index < len(per) or not per[index]:
+            return None
+        folder, head = self.root / work_id / "chapters", f"c{index + 1:03d}-"
+        try:
+            names = names if names is not None else [e.name for e in folder.iterdir()]
+        except OSError:
+            return None
+        def written(name):
+            try:
+                return (folder / name).stat().st_mtime_ns
+            except OSError:
+                return 0
+        have = set(names)
+        sides = [n for n in names if n.startswith(head) and n.endswith(".json") and n[:-5] + ".wav" in have]
+        for name in sorted(sides, key=written, reverse=True) if len(sides) > 1 else sides:      # the newest reading first
+            lines = self._kept_lines(folder / name)
+            if lines and len(lines) == len(per[index]) and all(a["id"] == u["id"] for a, u in zip(lines, per[index])):
+                return folder / (name[:-5] + ".wav"), lines
+        return None
+
+    def _kept_chapters(self, work_id: str, states: list) -> set:
+        """The chapters without audio for what they are now that still have their last complete reading."""
+        try:
+            names = [e.name for e in (self.root / work_id / "chapters").iterdir()]
+        except OSError:
+            return set()
+        heads = {n[:4] for n in names if n.endswith(".json")}
+        return {i for i, st in enumerate(states) if st in ("none", "failed", "running") and f"c{i + 1:03d}" in heads
+                and self._kept(work_id, i, names) is not None}
 
     def _retake(self, work_id, wp, edit):
         ci = edit["chapter"]
-        if edit["revision"] != self.chapter_audio(work_id, ci).stem:
+        if edit["revision"] != self.chapter_audio(work_id, ci, kept=False).stem:     # not a reading of an earlier cast
             raise WorkspaceError("cast_conflict", status=409)
         u = next((u for u in self._plan(work_id)["per"][ci] if u["id"] == edit["line"]), None)
         if not u:
@@ -482,7 +627,38 @@ class Workspace:
                 book["utterance_sections"] = [{k: c[k] for k in ("start", "end", "title")} for c in ch]
             ch[index - 1]["end"] = ch[index]["end"]
             del ch[index]
-        return self._edit(work_id, change)
+
+        def renumber(indexes):
+            return sorted({i - 1 if i >= index else i for i in indexes})
+        with self._lock:
+            self._require_idle(work_id)
+            book = self._book(work_id)
+            change(book)
+            self.store.save_book(self.owner, work_id, book)
+            self._plans.pop(work_id, None)
+            # What names a chapter by its number follows the chapters: the audio of the later ones (their lines did not
+            # change, so it stays valid), and what a stopped run remembers. The audio of the chapter that was joined
+            # away is of no chapter any more; the one it joined keeps its earlier file, so it shows as "changed".
+            folder = self.root / work_id / "chapters"
+            try:
+                files = sorted(p for p in folder.iterdir() if re.fullmatch(r"c\d{3}-.+\.(wav|json)", p.name))
+            except OSError:
+                files = []
+            for p in files:
+                n = int(p.name[1:4]) - 1
+                if n == index:
+                    p.unlink(missing_ok=True)
+                elif n > index:
+                    os.replace(p, folder / f"c{n:03d}{p.name[4:]}")
+            wp = self.work_prefs(work_id)
+            wp["targets"] = renumber(wp["targets"])
+            if isinstance(wp["chapter"], int):
+                wp["chapter"] = renumber([wp["chapter"]])[0]
+            self.store.set_prefs(self.owner, f"work:{work_id}", wp)
+        self.chapters_merged_fn(work_id, renumber)
+        return self.detail(work_id)
+
+    chapters_merged_fn = staticmethod(lambda work_id, renumber: None)   # the production flow keeps chapter numbers too
 
     def delete_work(self, work_id: str) -> None:
         with self._lock:
@@ -490,10 +666,10 @@ class Workspace:
 
     def _require_idle(self, work_id: str) -> None:
         """Called under _lock before changing the audio or removing an export's inputs."""
-        if self.busy(work_id) or self.casting_fn(work_id):
+        if self.busy(work_id) or self.flow_busy_fn(work_id):
             raise WorkspaceError("busy", status=409)
 
-    casting_fn = staticmethod(lambda work_id: False)   # CV studio: voices are being made and cast for this book
+    flow_busy_fn = staticmethod(lambda work_id: False)   # the production flow is working on this book (not: waiting in the line)
 
     def busy(self, work_id: str) -> bool:
         export = self._exports.get(work_id)
@@ -524,7 +700,15 @@ class Workspace:
 
     def running(self, work_id: str) -> bool:
         run = self._runs.get(work_id)
-        return bool(run and run["thread"].is_alive())
+        return bool(run and run["thread"].is_alive() and run["active"])
+
+    def changed_chapters(self, work_id: str, states: list) -> set:
+        """Chapters that have audio of an earlier cast or text but none for what they are now (they need reading again)."""
+        try:
+            have = {e.name[:4] for e in (self.root / work_id / "chapters").iterdir()}
+        except OSError:
+            return set()
+        return {i for i, st in enumerate(states) if st in ("none", "failed") and f"c{i + 1:03d}" in have}
 
     def _chapter_states(self, work_id: str, plan: dict, gs) -> tuple[list[str], list[int]]:
         """Per chapter: state and the number of utterances whose audio is already on disk."""
@@ -585,7 +769,11 @@ class Workspace:
         target = preview if scope == "first" else real
         if scope == "chapter" and wp["chapter"] in real:
             target = [wp["chapter"]]
+        if scope == "chapters":
+            target = [i for i in (run["targets"] if alive else wp["targets"]) if i in real]
         pending = [i for i in target if states[i] != "done"]
+        if alive and run.get("left"):                  # chapters being read again still have their earlier audio
+            pending = [i for i in run["left"] if i in real]
         if alive and pending:
             states[pending[0]] = "running"
         book_jobs = jobs.for_work(self.store, self.owner, work_id, "book")
@@ -612,8 +800,11 @@ class Workspace:
         total_u = sum(len(per[i]) for i in real)
         target_u = sum(len(per[i]) for i in target)
         target_done = sum(done[i] if states[i] != "done" else len(per[i]) for i in target)
+        if alive and run.get("left"):
+            target_done = target_u - sum(len(per[i]) for i in pending) + run.get("made", 0)
         all_left = sum(len(per[i]) - done[i] for i in real if states[i] != "done")
         waiting = next((j for j in jobs.for_work(self.store, self.owner, work_id) if j["state"] == "waiting" and j["kind"] in jobs.NARRATION), None)
+        earlier = self._kept_chapters(work_id, states)
         preparing = alive and run.get("preparing")
         items = attention_items(book)
         chapters_done = sum(states[i] == "done" for i in real)
@@ -627,7 +818,9 @@ class Workspace:
             "attention_items": [{k: v for k, v in it.items() if k != "pos"} for it in items],
             "chapters": [{"index": i, "title": c["title"], "part": c.get("part"), "chars": c["end"] - c["start"],
                           "anchor": per[i][0]["start"] if per[i] else None,
-                          "utterances": len(per[i]), "state": states[i]} for i, c in enumerate(book["chapters"])],
+                          "utterances": len(per[i]), "made": len(per[i]) if states[i] == "done" else done[i],
+                          "state": states[i], "playable": states[i] == "done" or i in earlier, "outdated": i in earlier}
+                         for i, c in enumerate(book["chapters"])],
             "voice_id": gs.narrator_voice_id if gs else "",
             "use_cast": wp["use_cast"],
             "listening": self._listening(work_id, plan),
@@ -646,53 +839,78 @@ class Workspace:
                 "error": error,
             },
             "m4b_ready": chapters_done > 0 and not alive,
-            "m4b": self.m4b_state(work_id) if chapters_done > 0 and not alive else {"state": "none", "error": None},
+            "m4b": self.m4b_state(work_id) if not alive else {"state": "none", "error": None, "previous": self._m4b_old(work_id)},
             "fake_audio": self.fake,
         }
 
-    def summary(self, work_id: str) -> dict:
-        d = self.detail(work_id)
+    def summary(self, work_id: str, d: dict | None = None) -> dict:
+        d = d or self.detail(work_id)
         position = d["listening"].get("position")
         target = position["chapter"] if position else next((ch["index"] for ch in d["chapters"] if ch["utterances"]), None)
-        playable = target is not None and d["chapters"][target]["state"] == "done"
+        playable = target is not None and d["chapters"][target]["playable"]
         return {k: d[k] for k in ("id", "title", "created", "state", "chars", "chapters_total", "chapters_done",
                                   "attention", "fake_audio")} | {"progress": d["progress"], "has_position": bool(position),
                                                               "playable": playable, "finished": bool(position and position.get("book_end"))}
 
-    def list(self) -> list[dict]:
+    def list(self, with_detail: bool = False) -> list:
+        """Newest first. `with_detail`: pairs (summary, detail), for a caller that reads more of each book."""
         out = []
         for w in self.store.list_works(self.owner):
             if self.store.get_book(self.owner, w["id"]) is not None:
-                out.append(self.summary(w["id"]))
-        return out[::-1]  # newest first
+                d = self.detail(w["id"])
+                out.append((self.summary(w["id"], d), d) if with_detail else self.summary(w["id"], d))
+        return out[::-1]
 
     # ------------------------------------------------------------ narration runner
 
-    def start(self, work_id: str, scope: str, *, voice_id: str | None = None, batch_size: int | None = None,
-              pause_ms: int | None = None, host_auth: str | None = None, edit: dict | None = None,
+    def start(self, work_id: str, scope: str = "chapter", *, host_auth: str | None = None, edit: dict | None = None,
               rebuild_line: str | None = None) -> dict:
-        """`host_auth`: the Authorization value the Host put on this request (short-lived). It is used once,
+        """Read one chapter again after a fix of one line (`edit`: another voice or take; `rebuild_line`: its speaker
+        changed), or go on with such a run after a stop. Everything else is started by the production flow.
+        `host_auth`: the Authorization value the Host put on this request (short-lived). It is used once,
         to open the Host Job; the run then holds only that job's own credential (memory only)."""
-        if scope not in ("first", "all", "chapter"):
+        if scope != "chapter":
             raise WorkspaceError("invalid_request")
         self._book(work_id)
         with self._lock:
             self._require_idle(work_id)
             wp = self.work_prefs(work_id)
-            if scope == "chapter":
-                if rebuild_line is not None:
-                    ci = next((i for i, rows in enumerate(self._plan(work_id)["per"])
-                               if any(u["id"] == rebuild_line and u["kind"] in ("dialogue", "thought") for u in rows)), None)
-                    if ci is None:
-                        raise WorkspaceError("not_found", status=404)
-                    wp["chapter"] = ci
-                elif edit:
-                    self._retake(work_id, wp, edit)
-                elif wp["scope"] != "chapter" or wp["chapter"] not in range(len(self._plan(work_id)["per"])):
-                    raise WorkspaceError("invalid_request")
+            if rebuild_line is not None:
+                ci = next((i for i, rows in enumerate(self._plan(work_id)["per"])
+                           if any(u["id"] == rebuild_line and u["kind"] in ("dialogue", "thought") for u in rows)), None)
+                if ci is None:
+                    raise WorkspaceError("not_found", status=404)
+                wp["chapter"] = ci
+            elif edit:
+                self._retake(work_id, wp, edit)
+            elif wp["scope"] != "chapter" or wp["chapter"] not in range(len(self._plan(work_id)["per"])):
+                raise WorkspaceError("invalid_request")
             wp["scope"] = scope
-            if voice_id is not None:
-                wp["voice_id"] = voice_id.strip()[:200]
+            if not wp["voice_id"]:
+                wp["voice_id"] = self.default_voice()
+            if not wp["voice_id"]:
+                raise WorkspaceError("voice_required")
+            host_job = None if self.fake else self._open_host_job(work_id, host_auth)
+            self.store.set_prefs(self.owner, f"work:{work_id}", wp)
+            gs = self.gen_settings(work_id)
+            stop = threading.Event()
+            thread = threading.Thread(target=self._run, args=(work_id, [wp["chapter"]], gs, stop, host_job), daemon=True,
+                                      name=f"taleforge-narrate-{work_id[:8]}")
+            self._runs[work_id] = {"thread": thread, "stop": stop, "scope": scope, "preparing": False, "error": None, "active": True}
+            thread.start()
+        return self.detail(work_id)
+
+    def narrate(self, work_id: str, chapters: list, stop: threading.Event, host_job=None, *, mark: str | None = None,
+                batch_size: int | None = None, pause_ms: int | None = None) -> tuple[str, str | None]:
+        """The flow's `narration` step: read `chapters` (indexes) in this thread. Returns ("succeeded" | "canceled" |
+        "failed", error code).
+        `mark`: read them again although their audio exists ("redo"). The new audio is made under this mark and a
+        chapter changes over to it when it is complete, so a run that is stopped, fails or is cut by a restart leaves
+        every chapter it has not finished as it was; going on with the same mark uses what was already made."""
+        per = self._plan(work_id)["per"]
+        with self._lock:
+            wp = self.work_prefs(work_id)
+            wp["scope"], wp["targets"] = "chapters", list(chapters)
             if batch_size is not None:
                 wp["batch_size"] = max(1, min(int(batch_size), generate.BATCH_MAX))
             if pause_ms is not None:
@@ -700,17 +918,53 @@ class Workspace:
             if not wp["voice_id"]:
                 wp["voice_id"] = self.default_voice()
             make_voice = not wp["voice_id"]       # nobody has chosen a narrator yet: the run makes one first
-            if make_voice and (self.make_narrator_fn is None or self.fake or not host_auth or not self.settings.host_url):
-                raise WorkspaceError("voice_required")
-            host_job = None if self.fake else self._open_host_job(work_id, host_auth)
+            if make_voice and (self.make_narrator_fn is None or self.fake or host_job is None):
+                return "failed", "voice_required"
             self.store.set_prefs(self.owner, f"work:{work_id}", wp)
-            gs = self.gen_settings(work_id)
-            stop = threading.Event()
-            thread = threading.Thread(target=self._run, args=(work_id, scope, gs, stop, host_job), daemon=True,
-                                      name=f"taleforge-narrate-{work_id[:8]}")
-            self._runs[work_id] = {"thread": thread, "stop": stop, "scope": scope, "preparing": make_voice, "error": None}
-            thread.start()
-        return self.detail(work_id)
+            pending = (mark, [self._range_of(per[i]) for i in chapters]) if mark else None
+            gs = None if make_voice else self.gen_settings(work_id, pending=pending)
+            run = {"thread": threading.current_thread(), "stop": stop, "scope": "chapters", "targets": list(chapters),
+                   "preparing": make_voice, "error": None, "active": True, "left": list(chapters) if mark else None, "made": 0}
+            self._runs[work_id] = run
+        try:
+            return self._run(work_id, list(chapters), gs, stop, host_job, pending)
+        finally:
+            run["active"] = False
+
+    def _keep_redo(self, work_id: str, index: int, mark: str):
+        """A chapter read again is complete: from now on its new audio is the chapter's audio."""
+        with self._lock:
+            a, b = self._range_of(self._plan(work_id)["per"][index])
+            wp = self.work_prefs(work_id)
+            wp["redo"] = [r for r in wp["redo"] if r[1] <= a or r[0] >= b] + [[a, b, mark]]
+            self.store.set_prefs(self.owner, f"work:{work_id}", wp)
+
+    def _files_of(self, work_id: str, index: int) -> set:
+        """The audio this chapter is made of right now: its own file and the files of its lines."""
+        gs, us = self.gen_settings(work_id), self._plan(work_id)["per"][index]
+        return {generate.chapter_path(self.root, work_id, index, us, gs), *(generate.audio_path(self.root, work_id, u, gs) for u in us)}
+
+    def _drop_replaced(self, work_id: str, old: set):
+        """A chapter was read again and changed over: its earlier audio is removed (a long book read again would
+        otherwise keep every earlier reading). Only the files the chapter was made of a moment ago, and none that
+        anything still uses: audio of another voice or take (a cast put back finds it again), of other chapters, and
+        the M4Bs (files of their own) are not touched. A listener in the middle of the earlier file keeps the file
+        that is open; the next request gets the new one."""
+        gs, per = self.gen_settings(work_id), self._plan(work_id)["per"]
+        used = {generate.audio_path(self.root, work_id, u, gs) for us in per for u in us}
+        used |= {generate.chapter_path(self.root, work_id, ci, us, gs) for ci, us in enumerate(per)}
+        for path in old - used:
+            try:
+                path.unlink(missing_ok=True)
+                if path.parent.name == "chapters":
+                    path.with_suffix(".json").unlink(missing_ok=True)      # what described it (`_keep`)
+            except OSError:
+                pass                                    # it stays: losing space is better than losing a run
+
+    def redone(self, work_id: str, index: int, mark: str) -> bool:
+        """Whether this chapter was already read again under `mark` (a stopped redo does not read it twice)."""
+        us = self._plan(work_id)["per"][index]
+        return bool(us) and all(r == mark for r in (self._redo_marks(work_id, self.work_prefs(work_id)["redo"]).get(u["id"]) for u in us))
 
     def _open_host_job(self, work_id: str | None, host_auth: str | None, kind: str = "", *, detached: bool = False):
         """One Host Job per run (always local_only). None when the Host route is not configured: the run
@@ -761,7 +1015,7 @@ class Workspace:
 
     make_narrator_fn = None                            # CV studio: (host_job) -> voice id of a narrator made by the server
 
-    def _prepare_narrator(self, work_id: str, host_job):
+    def _prepare_narrator(self, work_id: str, host_job, pending=None):
         """The first book of a new user: no voice exists, so one is made and becomes the default narrator."""
         with self._narrator_lock:                      # two books started together share one narrator
             voice = self.default_voice()
@@ -774,9 +1028,9 @@ class Workspace:
             wp["voice_id"] = wp["voice_id"] or voice
             self.store.set_prefs(self.owner, f"work:{work_id}", wp)
             self._runs[work_id]["preparing"] = False
-        return self.gen_settings(work_id)
+        return self.gen_settings(work_id, pending=pending)
 
-    def _run(self, work_id: str, scope: str, gs, stop: threading.Event, host_job=None) -> None:
+    def _run(self, work_id: str, chapters: list, gs, stop: threading.Event, host_job=None, pending=None) -> tuple[str, str | None]:
         delegation, fetch_audio, job_id = self.delegation, self.fetch_audio, "fake-host-job"
         should_stop, progress = stop.is_set, None
         if self.fake:
@@ -788,29 +1042,46 @@ class Workspace:
             progress = host_job.progress
         else:
             job_id = ""
-        status, error, result = "failed", "narration failed", None
+        run, per = self._runs[work_id], self._plan(work_id)["per"]
+        kept = [0]
+
+        def on_progress(done, total):
+            run["made"] = max(0, done - kept[0])
+            if progress:
+                progress(done, total)
+
+        def on_chapter(index):
+            if pending:
+                old = self._files_of(work_id, index)
+                self._keep_redo(work_id, index, pending[0])
+                self._drop_replaced(work_id, old)
+                kept[0] += len(per[index])
+                run["left"] = [i for i in run["left"] if i != index]
+                run["made"] = 0
+            self._keep(work_id, index, gs)          # this reading is the chapter's from now on; the one before it goes
+        status, error, result, code = "failed", "narration failed", None, "chapter_failed"
         try:
             if gs is None:
-                gs = self._prepare_narrator(work_id, host_job)
+                gs = self._prepare_narrator(work_id, host_job, pending)
             if should_stop():
                 status = "canceled"
-                return
-            chapters = first_target(self._plan(work_id)["per"], gs) if scope == "first" else "all"
-            if scope == "chapter":
-                chapters = [self.work_prefs(work_id)["chapter"]]
+                return status, None
             r = generate.run(self.store, self.owner, work_id, delegation, fetch_audio, gs, self.root, job_id,
-                             chapters=chapters,
-                             should_stop=should_stop, progress=progress)
+                             chapters=chapters, should_stop=should_stop, progress=on_progress, on_chapter=on_chapter)
             ok = all(c["ok"] for c in r["chapters"]) and not r["aborted"]
             status = "canceled" if r["stopped"] else "succeeded" if ok else "failed"
             error = (r["aborted"] or "a chapter failed")[:300]
+            if r["aborted"]:
+                code = r["aborted"].split(":")[0]
+            elif not ok:
+                code = self._batch_error(work_id, r["book_job"]) or code
             result = {"chapters": len(r["chapters"]), "ok": sum(1 for c in r["chapters"] if c["ok"])}
         except Exception as e:  # keep the tree resumable whatever happened; never log book text
             log.error("narration run failed: %s", type(e).__name__)
             error = type(e).__name__
-            run = self._runs.get(work_id)
-            if run and run["preparing"]:      # no narration job exists yet to carry the reason: the screen reads it here
-                run["error"] = error = e.code if isinstance(e, DelegationError) else "voice_failed"
+            code = e.code if isinstance(e, DelegationError) else "voice_failed" if run["preparing"] else "internal_error"
+            if run["preparing"]:      # no narration job exists yet to carry the reason: the screen reads it here
+                run["error"] = error = code
             for j in jobs.for_work(self.store, self.owner, work_id):
                 if j["state"] in ("running", "waiting") and j["kind"] in jobs.NARRATION:
                     try:
@@ -818,13 +1089,31 @@ class Workspace:
                     except jobs.JobError:
                         pass
         finally:
+            run["active"] = False
             if host_job is not None:
                 host_job.finish(status, result=result, error=error)
+        return status, None if status != "failed" else code
+
+    def _batch_error(self, work_id: str, book_job: str) -> str | None:
+        """The named reason of the first batch that failed in this run (the code a delegation gave), if it has one."""
+        for chapter in jobs.children(self.store, self.owner, book_job):
+            for batch in jobs.children(self.store, self.owner, chapter["id"]):
+                m = re.match(r"([a-z][a-z0-9_]{2,63}): ", batch.get("error") or "") if batch["state"] == "failed" else None
+                if m:
+                    return m.group(1)
+        return None
 
     # ------------------------------------------------------------ results
 
-    def chapter_audio(self, work_id: str, index: int) -> Path:
-        return self._chapter_file(work_id, index, self.gen_settings(work_id))
+    def chapter_audio(self, work_id: str, index: int, kept: bool = True) -> Path:
+        """`kept`: when the chapter has no audio for what it is now, its last complete reading (see `script`)."""
+        try:
+            return self._chapter_file(work_id, index, self.gen_settings(work_id))
+        except WorkspaceError:
+            earlier = self._kept(work_id, index) if kept else None
+            if earlier is None:
+                raise
+            return earlier[0]
 
     def _chapter_file(self, work_id, index, gs):
         plan = self._plan(work_id)
@@ -853,35 +1142,60 @@ class Workspace:
         return (self.root / work_id / "export" / f"{key}.m4b").absolute(), title, gs, key
 
     def _m4b_job(self, work_id: str, key: str) -> dict | None:
-        return next((j for j in jobs.for_work(self.store, self.owner, work_id, "export")
-                     if j["operation_key"] == f"export:{work_id}:{key}"), None)
+        """The newest build of this set of chapters (a build asked again has a key of its own behind the same prefix)."""
+        op = f"export:{work_id}:{key}"
+        rows = [j for j in jobs.for_work(self.store, self.owner, work_id, "export")
+                if j["operation_key"] == op or j["operation_key"].startswith(op + ":")]
+        return max(rows, key=lambda j: j["created"]) if rows else None
+
+    def _m4b_previous(self, work_id: str, current: Path | None) -> Path | None:
+        """The M4B made last, when it is not the one for the chapters finished now: it stays until a new one is built."""
+        try:
+            files = [p for p in (self.root / work_id / "export").iterdir() if p.suffix == ".m4b" and p != current]
+        except OSError:
+            return None
+        return max(files, key=lambda p: p.stat().st_mtime, default=None)
+
+    def _m4b_old(self, work_id: str, current: Path | None = None) -> dict | None:
+        old = current if current and current.exists() else self._m4b_previous(work_id, current)
+        return {"at": old.stat().st_mtime} if old else None
 
     def m4b_state(self, work_id: str) -> dict:
-        """none | building | ready | failed | interrupted, for the set of chapters finished right now."""
+        """none | building | ready | failed | interrupted, for the set of chapters finished right now. `previous`: an
+        M4B of an earlier set can still be taken (`GET …/m4b?previous=true`) while the new one is not there."""
         try:
             out, _title, _gs, key = self._m4b_target(work_id)
         except WorkspaceError:
-            return {"state": "none", "error": None}
-        if out.exists():
-            return {"state": "ready", "error": None}
+            return {"state": "none", "error": None, "previous": self._m4b_old(work_id)}
         job = self._m4b_job(work_id, key)
         t = self._exports.get(work_id)
-        if job is None:
-            return {"state": "none", "error": None}
-        if job["state"] in ("queued", "running"):
-            return {"state": "building" if t and t.is_alive() else "interrupted", "error": None}
-        if job["state"] == "failed":
-            return {"state": "failed", "error": {"code": (job.get("error") or "export_failed").split(":")[0]}}
-        return {"state": "interrupted" if job["state"] == "interrupted" else "none", "error": None}
+        unfinished = bool(job and job["state"] in ("queued", "running"))
+        if unfinished and t and t.is_alive():
+            state, error = "building", None
+        elif out.exists():
+            return {"state": "ready", "error": None, "previous": None}
+        elif job is None:
+            state, error = "none", None
+        elif job["state"] == "failed":
+            state, error = "failed", {"code": (job.get("error") or "export_failed").split(":")[0]}
+        else:
+            state, error = "interrupted" if unfinished or job["state"] == "interrupted" else "none", None
+        return {"state": state, "error": error, "previous": self._m4b_old(work_id, out)}
 
-    def start_m4b(self, work_id: str) -> dict:
+    def start_m4b(self, work_id: str, *, force: bool = False, flow: bool = False) -> dict:
+        """`force`: build it again although it is there (the earlier file stays until the new one is complete).
+        `flow`: called by the production flow, which holds this book itself."""
         with self._lock:
-            if self.running(work_id):
+            if self.running(work_id) or (not flow and self.flow_busy_fn(work_id)):
                 raise WorkspaceError("busy", status=409)
             out, title, gs, key = self._m4b_target(work_id)
             t = self._exports.get(work_id)
-            if not out.exists() and not (t and t.is_alive()):
-                job = jobs.create(self.store, self.owner, work_id, "export", f"export:{work_id}:{key}", key, total=1)
+            if (force or not out.exists()) and not (t and t.is_alive()):
+                again = force and out.exists()
+                job = jobs.create(self.store, self.owner, work_id, "export",
+                                  f"export:{work_id}:{key}" + (f":{uuid.uuid4().hex}" if again else ""), key, total=1)
+                if job["state"] == "succeeded":          # its file was removed: a build of its own
+                    job = jobs.create(self.store, self.owner, work_id, "export", f"export:{work_id}:{key}:{uuid.uuid4().hex}", key, total=1)
                 if job["state"] == "running":            # left behind by a worker that is gone
                     jobs.transition(self.store, self.owner, job["id"], "interrupted")
                     job["state"] = "interrupted"
@@ -898,7 +1212,18 @@ class Workspace:
         error = None
         try:
             out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            generate.export_m4b(self.store, self.owner, work_id, out, title, gs, self.root)   # appears only when complete
+            if out.exists():                             # built again: the earlier file is served until this one is whole
+                again = out.parent / "again" / out.name
+                shutil.rmtree(again.parent, ignore_errors=True)
+                again.parent.mkdir(mode=0o700)
+                generate.export_m4b(self.store, self.owner, work_id, again, title, gs, self.root)
+                os.replace(again, out)
+                shutil.rmtree(again.parent, ignore_errors=True)
+            else:
+                generate.export_m4b(self.store, self.owner, work_id, out, title, gs, self.root)   # appears only when complete
+            for old in out.parent.glob("*.m4b"):         # the earlier M4B was kept for exactly this long
+                if old != out:
+                    old.unlink(missing_ok=True)
         except ValueError as e:
             error = "export_too_large" if "too large" in str(e) else "export_failed"
         except Exception as e:  # noqa: BLE001
@@ -909,16 +1234,36 @@ class Workspace:
         except jobs.JobError:
             pass
 
-    def wait_m4b(self, work_id: str, timeout: float = 60.0):
+    def wait_m4b(self, work_id: str, timeout: float | None = 60.0):
         t = self._exports.get(work_id)
         if t:
             t.join(timeout)
 
-    def m4b(self, work_id: str) -> tuple[Path, str]:
-        out, title, _gs, _key = self._m4b_target(work_id)
-        if not out.exists():
+    def m4b_failure(self, work_id: str) -> str | None:
+        """The reason the newest build for the chapters finished now failed (also one that was to replace a file that
+        is still there), else None."""
+        try:
+            job = self._m4b_job(work_id, self._m4b_target(work_id)[3])
+        except WorkspaceError:
+            return None
+        return (job.get("error") or "export_failed").split(":")[0] if job and job["state"] == "failed" else None
+
+    def m4b(self, work_id: str, previous: bool = False) -> tuple[Path, str]:
+        """The M4B of the chapters finished now; with `previous`, else the one made last (see `m4b_state`)."""
+        work = self.store.get_work(self.owner, work_id)
+        if work is None:
+            raise WorkspaceError("not_found", status=404)
+        try:
+            out = self._m4b_target(work_id)[0]
+        except WorkspaceError:
+            if not previous:
+                raise
+            out = None
+        if out is None or not out.exists():
+            out = self._m4b_previous(work_id, out) if previous else None
+        if out is None:
             raise WorkspaceError("m4b_not_ready", status=409)
-        return out, title
+        return out, clean_title(work["title"])
 
     # ------------------------------------------------------------ everything that is going on (the Activity tab)
 

@@ -28,6 +28,7 @@ from backend.config import Settings
 from backend.delegation import FakeSonicForge
 from backend.speakers.ai import FakeAI
 from backend.store import Store
+from tests import flow_help
 
 BOOK = """灯台の一巻
 架空 作者
@@ -186,10 +187,10 @@ class Narration(Base):
         self.fake.hold.clear()
         wid = self.book()
         path = f"/api/works/{wid}"
-        self.c.post(path + "/generate", json={"scope": "all"})
-        self.ws.wait(wid)
-        self.c.post(path + "/m4b")
-        self.ws.wait_m4b(wid)
+        flow_help.narrate(self.c, wid)
+        flow_help.wait(self.app, wid)
+        flow_help.export(self.c, wid)
+        flow_help.wait(self.app, wid)
         self.assertEqual(self.c.get(path + "/m4b").status_code, 200)
         first = self.ws.chapter_audio(wid, 0)
         script = self.c.get(path + "/chapters/1/script").json()
@@ -216,9 +217,9 @@ class Narration(Base):
 
     def test_narration_and_m4b_run_without_the_page_and_survive_a_cut_request_and_a_restart(self):
         wid = self.book()
-        self.cut_off("POST", f"/api/works/{wid}/generate", json.dumps({"scope": "all"}).encode(), headers=[(b"content-type", b"application/json")])
+        self.cut_off("POST", f"/api/works/{wid}/flow", json.dumps({"from": "narration", "to": "narration"}).encode(), headers=[(b"content-type", b"application/json")])
         self.assertTrue(self.fake.entered.wait(5), "the cut-off request did not start the run")
-        self.assertIn(("narration", "running"), self.kinds())
+        self.assertEqual(self.kinds(), {("flow", "running")})     # one item for the book: its steps are not listed beside it
         # the server stops while the batch is in flight: the job is shown as stopped and one press continues it
         old = self.fake
         self.fake = Gate()
@@ -226,36 +227,40 @@ class Narration(Base):
         self.boot()
         old.release.set()
         self.assertEqual(self.c.get(f"/api/works/{wid}").json()["progress"]["state"], "paused")
-        self.assertIn(("narration", "paused"), self.kinds())
-        self.c.post(f"/api/works/{wid}/generate", json={"scope": "all"})
-        self.ws.wait(wid)
+        self.assertEqual(self.kinds(), {("flow", "paused")})
+        self.assertEqual(flow_help.flow(self.c, wid)["next"]["reason"], "resume")
+        self.assertEqual(self.c.post(f"/api/works/{wid}/flow/resume").status_code, 202)   # one press, the range is remembered
+        flow_help.wait(self.app, wid)
+        self.assertIsNone(flow_help.flow(self.c, wid)["run"])
         d = self.c.get(f"/api/works/{wid}").json()
         self.assertEqual((d["state"], d["m4b"]["state"]), ("done", "none"))
         # M4B: started by a request that is cut off, built anyway
-        self.cut_off("POST", f"/api/works/{wid}/m4b")
-        self.ws.wait_m4b(wid)
+        self.cut_off("POST", f"/api/works/{wid}/flow", json.dumps({"from": "export", "to": "export"}).encode(),
+                     headers=[(b"content-type", b"application/json")])
+        until(self, lambda: self.c.get(f"/api/works/{wid}").json()["m4b"]["state"] != "none")
+        flow_help.wait(self.app, wid)
         self.assertEqual(self.c.get(f"/api/works/{wid}").json()["m4b"]["state"], "ready")
         self.assertEqual(self.c.get(f"/api/works/{wid}/m4b").content[4:8], b"ftyp")
 
     def test_an_m4b_build_cut_by_a_restart_is_interrupted_and_can_be_started_again(self):
         self.fake.hold = set()
         wid = self.book()
-        self.c.post(f"/api/works/{wid}/generate", json={"scope": "all"})
-        self.ws.wait(wid)
+        flow_help.narrate(self.c, wid)
+        flow_help.wait(self.app, wid)
         from backend import generate
         gate, real = threading.Event(), generate.export_m4b
         self.addCleanup(setattr, generate, "export_m4b", real)
         self.addCleanup(gate.set)
         generate.export_m4b = lambda *a, **k: (gate.wait(10), real(*a, **k))[1]
-        d = self.c.post(f"/api/works/{wid}/m4b").json()
-        self.assertEqual(d["m4b"]["state"], "building")
-        self.assertIn(("m4b", "running"), self.kinds())
+        flow_help.export(self.c, wid)
+        until(self, lambda: self.c.get(f"/api/works/{wid}").json()["m4b"]["state"] == "building")
+        self.assertEqual(self.kinds(), {("flow", "running")})
         generate.export_m4b = real
         self.boot()                                          # restart: the builder is gone
         self.assertEqual(self.c.get(f"/api/works/{wid}").json()["m4b"]["state"], "interrupted")
-        self.assertIn(("m4b", "paused"), self.kinds())
-        self.c.post(f"/api/works/{wid}/m4b")
-        self.ws.wait_m4b(wid)
+        self.assertEqual(self.kinds(), {("flow", "paused")})
+        self.assertEqual(self.c.post(f"/api/works/{wid}/flow/resume").status_code, 202)
+        flow_help.wait(self.app, wid)
         self.assertEqual(self.c.get(f"/api/works/{wid}").json()["m4b"]["state"], "ready")
         gate.set()
 
@@ -263,9 +268,10 @@ class Narration(Base):
 class Analysis(Base):
     def test_analysis_started_by_a_cut_request_finishes_and_a_restart_shows_it_resumable(self):
         wid = self.book()
-        self.cut_off("POST", f"/api/works/{wid}/speakers/analysis", b"{}", headers=[(b"content-type", b"application/json")])
+        self.cut_off("POST", f"/api/works/{wid}/flow", json.dumps({"from": "speakers", "to": "speakers"}).encode(),
+                     headers=[(b"content-type", b"application/json")])
         until(self, lambda: self.c.get(f"/api/works/{wid}/speakers/analysis").json()["state"] != "none")
-        self.sv.wait(wid)
+        flow_help.wait(self.app, wid)
         self.assertEqual(self.c.get(f"/api/works/{wid}/speakers/analysis").json()["state"], "succeeded")
         # a run that the restart caught in the middle
         with self.app.state.speakers.store.engine.begin() as c:
@@ -275,8 +281,8 @@ class Analysis(Base):
         st = self.c.get(f"/api/works/{wid}/speakers/analysis").json()
         self.assertEqual((st["state"], st["can_resume"]), ("interrupted", True))
         self.assertIn(("analysis", "paused"), self.kinds())
-        self.c.post(f"/api/works/{wid}/speakers/analysis", json={})
-        self.sv.wait(wid)
+        flow_help.analyse(self.c, wid)
+        flow_help.wait(self.app, wid)
         self.assertEqual(self.c.get(f"/api/works/{wid}/speakers/analysis").json()["state"], "succeeded")
 
 
@@ -385,11 +391,11 @@ class Quick(Base):
         self.fake.hold = {"sonic.generate.batch"}
         wid = self.book()
         t0 = time.time()
-        self.assertEqual(self.c.post(f"/api/works/{wid}/generate", json={"scope": "first"}).json()["progress"]["state"], "running")
+        self.assertEqual(flow_help.narrate(self.c, wid, "preview").json()["run"]["state"], "running")
         self.assertLess(time.time() - t0, 2)
         self.assertEqual(self.c.get("/api/activity").json()["running"], 1)
         self.fake.release.set()
-        self.ws.wait(wid)
+        flow_help.wait(self.app, wid)
 
 
 if __name__ == "__main__":

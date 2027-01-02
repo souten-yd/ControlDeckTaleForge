@@ -8,6 +8,7 @@ import uvicorn
 
 from tests.test_cv_studio import Base, profile_answer
 from backend.speakers.ai import FakeAI
+from tests import flow_help
 
 STORY = """月白の航路
 架空 作者
@@ -37,8 +38,7 @@ def seed(c, empty=False):
     c.ok(c.c.put(path + "/title", json={"title": "月白の航路"}))
     if empty:
         c.sv.ai = FakeAI(lambda *_: "なし")
-        c.sv.start(wid)
-        c.sv.wait(wid)
+        c.sv.analyse(wid)
         c.assertEqual(c.sv.status(wid)["state"], "succeeded")
         c.person(wid, "澪", [0, 2])
         c.person(wid, "遥人", [3])
@@ -47,8 +47,8 @@ def seed(c, empty=False):
                                      "speaker": "_multi", "source": "analysis", "conf": 1.0}])
         return
     seed_cast(c, wid, path)
-    c.ok(c.c.post(path + "/generate", json={"scope": "all"}))
-    c.ws.wait(wid)
+    c.ok(flow_help.narrate(c.c, wid), 202)
+    flow_help.wait(c.app, wid)
 
 
 def seed_cast(c, wid, path):
@@ -67,6 +67,7 @@ def seed_cast(c, wid, path):
 def main():
     run("empty")
     run("assigned")
+    run("outdated")
 
 
 def run(scenario):
@@ -74,6 +75,10 @@ def run(scenario):
     c.setUp()
     try:
         seed(c, empty=scenario == "empty")
+        if scenario == "outdated":      # a voice is taken away after the book was read: the chapter keeps its last reading
+            wid = c.c.get("/api/works").json()[0]["id"]
+            cid = next(p["id"] for p in c.c.get(f"/api/works/{wid}/speakers/cast-voices").json()["characters"] if p["name"] == "遥人")
+            c.ok(c.c.put(f"/api/works/{wid}/speakers/characters/{cid}/voice", json={"cv_id": None}))
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             server = uvicorn.Server(uvicorn.Config(c.app, log_level="warning"))

@@ -1,7 +1,10 @@
 import { confirmDialog, createStore, describeError, t, toast } from "@forge/kit";
-import { cast, castRunning, closeCast, loadCast, refreshFixContext } from "./cast/state";
-import { closeStudio, cv, setActivityChanged, setCastChanged } from "./cv/state";
-import { backend, type Activity, type GenerateBody, type ImportStatus, type LlmChoice, type Scope, type VoiceList, type WorkDetail, type WorkSummary } from "./api";
+import { cast, closeCast, loadCast, refreshFixContext } from "./cast/state";
+import { closeStudio, cv, loadCastVoices, setActivityChanged, setCastChanged } from "./cv/state";
+import { backend, canPlay, type Activity, type GenerateBody, type ImportStatus, type LlmChoice, type VoiceList, type WorkDetail, type WorkSummary } from "./api";
+import { runActive } from "./flow/api";
+import { loadFlow, reloadLine, setFlowMoved, setLineMoved, setTitleOf } from "./flow/state";
+import { loadAutocast } from "./tale/autocast";
 
 export type View = "create" | "library" | "activity" | "settings";
 export interface RenameTarget { kind: "work" | "chapter"; index: number; value: string }
@@ -25,8 +28,6 @@ interface AppState {
   importError: unknown;
   actionError: unknown;
   attentionOpen: boolean;
-  /** 「まとめて話者を調べる」を開いているか。 */
-  lineOpen?: boolean;
   rename: RenameTarget | null;
   /** いま聞いている章。 */
   playing: number | null;
@@ -51,7 +52,7 @@ export async function reloadVoices(): Promise<void> {
   try { app.set({ voices: await backend().voices() }); }
   catch (error) { app.set({ actionError: error }); }
 }
-/** 配役が変わった（声の登録・割り当て・おまかせ配役）。開いている本と棚を読み直す。 */
+/** 配役が変わった（声の登録・割り当て・おまかせ配役）。開いている本・道・棚を読み直す。 */
 export function castChanged(): void {
   refreshFixContext();
   void reloadVoices();
@@ -59,47 +60,51 @@ export function castChanged(): void {
   if (id) void backend().detail(id).then(work => {
     if (id === app.get().workId) setWork(work);
   }).catch(error => app.set({ actionError: error }));
+  if (id) void loadFlow(id);
   void reloadWorks();
 }
 setCastChanged(castChanged);
 
 export const isRunning = (work: Pick<WorkSummary, "progress"> | null): boolean =>
   work?.progress.state === "running" || work?.progress.state === "stopping";
+/** 本棚の本が、いま動いている・順番を待っている。 */
+export const inFlight = (work: WorkSummary): boolean => runActive(work.flow?.run) || isRunning(work);
 
 export function navigate(view: View): void {
   app.set({ view });
   if (view === "settings") void reloadLlm();
   backend().host.syncRoute(view === "create" ? "/" : `/${view}`);
-  if (view === "library" || view === "activity") void reloadWorks();
+  if (view === "library" || view === "activity") { void reloadWorks(); void reloadLine(); }
   if (view === "activity") void reloadActivity();
 }
 
 function setWork(work: WorkDetail): void {
   const before = app.get().work;
   app.set({ work, workId: work.id, ...(before && before.id !== work.id ? { voiceChoice: "", playing: null, sleepUntil: 0, immersive: false, seekPoint: undefined, seekLine: undefined } : {}) });
-  // 終わりの知らせは 1 回だけ（進み具合には使わない）。
-  if (before && before.id === work.id && isRunning(before) && !isRunning(work)) {
-    const state = work.progress.state;
-    if (state === "done") announce(t("done.all", { title: work.title }), "success");
-    else if (state === "idle") announce(t("done.chapters", { n: work.chapters_done }), "success");
-    else if (state === "failed") announce(t("done.failed"), "error");
-    void reloadWorks();
-  }
-  backend().host.setBusy(isRunning(work) || castRunning());
-  if (!before || before.id !== work.id) void loadCast(work.id);
+  // 章が出来た・止まった: 道と棚を読み直す（終わりの知らせは、道が 1 回だけ出す）。
+  if (before && before.id === work.id && isRunning(before) && !isRunning(work)) { void loadFlow(work.id); void reloadWorks(); }
+  if (!before || before.id !== work.id) { void loadCast(work.id); void loadFlow(work.id); }
   schedule();
 }
 
-function announce(message: string, level: "success" | "error"): void {
-  toast(message, level === "error" ? "danger" : undefined);
-  backend().host.notify(message, level, `taleforge-${app.get().workId}-${level}`);
-}
+/* 道が動いた（工程が移った・章が出来た・終わった）: 本・人物・声の写しを読み直す（読むだけ）。 */
+setFlowMoved((workId, ended) => {
+  if (workId !== app.get().workId) return;
+  void backend().detail(workId).then((work) => { if (workId === app.get().workId) setWork(work); }).catch(() => {});
+  void loadCast(workId);
+  void loadAutocast(workId);
+  void loadCastVoices(workId);
+  void reloadActivity();
+  if (ended) { void reloadWorks(); void reloadVoices(); }
+});
+setLineMoved(() => { if (app.get().view === "library" || app.get().view === "activity") void reloadWorks(); });
+setTitleOf((workId) => (app.get().work?.id === workId ? app.get().work!.title : app.get().works.find((work) => work.id === workId)?.title ?? ""));
 
 let timer = 0;
 function schedule(): void {
   clearTimeout(timer);
   const state = app.get();
-  const active = isRunning(state.work) || state.work?.m4b?.state === "building" || ((state.view === "library" || state.view === "activity") && state.works.some(isRunning));
+  const active = isRunning(state.work) || ((state.view === "library" || state.view === "activity") && state.works.some(inFlight));
   if (!active) return;
   timer = setTimeout(() => { void poll(); }, 1200) as unknown as number;
 }
@@ -107,11 +112,11 @@ function schedule(): void {
 async function poll(): Promise<void> {
   const state = app.get();
   try {
-    if (state.workId && (isRunning(state.work) || state.work?.m4b?.state === "building")) {
+    if (state.workId && isRunning(state.work)) {
       const work = await backend().detail(state.workId);
       if (app.get().work === state.work) setWork(work);
     }
-    if ((state.view === "library" || state.view === "activity") && state.works.some(isRunning)) app.set({ works: await backend().list() });
+    if ((state.view === "library" || state.view === "activity") && state.works.some(inFlight)) app.set({ works: await backend().list() });
   } catch { /* 次の回でもう一度読む（切れている間も画面は残す） */ }
   schedule();
 }
@@ -152,8 +157,9 @@ export async function reloadAll(): Promise<void> {
   const state = app.get();
   const id = state.workId || state.works.find((work) => work.state !== "done")?.id || "";
   if (id) await openWork(id, false);
-  // 話者の解析は長い。つながり直したら、サーバーの状態から戻す。
-  if (app.get().workId) void loadCast(app.get().workId);
+  // 作業は長い。つながり直したら、サーバーの状態から戻す。
+  if (app.get().workId) { void loadCast(app.get().workId); void loadFlow(app.get().workId); }
+  void reloadLine();
 }
 
 export async function refreshAfterCorrection(id: string): Promise<void> {
@@ -187,6 +193,7 @@ export function newBook(): void {
   backend().speaker?.stop();
   app.set({ workId: "", work: null, importError: null, actionError: null, playing: null, voiceChoice: "" });
   void loadCast("");
+  void loadFlow("");
 }
 
 export async function importFile(file: File): Promise<void> {
@@ -224,25 +231,14 @@ function followImport(status: ImportStatus): void {
   void reloadActivity();
 }
 
-/** M4B を作り始める（作るのはサーバー）。 */
-export async function startM4b(): Promise<void> {
-  const { workId } = app.get();
-  const start = backend().startM4b;
-  if (!start || !workId) return;
-  await act(() => start(workId));
-  void reloadActivity();
-}
-
 /* ── 状況: サーバーで動いている作業 ─────────────────────────────────────── */
 let activityTimer = 0;
 export async function reloadActivity(): Promise<void> {
   clearTimeout(activityTimer);
   try {
     const activity = await backend().activity();
-    const marks = (a: Activity | null) => (a?.items ?? []).filter((item) => item.kind === "analysis").map((item) => item.id + item.state).join();
-    const moved = marks(app.get().activity) !== marks(activity);
     app.set({ activity });
-    if (moved && app.get().view === "library") void reloadWorks();   // 本棚の「調べています・順番待ち・要対応」
+    if (app.get().view === "library" || app.get().view === "activity") void reloadLine();   // 順番待ちの並び（変わっていたら、本棚も読み直す）
     // 開き直した画面: 読み取り中の取り込みがあれば、続きを出す。
     const running = activity.items.find((item) => item.kind === "import" && item.state === "running");
     if (running && !app.get().importId) followImport({ id: running.id, name: running.title, state: "running", work_id: null, error: null });
@@ -252,20 +248,18 @@ export async function reloadActivity(): Promise<void> {
 }
 setActivityChanged(() => { void reloadActivity(); });
 
-/** 選んだ本を、話者を調べる列に入れる。1 冊ずつ続けて調べるのはサーバー。入れられなかった本の番号を返す。 */
-export async function lineUp(ids: string[]): Promise<string[]> {
-  const got = await backend().cast.startMany(ids);
-  await Promise.all([reloadActivity(), reloadWorks()]);
-  return got.refused.map((item) => item.work_id);
-}
-export async function leaveLine(id: string): Promise<void> {
-  try { await backend().cast.stop(id); } catch { /* もう始まった・終わった。次の読み直しで分かる */ }
-  await Promise.all([reloadActivity(), reloadWorks()]);
-}
-
 export async function dismissImport(id: string): Promise<void> {
   try { await backend().dismissImport(id); } catch { /* もう無い */ }
   void reloadActivity();
+}
+
+/** 試し版だけ: いろいろな進み具合の本を並べて、本棚を開く。 */
+export async function seedShelf(): Promise<void> {
+  const seed = backend().seedShelf;
+  if (!seed) return;
+  await seed();
+  await reloadWorks();
+  navigate("library");
 }
 
 export async function importSample(): Promise<void> {
@@ -285,6 +279,7 @@ async function act(run: () => Promise<WorkDetail>): Promise<boolean> {
     if (work.id !== app.get().workId) return false;
     setWork(work);
     app.set({ actionError: null });
+    void loadFlow(work.id);   // 名前・区切り・読みが変わると、道（章の状態）も変わる
     return true;
   } catch (error) {
     if (id === app.get().workId) app.set({ actionError: error });
@@ -292,13 +287,12 @@ async function act(run: () => Promise<WorkDetail>): Promise<boolean> {
   }
 }
 
-export function generate(scope: Scope, extra: Omit<GenerateBody, "scope"> = {}): Promise<boolean> {
-  const { workId, voiceChoice, work } = app.get();
-  const selected = voiceChoice || (!work?.voice_pinned && backend().prefs.get().narrator_voice_id);
+/** 行ごとの取り直し（台本の 1 行）。本を通して作るのは制作の流れ（flow/state.ts）。 */
+export function generate(scope: GenerateBody["scope"], extra: Omit<GenerateBody, "scope"> = {}): Promise<boolean> {
+  const { workId } = app.get();
   backend().speaker?.stop();
   app.set({ playing: null });
-  return act(() => backend().generate(workId, { scope, ...(selected ? { voice_id: selected } : {}), ...extra }))
-    .then((ok) => { if (ok && !backend().demo) app.set({ voiceChoice: "" }); void reloadActivity(); return ok; });
+  return act(() => backend().generate(workId, { scope, ...extra })).then((ok) => { void reloadActivity(); return ok; });
 }
 export const stop = (): Promise<boolean> => act(() => backend().stop(app.get().workId));
 
@@ -309,7 +303,7 @@ export async function changeNarration(body: { voice_id?: string; use_cast?: bool
   app.set({ savingVoice: true, playing: null });
   try {
     const work = await save(workId, body);
-    if (workId === app.get().workId) { setWork(work); app.set({ actionError: null }); }
+    if (workId === app.get().workId) { setWork(work); app.set({ actionError: null }); void loadFlow(workId); }
     void reloadWorks();
   } catch (error) { app.set({ actionError: error }); }
   finally { app.set({ savingVoice: false }); }
@@ -318,9 +312,7 @@ export async function changeNarration(body: { voice_id?: string; use_cast?: bool
 export async function chooseVoice(voiceId: string): Promise<void> {
   const work = app.get().work;
   if (!work || voiceId === (app.get().voiceChoice || work.voice_id)) return;
-  // 本番では、声を変えるとできた章も作り直しになる。取り消せないので確かめる。
-  if (!backend().demo && work.chapters_done > 0 && voiceId !== work.voice_id
-    && !(await confirmDialog({ title: t("voice.changeTitle"), body: t("voice.changeBody", { n: work.chapters_done }), confirmLabel: t("voice.changeConfirm") }))) return;
+  // 声を変えても、できている章の音は残る（作り直しが要る章として道に出る）。確かめずに変える。
   backend().speaker?.stop();
   if (backend().demo) app.set({ voiceChoice: voiceId, playing: null });
   else if (work.id === app.get().workId) await changeNarration({ voice_id: voiceId });
@@ -365,7 +357,7 @@ export function play(index: number | null, point?: import("./api").ListeningPoin
 
 /** 台本つきで聴ける章（本番の音がある章）なら、その番号。 */
 export function listeningChapter(work: WorkDetail | null, playing: number | null): number | null {
-  return work && playing !== null && backend().script && work.chapters[playing]?.state === "done" ? playing : null;
+  return work && playing !== null && backend().script && canPlay(work.chapters[playing]) ? playing : null;
 }
 
 /** 再生画面を畳む（音は続く）／開く。 */

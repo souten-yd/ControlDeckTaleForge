@@ -28,6 +28,7 @@ from backend.speakers.ai import AIUnavailable, FakeAI
 from backend.store import Store
 from tests.test_cv_studio import Base, profile_answer
 from tests.test_host_wiring import BASE, BOOK, FakeHost, wav_bytes
+from tests import flow_help
 
 TALK = "掛け合い\n架空 作者\n\n第一章　港［＃「第一章　港」は中見出し］\n\n" + "".join(
     f"　波の音がした。\n「{i}番目の船が来たね」\n「{i}番目の船だ」\n" for i in range(1, 5)) + "「おーい」\n"
@@ -69,9 +70,9 @@ class FirstBook(unittest.TestCase):
         ws._host_transport = app.state.cv._host_transport = httpx.MockTransport(host)
         c = TestClient(app)
         wid = c.put("/api/works/import", params={"name": "b.txt", "rights_confirmed": "true"}, content=BOOK.encode()).json()["id"]
-        r = c.post(f"/api/works/{wid}/generate", json={"scope": "all"}, headers=self.HEAD)
-        self.assertEqual(r.status_code, 200, r.text)
-        ws.wait(wid)
+        r = flow_help.narrate(c, wid, headers=self.HEAD)
+        self.assertEqual(r.status_code, 202, r.text)
+        flow_help.wait(app, wid)
         return c, wid
 
     def test_a_narrator_is_made_once_and_the_book_is_read(self):
@@ -82,8 +83,8 @@ class FirstBook(unittest.TestCase):
         self.assertEqual(c.get("/api/ui/preferences").json()["narrator_voice_id"], "voice:made")
         self.assertEqual([v["name"] for v in c.get("/api/cv/voices").json()["voices"]], [auto.NARRATOR_NAME])
         second = c.put("/api/works/import", params={"name": "c.txt", "rights_confirmed": "true"}, content=BOOK.encode()).json()["id"]
-        c.post(f"/api/works/{second}/generate", json={"scope": "first"}, headers=self.HEAD)
-        c.app.state.workspace.wait(second)
+        flow_help.narrate(c, second, "preview", headers=self.HEAD)
+        flow_help.wait(c.app, second)
         self.assertEqual(len(host.casts), 1)
         self.assertTrue(c.get(f"/api/works/{second}").json()["chapters_done"])
 
@@ -91,6 +92,8 @@ class FirstBook(unittest.TestCase):
         c, wid = self.start(VoiceHost(refuse_cast=True))
         p = c.get(f"/api/works/{wid}").json()["progress"]
         self.assertEqual((p["state"], p["error"]["code"]), ("failed", "delegation_not_approved"))
+        run = flow_help.flow(c, wid)["run"]
+        self.assertEqual((run["state"], run["step"], run["error"]), ("failed", "narration", {"code": "delegation_not_approved"}))
 
     def test_credential_is_rolled_while_a_long_call_is_running(self):
         host = VoiceHost(expires_in=2)
@@ -115,10 +118,10 @@ class AutoCasting(Base):
         self.passer = self.person(self.wid, "通行人", [8])
         self.path = f"/api/works/{self.wid}/autocast"
 
-    def run_auto(self, **body):
-        self.ok(self.c.post(self.path, json=body))
-        self.auto.wait(self.wid)
-        return self.ok(self.c.get(self.path))
+    def run_auto(self, wid=None, **body):
+        self.assertEqual(flow_help.autocast(self.c, wid or self.wid, **body).status_code, 202)
+        flow_help.wait(self.app, wid or self.wid)
+        return self.ok(self.c.get(f"/api/works/{wid or self.wid}/autocast"))
 
     def cast(self):
         rows = self.ok(self.c.get(f"/api/works/{self.wid}/speakers/cast-voices"))["characters"]
@@ -134,9 +137,15 @@ class AutoCasting(Base):
         calls = [c["body"] for c in self.fake.calls if c["contribution"] == "sonic.voice.cast"]
         self.assertEqual(len({c["character"]["caption"] for c in calls}), 2, "the same profile must not give the same voice")
         self.assertTrue(all(c["local_only"] for c in self.fake.calls))
-        self.code(self.c.post(self.path), 409, "nothing_to_cast")
+        # nobody is left: asking again makes nothing and says so before it is pressed
+        plan = self.ok(self.c.post(f"/api/works/{self.wid}/flow/plan", json={"from": "voices", "to": "voices"}))
+        self.assertEqual((plan["steps"][0]["action"], plan["notes"]), ("skip", ["nothing_to_do"]))
+        sent = len(self.fake.calls)
+        self.run_auto()
+        self.assertEqual(len(self.fake.calls), sent)
+        self.assertIsNone(flow_help.flow(self.c, self.wid)["run"])
 
-    def test_one_press_covers_most_of_the_lines_and_the_rest_follow(self):
+    def test_one_press_covers_most_of_the_lines_and_then_the_step_is_done(self):
         def row(name, lines, cv=None):
             return {"id": name, "name": name, "lines": lines, "cv": cv}
         who = [row("主", 50), row("友", 30), row("師", 12), row("客", 5), row("犬", 3), row("影", 1)]
@@ -144,7 +153,11 @@ class AutoCasting(Base):
         self.assertEqual(names(who), ["主", "友", "師"])                       # 92 of 101 lines
         for p in who[:3]:
             p["cv"] = {"id": "x"}
-        self.assertEqual(names(who), ["客", "犬"])                              # the rest; one line stays with the narrator
+        # the share is reached: the step is done. The small parts get a voice when they are named (or by `max_people`).
+        self.assertEqual(names(who), [])
+        who[3]["shared_names"] = ["客"]
+        who[0]["cv"] = None
+        self.assertEqual(names(who), ["主"])
         self.assertEqual(len(names([row(str(i), 10) for i in range(300)])), auto.MAX_PEOPLE)
 
     def test_nameless_extras_get_a_voice_without_asking_for_a_character(self):
@@ -152,8 +165,7 @@ class AutoCasting(Base):
         wid = self.book(TALK)
         cid = self.person(wid, EXTRAS[0], [0, 1, 2, 3])
         self.sv.ai = FakeAI(lambda *_: self.fail("an extra is many people: nothing to profile"))
-        self.ok(self.c.post(f"/api/works/{wid}/autocast"))
-        self.auto.wait(wid)
+        self.run_auto(wid)
         self.assertEqual([m["character_id"] for m in self.ok(self.c.get(f"/api/works/{wid}/autocast"))["made"]], [cid])
         caption = [c["body"] for c in self.fake.calls if c["contribution"] == "sonic.voice.cast"][-1]["character"]["caption"]
         self.assertTrue(caption.startswith("男性の声。"))
@@ -188,7 +200,8 @@ class AutoCasting(Base):
         self.fake.unavailable = True
         st = self.run_auto()
         self.assertEqual((st["state"], st["error"]["code"]), ("failed", "not_configured"))
-        self.assertIn("autocast", [i["kind"] for i in self.ok(self.c.get("/api/activity"))["items"]])
+        item = next(i for i in self.ok(self.c.get("/api/activity"))["items"] if i.get("work_id") == self.wid)
+        self.assertEqual((item["kind"], item["state"], item["step"], item["error"]), ("flow", "failed", "voices", {"code": "not_configured"}))
 
     def test_stop_keeps_what_is_made_and_narration_waits(self):
         gate, reached, real = threading.Event(), threading.Event(), self.fake.call
@@ -199,14 +212,15 @@ class AutoCasting(Base):
                 gate.wait(10)
             return real(addon, kind, contribution, body, **kw)
         with mock.patch.object(self.fake, "call", call):
-            self.ok(self.c.post(self.path))
+            flow_help.autocast(self.c, self.wid)
             self.assertTrue(reached.wait(10))
-            self.code(self.c.post(f"/api/works/{self.wid}/generate", json={"scope": "all"}), 409, "busy")
-            self.code(self.c.post(self.path), 409, "busy")
+            self.code(flow_help.narrate(self.c, self.wid), 409, "busy")
+            self.code(flow_help.autocast(self.c, self.wid), 409, "busy")
             self.code(self.c.delete(f"/api/works/{self.wid}"), 409, "busy")
-            self.assertEqual(self.ok(self.c.post(self.path + "/stop"))["state"], "stopping")
+            self.assertEqual(self.ok(self.c.post(f"/api/works/{self.wid}/flow/stop"))["run"]["state"], "stopping")
+            self.assertEqual(self.ok(self.c.get(self.path))["state"], "stopping")
             gate.set()
-            self.auto.wait(self.wid)
+            flow_help.wait(self.app, self.wid)
         st = self.ok(self.c.get(self.path))
         self.assertEqual((st["state"], len(st["made"]), st["targets"], [s["reason"] for s in st["skipped"]]), ("interrupted", 1, 1, ["stopped"]))
         self.ok(self.c.delete(f"/api/works/{self.wid}"))
@@ -218,8 +232,8 @@ class AutoCasting(Base):
         again = TestClient(create_app(self.settings, Store(self.settings.db_path), self.fake))
         self.assertEqual(again.get(self.path).json()["state"], "interrupted")
         again.app.state.speakers.ai = self.sv.ai
-        again.post(self.path)
-        again.app.state.autocast.wait(self.wid)
+        flow_help.autocast(again, self.wid)
+        flow_help.wait(again.app, self.wid)
         self.assertEqual(again.get(self.path).json()["state"], "done")
 
 

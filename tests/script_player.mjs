@@ -31,7 +31,7 @@ async function emptyShelf(page) {
   await page.getByRole("button", { name: "閉じる", exact: true }).last().click();
   await click("[data-tf-cast-back]");
   assert.equal(await page.locator("[data-tf-groups]").count(), 0);
-  await click("[data-tf-all]");
+  await click("[data-tf-flow-go]");
   await click('[data-tf-play="1"]');
   await page.locator('[data-tf-line="4"]').waitFor();
   assert.match(await page.locator('[data-tf-line="4"]').innerText(), /新しい声0.*新しい声1|新しい声1.*新しい声0/);
@@ -53,9 +53,31 @@ try {
   if (process.argv[3] === "empty") {
     await emptyShelf(page);
     assert.deepEqual(errors, []);
+  } else if (process.argv[3] === "outdated") {
+    await outdatedChapter(page);
+    assert.deepEqual(errors, []);
   } else await assignedShelf(page, errors);
 } finally {
   await browser.close();
+}
+
+async function outdatedChapter(page) {
+  // The chapter's voice changed after it was read: it is marked, and its last reading still plays.
+  const row = page.locator('[data-tf-play="1"]');
+  await row.locator("[data-tf-outdated]").waitFor();
+  assert.equal(await page.locator('[data-tf-play="0"] [data-tf-outdated]').count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await row.click();
+  await page.locator('[data-tf-line="4"]').waitFor();
+  const audio = page.locator("audio[data-tf-audio]");
+  await audio.evaluate(async a => {
+    if (!a.readyState) await new Promise(resolve => a.addEventListener("loadedmetadata", resolve, { once: true }));
+  });
+  assert.ok(await audio.evaluate(a => Number.isFinite(a.duration) && a.duration > 0));
+  await page.locator(".tf-linetools [data-tf-outdated]").waitFor();
+  assert.ok(await page.locator("[data-tf-retake]").isDisabled(), "a take belongs to the reading the chapter has now");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  console.log("PASS earlier reading: marked in the chapter list, plays, no retake");
 }
 
 async function assignedShelf(page, errors) {

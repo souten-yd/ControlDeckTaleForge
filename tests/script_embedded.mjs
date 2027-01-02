@@ -90,12 +90,13 @@ export async function embedded(browser, port) {
       const layout = await book.evaluate(el => {
         const row = el.closest("[data-tf-book]");
         const sub = row.querySelector("[data-tf-book-facts]");
+        // With the production flow on the shelf the state badge gives way to the step strip: two counts remain.
         const badges = [...row.querySelectorAll(".fk-badge")];
         return { width: el.getBoundingClientRect().width, count: badges.length,
           below: badges.every(b => b.getBoundingClientRect().top >= sub.getBoundingClientRect().bottom - 1),
           fits: row.scrollWidth <= row.clientWidth && document.documentElement.scrollWidth <= innerWidth };
       });
-      assert.ok(layout.width >= Math.min(width * 0.5, 220) && layout.count >= 3 && layout.below && layout.fits, JSON.stringify(layout));
+      assert.ok(layout.width >= Math.min(width * 0.5, 220) && layout.count >= 2 && layout.below && layout.fits, JSON.stringify(layout));
       const cover = await book.evaluate(el => {
         const box = el.closest("[data-tf-book]").querySelector(".tf-cover");
         const rect = box.getBoundingClientRect();

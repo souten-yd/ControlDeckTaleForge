@@ -54,6 +54,17 @@ cast = sa.Table(
     sa.Column("updated", sa.Float, nullable=False),
 )
 
+# Which bindings the server chose by itself ("auto cast"). A binding with no row here, or whose row names another CV,
+# was chosen by a person (so was every binding made before this table existed): a redo never replaces those unasked.
+cast_auto = sa.Table(
+    "cv_cast_auto", meta,
+    sa.Column("owner", sa.String, primary_key=True),
+    sa.Column("scope", sa.String, primary_key=True),
+    sa.Column("name", sa.String, primary_key=True),
+    sa.Column("cv_id", sa.String, nullable=False),
+    sa.Column("at", sa.Float, nullable=False),
+)
+
 cast_history = sa.Table(
     "cv_cast_history", meta,
     sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),

@@ -46,8 +46,8 @@ class Ensemble(Base):
         self.assertEqual(self.sv.attention(w)["ensembles"], 0)
         self.assertIsNone(result["line"]["needs_attention"])
         self.assertEqual(self.c.delete("/api/cv/voices/" + ids[0]).status_code, 409)
-        self.ws.start(w, "all", batch_size=2)
-        self.ws.wait(w)
+        self.app.state.flow.start(w, {"from": "narration", "to": "narration", "options": {"batch_size": 2}})
+        self.app.state.flow.wait(w)
         self.assertEqual(self.ws.detail(w)["state"], "done")
         self.assertTrue(all(len(b["body"]["items"]) <= 2 for b in self.batches()))
         sent = [i["input"]["voice_id"] for b in self.batches() for i in b["body"]["items"]
@@ -88,8 +88,8 @@ class Ensemble(Base):
         self.assertEqual(fresh.cv.cast_voices(w)["narrator_lines"], len(self.sv._state(w)[0]) - len(q.utt_ids))
         self.assertEqual([fresh.cv.get(i)["used_by"] for i in ids], [1, 1])
         ws = fresh.workspace
-        ws.start(w, "all")
-        ws.wait(w)
+        fresh.flow.start(w, {"from": "narration", "to": "narration"})
+        fresh.flow.wait(w)
         ws.start_m4b(w)
         ws.wait_m4b(w)
         path, _ = ws.m4b(w)
@@ -121,8 +121,8 @@ class Ensemble(Base):
         self.sv.correct(w, uid, speaker="_multi", cv_ids=[a["id"], b["id"]])
         before = self.cv.voice_map(w)
         self.assertEqual(len(before), 3)
-        self.ws.start(w, "all")
-        self.ws.wait(w)
+        self.app.state.flow.start(w, {"from": "narration", "to": "narration"})
+        self.app.state.flow.wait(w)
         self.assertEqual(self.ws.detail(w)["state"], "done")
         self.fake.calls.clear()
         self.ws.merge_chapter(w, 1)
@@ -132,8 +132,8 @@ class Ensemble(Base):
         fresh = create_app(self.settings, Store(self.settings.db_path), self.fake).state
         self.assertEqual(fresh.cv.voice_map(w), before)
         self.assertEqual(fresh.speakers.chapter_names(w, 0)[uid], "大勢")
-        fresh.workspace.start(w, "all")
-        fresh.workspace.wait(w)
+        fresh.flow.start(w, {"from": "narration", "to": "narration"})
+        fresh.flow.wait(w)
         self.assertEqual(fresh.workspace.detail(w)["state"], "done")
         self.assertEqual(self.batches(), [])
         rows = fresh.workspace.script(w, 0)["lines"]

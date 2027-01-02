@@ -22,6 +22,7 @@ from backend.speakers import llm, pipeline
 from backend.speakers.ai import AIError, AIResult, AIUnavailable, HostAI, retry_after_seconds
 from tests import speaker_story as S
 from tests.test_speaker_pipeline import Base
+from tests import flow_help
 
 OK = {"content": "答え", "execution_policy": "local_only", "provenance": {"model": "m"}}
 MSG = [{"role": "user", "content": "a"}]
@@ -208,7 +209,7 @@ class RunWaits(Base):
     def test_status_and_activity_say_why_it_waits_and_stop_ends_it(self):
         self.outage(after=5, n=10 ** 6, retry_after=3600)
         self.sv.wait_limit = 10 ** 5
-        self.c.post(self.base() + "/analysis", json={})
+        flow_help.analyse(self.c, self.wid)
         st = {}
         for _ in range(100):
             st = self.c.get(self.base() + "/analysis").json()
@@ -220,8 +221,8 @@ class RunWaits(Base):
         self.assertGreater(st["waiting"]["retry_in_sec"], 0)
         self.assertEqual(self.sv.brief(self.wid)["phase"], "waiting_node")
         t0 = time.time()
-        self.c.post(self.base() + "/analysis/stop")
-        self.sv.wait(self.wid, 5)
+        self.c.post(f"/api/works/{self.wid}/flow/stop")
+        flow_help.wait(self.app, self.wid, 5)
         self.assertLess(time.time() - t0, 3)
         st = self.c.get(self.base() + "/analysis").json()
         self.assertEqual(st["state"], "interrupted")             # progress kept, resumable
